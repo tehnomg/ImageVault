@@ -33,6 +33,18 @@ server remains an external service configured by the user through
 `LlamaServerLauncher_win_x64-1.0.exe`; ImageVault will consume its API and will not
 start or configure llama.cpp itself.
 
+The existing verified integration contract is llama.cpp's OpenAI-compatible
+`POST /v1/embeddings` endpoint. Image input must be nested inside
+`input[].content[]` as an `image_url` part whose URL is a data URL. The previously
+tested text-query prefix is `task: search result | query: ...`; image inputs are sent
+without that text prefix. The tested full output is 768 dimensions. Keep all 768
+dimensions as the initial stored/search representation; optional truncation to 256 or
+128 with L2 renormalization is a later measured optimization, not a schema assumption.
+
+Do not substitute llama.cpp's `/embedding` endpoint with an `image_data` field:
+prior tests showed that this path could silently produce text-only embeddings, making
+different images return identical vectors.
+
 ### `image_classifications`
 
 Multi-label classifications, separated by taxonomy. For example, `image_type/screenshot`
