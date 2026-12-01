@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS image_embeddings (
   preprocess_version TEXT NOT NULL,
   prompt_version     TEXT,
   source_sha256      TEXT NOT NULL,
+  stale              INTEGER NOT NULL DEFAULT 0 CHECK(stale IN (0,1)),
   created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   CHECK(
     (vector_dtype = 'float32' AND length(vector_data) = vector_dim * 4) OR
@@ -92,3 +93,5 @@ CREATE INDEX IF NOT EXISTS ix_embeddings_model
   ON image_embeddings(model_id, model_revision, vector_dim);
 CREATE INDEX IF NOT EXISTS ix_embeddings_image
   ON image_embeddings(image_id);
+CREATE INDEX IF NOT EXISTS ix_embeddings_current
+  ON image_embeddings(model_id, model_revision, stale, vector_dim);
