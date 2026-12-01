@@ -1,0 +1,1 @@
+.chat-page{height:100vh;width:100%}.chat-page-container{min-height:calc(100vh - 12px);height:calc(100% - 12px);display:flex}.chat-page-container-temporary{min-height:calc(100vh - 40px)!important;border-radius:20px;overflow:hidden}
