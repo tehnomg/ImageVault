@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+### Added
+- Migration 0003: storage foundation for image embeddings, multi-label classifications,
+  OCR results and OCR FTS5 search.
+- Derived AI/import analysis, OCR and embeddings are marked stale when source image changes;
+  user-authored classifications are retained.
+- docs/SEMANTIC_SEARCH.md describes provenance, invalidation and external embedding-server boundary.
+
 ## [0.2.0] - 2026-11-11
 ### Added
 - Cookie-сессии для браузера: /api/auth/login|logout|status, таблица auth_sessions (миграция 0002).
