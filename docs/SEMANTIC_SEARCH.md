@@ -23,9 +23,10 @@ use contiguous little-endian IEEE-754 values; float16 and int8 are also represen
 explicitly. The byte-length constraint prevents malformed vectors from entering the DB.
 
 The source SHA-256 binds the vector to the exact source file content. A changed image
-must invalidate or supersede its cached vector. Model/revision, preprocessing version,
-prompt version, dimension, and normalization state are recorded so incompatible vector
-spaces are never compared accidentally.
+marks the cached vector stale; stale vectors must never participate in search. A fresh
+run for the same model/preprocessing profile replaces the stale result. Model/revision,
+preprocessing version, prompt version, dimension, and normalization state are recorded
+so incompatible vector spaces are never compared accidentally.
 
 Text query vectors are transient and are not stored as image embeddings. The embedding
 server remains an external service configured by the user through
