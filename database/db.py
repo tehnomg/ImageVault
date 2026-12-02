@@ -48,7 +48,7 @@ class Database:
             if n <= current:
                 continue
             # Snapshot existing catalogs before applying any schema change.
-            if current > 0 and c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
                 self._backup_before_migration(n)
             sql = f.read_text(encoding="utf-8")
             log.info("applying migration %04d (%s)", n, f.name)
