@@ -793,10 +793,11 @@ class CatalogService:
             raise ServiceError("bad_request", "image embedding has an invalid norm")
         query_vector = query_vector / query_norm
 
-        conn = self.db.conn()
-        rows = conn.execute(
+        # Stream vector batches from SQLite. Original files are checked only
+        # for the best candidates, never during the full-catalog ranking pass.
+        cursor = self.db.conn().execute(
             "SELECT e.image_id,e.vector_data,e.vector_dtype,e.source_sha256,"
-            "i.filename,i.relative_path,v.status AS volume_status "
+            "i.filename,i.relative_path,v.anchor,v.status AS volume_status "
             "FROM image_embeddings e JOIN images i ON i.id=e.image_id "
             "JOIN volumes v ON v.id=i.volume_id "
             "WHERE e.model_id=? AND e.model_revision=? AND e.vector_dim=? "
@@ -805,37 +806,78 @@ class CatalogService:
             (self.cfg.embedding_model_id, self.cfg.embedding_model_revision,
              int(self.cfg.embedding_dimension), embeddings.IMAGE_PREPROCESS_VERSION,
              embeddings.IMAGE_PROMPT_VERSION),
-        ).fetchall()
-        scored, stale_ids = [], set()
-        for row in rows:
-            iid = row["image_id"]
-            if iid == exclude_image_id:
+        )
+        dimension = query_vector.size
+        candidate_count = 0
+        keep = min(800, max(limit, limit * 4))
+        best_scores = np.empty(0, dtype=np.float32)
+        best_rows = []
+        stale_ids = set()
+
+        while True:
+            batch = cursor.fetchmany(2048)
+            if not batch:
+                break
+            vectors, records = [], []
+            for row in batch:
+                if row["image_id"] == exclude_image_id:
+                    continue
+                if row["vector_dtype"] == "float32":
+                    dtype = "<f4"
+                elif row["vector_dtype"] == "float16":
+                    dtype = "<f2"
+                else:
+                    log.warning("Ignoring unsupported embedding dtype for image %s", row["image_id"])
+                    continue
+                try:
+                    vector = np.frombuffer(row["vector_data"], dtype=dtype)
+                    if vector.size != dimension or not np.isfinite(vector).all():
+                        continue
+                    norm = float(np.linalg.norm(vector))
+                    if not np.isfinite(norm) or norm <= 1e-12:
+                        continue
+                    vectors.append(vector.astype(np.float32, copy=False) / norm)
+                    records.append(row)
+                except (TypeError, ValueError):
+                    log.warning("Ignoring invalid embedding row for image %s", row["image_id"])
+            if not vectors:
                 continue
+            scores = np.vstack(vectors) @ query_vector
+            candidate_count += len(records)
+            take = min(keep, len(scores))
+            indices = np.argpartition(scores, -take)[-take:] if take < len(scores) else np.arange(len(scores))
+            merged_scores = np.concatenate((best_scores, scores[indices]))
+            merged_rows = best_rows + [records[int(index)] for index in indices]
+            take = min(keep, len(merged_scores))
+            chosen = np.argpartition(merged_scores, -take)[-take:] if take < len(merged_scores) else np.arange(len(merged_scores))
+            best_scores = merged_scores[chosen]
+            best_rows = [merged_rows[int(index)] for index in chosen]
+
+        order = np.argsort(best_scores)[::-1]
+        items = []
+        for index in order:
+            row = best_rows[int(index)]
+            verified = False
             if row["volume_status"] == "online":
                 try:
-                    source = self.image_file(iid)
+                    source = safe_join(Path(row["anchor"]), row["relative_path"])
+                    if not source.is_file():
+                        continue
                     if not fingerprints.verify_source_hash(source, row["source_sha256"]):
-                        stale_ids.add(iid)
+                        stale_ids.add(row["image_id"])
                         continue
                     verified = True
                 except (OSError, ServiceError):
                     continue
-            else:
-                verified = False
-            dtype = "<f4" if row["vector_dtype"] == "float32" else "<f2"
-            vector = np.frombuffer(row["vector_data"], dtype=dtype).astype(np.float32)
-            if vector.size != query_vector.size or not np.isfinite(vector).all():
-                log.warning("Ignoring invalid embedding row for image %s", iid)
-                continue
-            norm = float(np.linalg.norm(vector))
-            if not np.isfinite(norm) or norm <= 1e-12:
-                continue
-            scored.append({
-                "image_id": iid, "filename": row["filename"],
+            items.append({
+                "image_id": row["image_id"], "filename": row["filename"],
                 "relative_path": row["relative_path"],
-                "score": float(np.dot(query_vector, vector / norm)),
+                "score": float(best_scores[int(index)]),
                 "source_verified": verified,
             })
+            if len(items) >= limit:
+                break
+
         if stale_ids:
             with self.db.tx() as tx:
                 for iid in sorted(stale_ids):
@@ -847,8 +889,7 @@ class CatalogService:
                     "(SELECT group_id FROM duplicate_members "
                     "GROUP BY group_id HAVING COUNT(*) >= 2)"
                 )
-        scored.sort(key=lambda item: item["score"], reverse=True)
-        return {"total": min(len(scored), limit), "items": scored[:limit]}
+        return {"total": len(items), "candidate_vectors": candidate_count, "items": items}
 
     def search_similar_image(self, image_id: str, limit: int = 24):
         import numpy as np
