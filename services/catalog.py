@@ -767,9 +767,6 @@ class CatalogService:
         return stats
 
     def search_semantic(self, query: str, limit: int = 100):
-        import numpy as np
-
-        limit = min(200, max(1, int(limit)))
         if not (query or "").strip():
             raise ServiceError("bad_request", "semantic search query must not be empty")
         try:
@@ -778,61 +775,9 @@ class CatalogService:
         except (ValueError, embeddings.EmbeddingProtocolError) as exc:
             raise ServiceError("unavailable", str(exc)) from exc
 
-        conn = self.db.conn()
-        rows = conn.execute(
-            "SELECT e.image_id,e.vector_data,e.vector_dtype,e.source_sha256,"
-            "i.filename,i.relative_path,v.status AS volume_status "
-            "FROM image_embeddings e JOIN images i ON i.id=e.image_id "
-            "JOIN volumes v ON v.id=i.volume_id "
-            "WHERE e.model_id=? AND e.model_revision=? AND e.vector_dim=? "
-            "AND e.preprocess_version=? AND e.prompt_version=? AND e.stale=0 "
-            "AND i.scan_status='ok'",
-            (self.cfg.embedding_model_id, self.cfg.embedding_model_revision,
-             int(self.cfg.embedding_dimension), embeddings.IMAGE_PREPROCESS_VERSION,
-             embeddings.IMAGE_PROMPT_VERSION),
-        ).fetchall()
-        scored, stale_ids = [], set()
-        for row in rows:
-            if row["volume_status"] == "online":
-                try:
-                    source = self.image_file(row["image_id"])
-                    if not fingerprints.verify_source_hash(source, row["source_sha256"]):
-                        stale_ids.add(row["image_id"])
-                        continue
-                    verified = True
-                except (OSError, ServiceError):
-                    continue
-            else:
-                verified = False
-            dtype = "<f4" if row["vector_dtype"] == "float32" else "<f2"
-            vector = np.frombuffer(row["vector_data"], dtype=dtype).astype(np.float32)
-            if vector.size != query_vector.size or not np.isfinite(vector).all():
-                log.warning("Ignoring invalid embedding row for image %s", row["image_id"])
-                continue
-            norm = float(np.linalg.norm(vector))
-            if norm <= 1e-12:
-                continue
-            score = float(np.dot(query_vector, vector / norm))
-            scored.append({
-                "image_id": row["image_id"], "filename": row["filename"],
-                "relative_path": row["relative_path"], "score": score,
-                "source_verified": verified,
-            })
-        if stale_ids:
-            with self.db.tx() as tx:
-                for iid in sorted(stale_ids):
-                    repo.mark_analyses_stale(tx, iid)
-                    repo.delete_fingerprints(tx, iid)
-                    tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (iid,))
-                tx.execute(
-                    "DELETE FROM duplicate_groups WHERE id NOT IN "
-                    "(SELECT group_id FROM duplicate_members "
-                    "GROUP BY group_id HAVING COUNT(*) >= 2)"
-                )
-        scored.sort(key=lambda item: item["score"], reverse=True)
-        return {"query": query, "total": min(len(scored), limit),
-                "items": scored[:limit]}
-
+        result = self._search_embedding_vector(query_vector, limit=limit)
+        result["query"] = query
+        return result
 
     def _search_embedding_vector(self, query_vector, limit=24, exclude_image_id=None):
         import numpy as np
