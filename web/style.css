@@ -53,3 +53,7 @@ progress { width: 120px; }
 .login-box { background: #1b1b1f; border: 1px solid #2a2a30; border-radius: 10px;
             padding: 24px; display: flex; flex-direction: column; gap: 12px; width: 360px; }
 .err { color: #ff8a8a; font-size: 13px; min-height: 16px; }
+
+[hidden] {
+    display: none !important;
+}
