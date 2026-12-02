@@ -131,3 +131,23 @@ def test_migration_creates_verified_prechange_backup(tmp_path):
     assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert check.execute("PRAGMA user_version").fetchone()[0] == 3
     assert check.execute("SELECT id FROM volumes WHERE id='v1'").fetchone()
+
+
+def test_migration_aborts_if_prechange_backup_fails(tmp_path, monkeypatch):
+    db_path = tmp_path / "imagevault.db"
+    db = Database(db_path)
+    conn = db.conn()
+    conn.executescript((MIGRATIONS_DIR / "0001_initial.sql").read_text(encoding="utf-8"))
+    conn.execute("PRAGMA user_version=1")
+
+    def fail_backup(_destination):
+        raise OSError("simulated backup failure")
+
+    monkeypatch.setattr(db, "backup", fail_backup)
+    with pytest.raises(OSError, match="simulated backup failure"):
+        db.migrate()
+
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_sessions'"
+    ).fetchone() is None
