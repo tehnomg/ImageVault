@@ -153,9 +153,9 @@ class CatalogService:
                 source = self.image_file(iid)
                 current_sha = fingerprints.sha256_file(source)
                 cached = conn.execute(
-                    "SELECT sha256 FROM fingerprints WHERE image_id=?", (iid,)
+                    "SELECT sha256, algo_version FROM fingerprints WHERE image_id=?", (iid,)
                 ).fetchone()
-                if cached and cached["sha256"] == current_sha:
+                if (cached and cached["sha256"] == current_sha\n                        and cached["algo_version"] == fingerprints.ALGORITHM_VERSION):
                     stats["unchanged"] += 1
                 else:
                     result = fingerprints.compute_fingerprint(source)
