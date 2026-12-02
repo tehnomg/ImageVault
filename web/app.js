@@ -142,7 +142,7 @@ async function loadImages() {
       ev.target.checked ? G.selection.add(it.id) : G.selection.delete(it.id);
       $("#sel-count").textContent = G.selection.size ? `выбрано: ${G.selection.size}` : "";
     };
-    cell.onclick = () => openViewer(i);
+    cell.onclick = () => openViewer(G.items[i], i, G.items);
     grid.appendChild(cell);
   }
   const pages = Math.max(1, Math.ceil(G.total / G.pageSize));
@@ -186,9 +186,16 @@ async function runSemanticSearch() {
       const score = Number(item.score).toFixed(3);
       const body = `${image}<div class="semantic-card-info"><b title="${name}">${name}</b><span class="muted" title="${path}">${path}</span><span class="semantic-score">Сходство: ${score}</span></div>`;
       return item.source_verified
-        ? `<a class="semantic-card" href="/api/images/${id}/original" target="_blank" rel="noopener">${body}</a>`
+        ? `<button type="button" class="semantic-card semantic-open" data-image-id="${id}">${body}</button>`
         : `<div class="semantic-card semantic-offline">${body}<div class="muted">Источник сейчас недоступен</div></div>`;
     }).join("") + "</div>";
+    $("#semantic-results").querySelectorAll(".semantic-open").forEach(card => {
+      card.onclick = () => {
+        const item = items.find(x => x.image_id === decodeURIComponent(card.dataset.imageId));
+        if (item) openViewer({ id: item.image_id, filename: item.filename, scan_status: "ok", volume_status: "online" }, 0,
+          items.map(x => ({ id: x.image_id, filename: x.filename, scan_status: "ok", volume_status: x.source_verified ? "online" : "offline" })));
+      };
+    });
   } catch (e) {
     if (requestId !== SEMANTIC.requestId) return;
     $("#semantic-status").textContent = "Ошибка поиска";
@@ -216,13 +223,13 @@ $("#f-apply").onclick = () => { G.page = 1; loadImages().catch(e => alert(e.mess
 $("#pg-prev").onclick = () => { if (G.page > 1) { G.page--; loadImages(); } };
 $("#pg-next").onclick = () => { if (G.page * G.pageSize < G.total) { G.page++; loadImages(); } };
 
-const V = { idx: 0, scale: 1, tx: 0, ty: 0, drag: null };
+const V = { idx: 0, items: G.items, scale: 1, tx: 0, ty: 0, drag: null };
 function vTransform() {
   $("#viewer-img").style.transform = `translate(${V.tx}px,${V.ty}px) scale(${V.scale})`;
 }
-async function openViewer(i) {
+async function openViewer(it, i, items = G.items) {
+  V.items = items;
   V.idx = i; V.scale = 1; V.tx = V.ty = 0;
-  const it = G.items[i];
   $("#viewer").hidden = false;
   const img = $("#viewer-img");
   img.src = it.scan_status === "ok" && it.volume_status === "online"
@@ -241,7 +248,7 @@ async function openViewer(i) {
 }
 function vStep(d) {
   const n = V.idx + d;
-  if (n >= 0 && n < G.items.length) openViewer(n);
+  if (n >= 0 && n < V.items.length) openViewer(V.items[n], n, V.items);
 }
 $("#viewer-close").onclick = () => { $("#viewer").hidden = true; };
 $("#viewer-prev").onclick = () => vStep(-1);
