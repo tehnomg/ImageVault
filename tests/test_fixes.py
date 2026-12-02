@@ -15,7 +15,7 @@ def test_migrations_upgrade_from_v1(tmp_path):
     c.executescript((MIGRATIONS_DIR / "0001_initial.sql").read_text(encoding="utf-8"))
     c.execute("PRAGMA user_version=1")
     db.migrate()
-    assert c.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert c.execute("PRAGMA user_version").fetchone()[0] == 4
     assert c.execute("SELECT name FROM sqlite_master WHERE name='auth_sessions'").fetchone()
     cols = [r["name"] for r in c.execute("PRAGMA table_info(volumes)")]
     assert "identity_warning" in cols
@@ -118,7 +118,6 @@ def test_migration_creates_verified_prechange_backup(tmp_path):
     db = Database(db_path)
     conn = db.conn()
     for version in (1, 2, 3):
-        migration = MIGRATIONS_DIR / f"{version:04d}_" 
         path = next(MIGRATIONS_DIR.glob(f"{version:04d}_*.sql"))
         conn.executescript(path.read_text(encoding="utf-8"))
         conn.execute(f"PRAGMA user_version={version}")
