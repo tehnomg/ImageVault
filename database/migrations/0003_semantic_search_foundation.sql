@@ -69,28 +69,27 @@ END;
 CREATE TABLE IF NOT EXISTS image_embeddings (
   id                 TEXT PRIMARY KEY,
   image_id           TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
-  model_id           TEXT NOT NULL,
-  model_revision     TEXT NOT NULL DEFAULT '',
-  backend            TEXT,
-  vector_dim         INTEGER NOT NULL CHECK(vector_dim > 0),
-  vector_dtype       TEXT NOT NULL DEFAULT 'float32'
-                     CHECK(vector_dtype IN ('float32','float16','int8')),
-  vector_data        BLOB NOT NULL,
-  normalized         INTEGER NOT NULL DEFAULT 1 CHECK(normalized IN (0,1)),
-  preprocess_version TEXT NOT NULL,
-  prompt_version     TEXT,
-  source_sha256      TEXT NOT NULL,
-  stale              INTEGER NOT NULL DEFAULT 0 CHECK(stale IN (0,1)),
-  created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  model_id            TEXT NOT NULL,
+  model_revision      TEXT NOT NULL DEFAULT '',
+  backend             TEXT,
+  vector_dim          INTEGER NOT NULL CHECK(vector_dim > 0),
+  vector_dtype        TEXT NOT NULL DEFAULT 'float32'
+                      CHECK(vector_dtype IN ('float32','float16')),
+  vector_data         BLOB NOT NULL,
+  normalized          INTEGER NOT NULL DEFAULT 1 CHECK(normalized IN (0,1)),
+  preprocess_version  TEXT NOT NULL,
+  prompt_version      TEXT NOT NULL DEFAULT '',
+  source_sha256       TEXT NOT NULL CHECK(length(source_sha256) = 64),
+  stale               INTEGER NOT NULL DEFAULT 0 CHECK(stale IN (0,1)),
+  created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   CHECK(
     (vector_dtype = 'float32' AND length(vector_data) = vector_dim * 4) OR
-    (vector_dtype = 'float16' AND length(vector_data) = vector_dim * 2) OR
-    (vector_dtype = 'int8' AND length(vector_data) = vector_dim)
+    (vector_dtype = 'float16' AND length(vector_data) = vector_dim * 2)
   ),
-  UNIQUE(image_id, model_id, model_revision, preprocess_version)
+  UNIQUE(image_id, model_id, model_revision, preprocess_version, prompt_version)
 );
 CREATE INDEX IF NOT EXISTS ix_embeddings_model
-  ON image_embeddings(model_id, model_revision, vector_dim);
+  ON image_embeddings(model_id, model_revision, vector_dim, preprocess_version, prompt_version);
 CREATE INDEX IF NOT EXISTS ix_embeddings_image
   ON image_embeddings(image_id);
 CREATE INDEX IF NOT EXISTS ix_embeddings_current
