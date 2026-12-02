@@ -149,7 +149,7 @@ async function loadImages() {
   $("#pg-info").textContent = `${G.page} / ${pages} · всего ${G.total}`;
 }
 
-const SEMANTIC = { active: false, requestId: 0 };
+const SEMANTIC = { requestId: 0 };
 async function runSemanticSearch() {
   const query = $("#semantic-q").value.trim();
   if (!query) {
@@ -172,7 +172,7 @@ async function runSemanticSearch() {
     const data = await api("/api/semantic/search?" + params);
     if (requestId !== SEMANTIC.requestId) return;
     const items = data.items || [];
-    $("#semantic-status").textContent = `Найдено: ${items.length} · модель: EmbeddingGemma 2`;
+    $("#semantic-status").textContent = `Показано результатов: ${items.length}`;
     if (!items.length) {
       $("#semantic-results").innerHTML = '<div class="muted semantic-empty">В индексе пока нет подходящих изображений.</div>';
       return;
@@ -203,7 +203,6 @@ $("#semantic-q").addEventListener("keydown", e => {
 });
 $("#semantic-clear").onclick = () => {
   SEMANTIC.requestId++;
-  SEMANTIC.active = false;
   $("#semantic-q").value = "";
   $("#semantic-status").textContent = "";
   $("#semantic-results").hidden = true;
