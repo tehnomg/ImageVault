@@ -206,7 +206,7 @@ function downloadSearchJSON() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   const safeQuery = SEMANTIC.lastExport.query.toLowerCase()
-    .replace(/[^\\p{L}\\p{N}-]+/gu, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "query";
+    .replace(/[^\p{L}\p{N}-]+/gu, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "query";
   a.href = url;
   a.download = `imagevault-${SEMANTIC.lastExport.search_type}-${safeQuery}.json`;
   document.body.appendChild(a);
