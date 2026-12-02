@@ -1,0 +1,107 @@
+import uuid
+from io import BytesIO
+
+import numpy as np
+from PIL import Image
+
+from config import Config
+from core.embeddings import EmbeddingClient
+from database.db import Database
+from services.catalog import CatalogService
+
+
+def _catalog(tmp_path):
+    anchor = tmp_path / "volume"
+    root = anchor / "collection"
+    root.mkdir(parents=True)
+    source = root / "query.png"
+    Image.new("RGB", (80, 60), "white").save(source)
+
+    cfg = Config(data_dir=tmp_path / "data")
+    for path in (cfg.data_dir, cfg.thumbs_dir, cfg.logs_dir, cfg.backups_dir):
+        path.mkdir(parents=True, exist_ok=True)
+    db = Database(cfg.db_path)
+    db.init()
+    volume_id = uuid.uuid4().hex
+    conn = db.conn()
+    conn.execute(
+        "INSERT INTO volumes (id,anchor,status) VALUES (?,?,'online')",
+        (volume_id, str(anchor)),
+    )
+    ids = []
+    for name, color in (("query.png", "white"), ("candidate.png", "black")):
+        path = root / name
+        Image.new("RGB", (80, 60), color).save(path)
+        image_id = uuid.uuid4().hex
+        conn.execute(
+            "INSERT INTO images (id,volume_id,relative_path,filename,extension,scan_status) "
+            "VALUES (?,?,?,?,?,'ok')",
+            (image_id, volume_id, f"collection/{name}", name, ".png"),
+        )
+        ids.append(image_id)
+    return CatalogService(db, cfg), ids, root
+
+
+def _store_vector(service, image_id, vector):
+    import hashlib
+    from core import embeddings, fingerprints
+    path = service.image_file(image_id)
+    source_sha = fingerprints.sha256_file(path)
+    service.db.conn().execute(
+        "INSERT INTO image_embeddings "
+        "(id,image_id,model_id,model_revision,backend,vector_dim,vector_dtype,"
+        "vector_data,normalized,preprocess_version,prompt_version,source_sha256,stale) "
+        "VALUES (?,?,?,?,?,?, 'float32', ?,1,?,?,?,0)",
+        (uuid.uuid4().hex, image_id, service.cfg.embedding_model_id,
+         service.cfg.embedding_model_revision, service.cfg.embedding_backend,
+         service.cfg.embedding_dimension, np.asarray(vector, dtype="<f4").tobytes(),
+         embeddings.IMAGE_PREPROCESS_VERSION, embeddings.IMAGE_PROMPT_VERSION, source_sha),
+    )
+
+
+def test_catalog_image_similarity_reuses_vector_and_excludes_query(tmp_path, monkeypatch):
+    service, ids, _ = _catalog(tmp_path)
+    query = np.zeros(768, dtype=np.float32)
+    query[0] = 1.0
+    candidate = query.copy()
+    _store_vector(service, ids[0], query)
+    _store_vector(service, ids[1], candidate)
+
+    def no_server(*args, **kwargs):
+        raise AssertionError("catalog image search must not call embedding server")
+    monkeypatch.setattr(EmbeddingClient, "embed_image", no_server)
+    monkeypatch.setattr(EmbeddingClient, "embed_query", no_server)
+
+    result = service.search_similar_image(ids[0], limit=10)
+    assert result["query_source"] == "catalog"
+    assert result["query_image_id"] == ids[0]
+    assert [item["image_id"] for item in result["items"]] == [ids[1]]
+    assert result["items"][0]["score"] == 1.0
+
+
+def test_uploaded_image_similarity_embeds_once_and_does_not_persist_upload(tmp_path, monkeypatch):
+    service, ids, _ = _catalog(tmp_path)
+    candidate = np.zeros(768, dtype=np.float32)
+    candidate[0] = 1.0
+    _store_vector(service, ids[1], candidate)
+    calls = []
+
+    def fake_embed(self, data):
+        calls.append(data)
+        vector = np.zeros(768, dtype=np.float32)
+        vector[0] = 1.0
+        return vector
+
+    monkeypatch.setattr(EmbeddingClient, "embed_image_bytes", fake_embed)
+    buffer = BytesIO()
+    Image.new("RGB", (20, 10), "white").save(buffer, format="PNG")
+    uploaded = buffer.getvalue()
+
+    result = service.search_similar_image_bytes(uploaded, limit=10)
+    assert result["query_source"] == "upload"
+    assert [item["image_id"] for item in result["items"]] == [ids[1]]
+    assert len(calls) == 1
+    assert calls[0] == uploaded
+    assert service.db.conn().execute(
+        "SELECT COUNT(*) AS n FROM image_embeddings"
+    ).fetchone()["n"] == 1
