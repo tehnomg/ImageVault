@@ -52,6 +52,7 @@ can coexist. The first adapter is optional local Tesseract; see `docs/OCR.md`.
 ## Processing policy
 
 - Initial catalog scan stays lightweight.
+- The first OCR adapter is optional local Tesseract; it is not installed or launched automatically by ImageVault.
 - OCR, classification, fingerprints and embeddings run as cancellable background jobs.
 - Model/preprocessing/prompt profiles remain distinct.
 - Cropped images are not considered duplicates by the initial duplicate workflow.
