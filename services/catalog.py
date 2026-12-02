@@ -155,7 +155,11 @@ class CatalogService:
                 cached = conn.execute(
                     "SELECT sha256, algo_version FROM fingerprints WHERE image_id=?", (iid,)
                 ).fetchone()
-                if (cached and cached["sha256"] == current_sha\n                        and cached["algo_version"] == fingerprints.ALGORITHM_VERSION):
+                if (
+                    cached
+                    and cached["sha256"] == current_sha
+                    and cached["algo_version"] == fingerprints.ALGORITHM_VERSION
+                ):
                     stats["unchanged"] += 1
                 else:
                     result = fingerprints.compute_fingerprint(source)
@@ -168,6 +172,10 @@ class CatalogService:
                             repo.mark_analyses_stale(tx, iid)
                             tx.execute(
                                 "DELETE FROM duplicate_members WHERE image_id=?", (iid,)
+                            )
+                            tx.execute(
+                                "DELETE FROM duplicate_groups WHERE id NOT IN "
+                                "(SELECT DISTINCT group_id FROM duplicate_members)"
                             )
                         fingerprints.store_fingerprint(tx, iid, result)
                     stats["computed"] += 1
