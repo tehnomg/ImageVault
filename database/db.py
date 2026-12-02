@@ -1,5 +1,5 @@
 from __future__ import annotations
-import logging, sqlite3, threading
+import logging, os, sqlite3, threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,6 +47,9 @@ class Database:
         for n, f in migs:
             if n <= current:
                 continue
+            # Snapshot existing catalogs before applying any schema change.
+            if current > 0 and c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
+                self._backup_before_migration(n)
             sql = f.read_text(encoding="utf-8")
             log.info("applying migration %04d (%s)", n, f.name)
             try:
@@ -71,7 +74,35 @@ class Database:
             c.execute("ROLLBACK")
             raise
 
+    def _backup_before_migration(self, migration_number: int) -> Path:
+        backup_dir = self.path.parent / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        destination = backup_dir / f"{self.path.stem}.pre-migration-{migration_number:04d}-{stamp}.db"
+        temporary = destination.with_suffix(destination.suffix + ".tmp")
+        try:
+            self.backup(temporary)
+            check = sqlite3.connect(temporary)
+            try:
+                integrity = check.execute("PRAGMA integrity_check").fetchone()[0]
+                if integrity != "ok":
+                    raise RuntimeError(f"backup integrity_check failed: {integrity}")
+                version = check.execute("PRAGMA user_version").fetchone()[0]
+                if version != self.conn().execute("PRAGMA user_version").fetchone()[0]:
+                    raise RuntimeError("backup schema version does not match source")
+            finally:
+                check.close()
+            os.replace(temporary, destination)
+            log.info("verified pre-migration backup created: %s", destination)
+            return destination
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            log.exception("refusing migration %04d: verified backup could not be created", migration_number)
+            raise
+
     def backup(self, dest: Path):
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         dst = sqlite3.connect(dest)
         try:
             self.conn().backup(dst)
