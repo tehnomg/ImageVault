@@ -32,15 +32,15 @@ def _embedding(conn, image_id, *, prompt_version="", dtype="float32", vector=Non
     )
 
 
-def test_semantic_migration_creates_tables_and_ocr_fts(tmp_path):
+def test_canonical_schema_creates_ocr_fts(tmp_path):
     db = Database(tmp_path / "imagevault.db")
     db.init()
     conn = db.conn()
     image_id = _image(conn)
     ocr_id = uuid.uuid4().hex
     conn.execute(
-        "INSERT INTO image_ocr (id, image_id, engine, text_content) VALUES (?, ?, ?, ?)",
-        (ocr_id, image_id, "test-ocr", "Strata connection error"),
+        "INSERT INTO image_ocr (id, image_id, engine, text_content, source_sha256) VALUES (?, ?, ?, ?, ?)",
+        (ocr_id, image_id, "test-ocr", "Strata connection error", "a" * 64),
     )
     rows = conn.execute(
         "SELECT image_id FROM image_ocr_fts WHERE image_ocr_fts MATCH ?", ("Strata",)
@@ -103,8 +103,8 @@ def test_source_change_marks_derived_results_stale_but_keeps_user_labels(tmp_pat
         (user_id, image_id, "image_type", "reference"),
     )
     conn.execute(
-        "INSERT INTO image_ocr (id, image_id, engine, text_content) VALUES (?, ?, ?, ?)",
-        (uuid.uuid4().hex, image_id, "test-ocr", "sample text"),
+        "INSERT INTO image_ocr (id, image_id, engine, text_content, source_sha256) VALUES (?, ?, ?, ?, ?)",
+        (uuid.uuid4().hex, image_id, "test-ocr", "sample text", "a" * 64),
     )
     _embedding(conn, image_id, prompt_version="source-change")
     repo.mark_analyses_stale(conn, image_id)
