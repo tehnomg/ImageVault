@@ -74,7 +74,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return await call_next(request)
 
     for r in (routes_auth.router, routes_volumes.router,
-              routes_images.router, routes_jobs.router, routes_duplicates.router):
+              routes_images.router, routes_jobs.router, routes_duplicates.router, routes_ocr.router):
         app.include_router(r)
 
     @app.get("/")
