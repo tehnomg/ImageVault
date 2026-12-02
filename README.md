@@ -40,6 +40,8 @@ SQLite (WAL). При первом запуске пустая БД создаё�
 
     python tools\backup_db.py
 
+OCR — отдельная фоновая операция; для неё требуется отдельно установленный Tesseract OCR с языковыми пакетами (по умолчанию `rus+eng`). ImageVault не устанавливает и не запускает OCR-движок автоматически. См. `docs/OCR.md`.
+
 ## Данные
 
 `data/imagevault.db`, `data/thumbnails/`, `data/logs/`, `data/config.json`
