@@ -47,6 +47,7 @@ def tesseract_info(command: str | None = None, languages: str = "rus+eng") -> di
         listed = subprocess.run(
             [executable, "--list-langs"], capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=10, check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ).stdout.splitlines()
     except (OSError, subprocess.SubprocessError) as exc:
         raise OCRUnavailableError(f"Cannot query Tesseract: {exc}") from exc
