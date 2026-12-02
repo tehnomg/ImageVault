@@ -706,6 +706,10 @@ class CatalogService:
 
                 try:
                     vector = client.embed_image(source)
+                except embeddings.EmbeddingProtocolError as exc:
+                    # A server/protocol failure affects every image; fail the job
+                    # immediately instead of repeating a long timeout per file.
+                    raise ServiceError("unavailable", str(exc)) from exc
                 except Exception as exc:
                     stats["failed"] += 1
                     log.warning("Embedding failed for image %s: %s", iid, exc)
