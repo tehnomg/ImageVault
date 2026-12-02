@@ -1,7 +1,9 @@
 # Full-resolution duplicate confirmation
 
 This stage consumes perceptual-hash candidates from one explicitly registered root
-and reads only the original files belonging to those candidate pairs. It does not
+and reads only the original files belonging to those candidate pairs. Original files
+are decoded directly; the comparison raster is normalized and capped at 2400 pixels
+on the longest side to bound CPU and memory. It does not
 rescan the root, create transitive groups, move files, or delete anything.
 
 ## Workflow
