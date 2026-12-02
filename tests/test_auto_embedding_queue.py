@@ -3,7 +3,6 @@ import uuid
 
 from config import Config
 from core import embeddings
-from core.embeddings import EmbeddingClient
 from database.db import Database
 from database import repository as repo
 from services.catalog import CatalogService
