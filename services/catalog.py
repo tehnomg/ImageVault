@@ -950,7 +950,7 @@ class CatalogService:
             vector = client.embed_image_bytes(image_data)
         except embeddings.EmbeddingProtocolError as exc:
             raise ServiceError("unavailable", str(exc)) from exc
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
             raise ServiceError("bad_request", f"Unsupported or invalid image: {exc}") from exc
         result = self._search_embedding_vector(vector, limit=limit)
         result["query_source"] = "upload"
