@@ -7,7 +7,7 @@ from tests.util import register_and_scan, find_image, rescan
 def test_migrations_fresh(tmp_path):
     db = Database(tmp_path / "x.db")
     db.init()
-    assert db.conn().execute("PRAGMA user_version").fetchone()[0] == 2
+    assert db.conn().execute("PRAGMA user_version").fetchone()[0] == 3
 
 def test_migrations_upgrade_from_v1(tmp_path):
     db = Database(tmp_path / "x.db")
@@ -15,7 +15,7 @@ def test_migrations_upgrade_from_v1(tmp_path):
     c.executescript((MIGRATIONS_DIR / "0001_initial.sql").read_text(encoding="utf-8"))
     c.execute("PRAGMA user_version=1")
     db.migrate()
-    assert c.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert c.execute("PRAGMA user_version").fetchone()[0] == 3
     assert c.execute("SELECT name FROM sqlite_master WHERE name='auth_sessions'").fetchone()
     cols = [r["name"] for r in c.execute("PRAGMA table_info(volumes)")]
     assert "identity_warning" in cols
