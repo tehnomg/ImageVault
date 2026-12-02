@@ -8,7 +8,7 @@
   user-authored classifications are retained.
 - docs/SEMANTIC_SEARCH.md describes provenance, invalidation and external embedding-server boundary.
 
-## [0.2.0] - 2026-11-11
+- Added SHA-256, orientation-normalized pixel hash, pHash and dHash extraction with source-change verification.\n- Added cancellable root-level fingerprint jobs and duplicate candidate API; candidate pairs are freshness-checked before being returned.\n- Visual candidates are pairwise and explicitly unconfirmed; no automatic deletion or transitive grouping.\n\n## [0.2.0] - 2026-11-11
 ### Added
 - Cookie-сессии для браузера: /api/auth/login|logout|status, таблица auth_sessions (миграция 0002).
 - Механизм миграций SQLite по PRAGMA user_version (database/migrations/, транзакционно, с откатом).
