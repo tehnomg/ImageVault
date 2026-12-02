@@ -67,13 +67,12 @@ class EmbeddingClient:
 
     def _post(self, payload: dict) -> np.ndarray:
         try:
-            response = httpx.post(
-                self.base_url + "/v1/embeddings",
-                json=payload,
-                timeout=self.timeout,
-                trust_env=False,
-            )
-            response.raise_for_status()
+            with httpx.Client(timeout=self.timeout, trust_env=False) as client:
+                response = client.post(
+                    self.base_url + "/v1/embeddings",
+                    json=payload,
+                )
+                response.raise_for_status()
         except httpx.HTTPError as exc:
             raise EmbeddingProtocolError(
                 f"Embedding server request failed: {exc}"
