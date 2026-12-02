@@ -21,22 +21,39 @@ class FakeResponse:
         return {"data": [{"embedding": self.vector}]}
 
 
+def install_fake_client(monkeypatch, captured, response):
+    class FakeClient:
+        def __init__(self, *, timeout, trust_env):
+            captured["timeout"] = timeout
+            captured["trust_env"] = trust_env
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, *, json):
+            captured["url"] = url
+            captured["payload"] = json
+            return response
+
+    monkeypatch.setattr("core.embeddings.httpx.Client", FakeClient)
+
+
 def test_text_embedding_uses_search_query_prefix_and_normalizes(monkeypatch, tmp_path):
     cfg = Config(data_dir=tmp_path / "data")
     captured = {}
     raw = [3.0, 4.0] + [0.0] * 766
+    install_fake_client(monkeypatch, captured, FakeResponse(raw))
 
-    def fake_post(url, *, json, timeout):
-        captured.update(url=url, payload=json, timeout=timeout)
-        return FakeResponse(raw)
-
-    monkeypatch.setattr("core.embeddings.httpx.post", fake_post)
     vector = EmbeddingClient(cfg).embed_query("  red car  ")
     assert captured["url"] == "http://127.0.0.1:1234/v1/embeddings"
     assert captured["payload"] == {
         "model": "embeddinggemma-2",
         "input": "task: search result | query: red car",
     }
+    assert captured["trust_env"] is False
     assert vector.shape == (768,)
     assert np.isclose(np.linalg.norm(vector), 1.0)
     assert np.isclose(vector[0], 0.6)
@@ -51,11 +68,9 @@ def test_image_embedding_uses_verified_nested_image_url_payload(monkeypatch, tmp
     image.save(source, exif=exif)
 
     captured = {}
-    def fake_post(url, *, json, timeout):
-        captured.update(url=url, payload=json)
-        return FakeResponse([1.0] + [0.0] * 767)
-
-    monkeypatch.setattr("core.embeddings.httpx.post", fake_post)
+    install_fake_client(
+        monkeypatch, captured, FakeResponse([1.0] + [0.0] * 767)
+    )
     vector = EmbeddingClient(Config(data_dir=tmp_path / "data")).embed_image(source)
     content = captured["payload"]["input"][0]["content"][0]
     assert content["type"] == "image_url"
@@ -75,9 +90,7 @@ def test_embedding_client_rejects_non_loopback_and_wrong_dimensions(tmp_path, mo
         EmbeddingClient(cfg)
 
     cfg.embedding_api_base = "http://127.0.0.1:1234"
-    monkeypatch.setattr(
-        "core.embeddings.httpx.post",
-        lambda *args, **kwargs: FakeResponse([1.0, 2.0]),
-    )
+    captured = {}
+    install_fake_client(monkeypatch, captured, FakeResponse([1.0, 2.0]))
     with pytest.raises(EmbeddingProtocolError, match="dimension mismatch"):
         EmbeddingClient(cfg).embed_query("test")
