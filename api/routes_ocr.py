@@ -19,7 +19,7 @@ def ocr_status(cat=Depends(get_catalog)):
     try:
         info = ocr.tesseract_info(cat.cfg.tesseract_cmd, cat.cfg.ocr_languages)
         return {"available": True, **info}
-    except ocr.OCRUnavailableError as exc:
+    except (ocr.OCRUnavailableError, ValueError) as exc:
         return {"available": False, "error": str(exc)}
 
 
