@@ -15,7 +15,7 @@ def fingerprint_root(root_id: str, cat=Depends(get_catalog)):
 def duplicate_candidates(
     phash_threshold: int = Query(8, ge=0, le=32),
     dhash_threshold: int = Query(12, ge=0, le=32),
-    max_aspect_ratio_delta: float = Query(0.03, ge=0.0, le=0.25),
+    max_aspect_ratio_delta: float = Query(0.15, ge=0.0, le=0.25),
     cat=Depends(get_catalog),
 ):
     """Return exact duplicate pairs and unconfirmed visual candidates."""
