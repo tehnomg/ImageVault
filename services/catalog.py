@@ -758,6 +758,7 @@ class CatalogService:
     def search_semantic(self, query: str, limit: int = 100):
         import numpy as np
 
+        limit = min(200, max(1, int(limit)))
         try:
             client = embeddings.EmbeddingClient(self.cfg)
             query_vector = client.embed_query(query)
@@ -817,7 +818,7 @@ class CatalogService:
                 )
         scored.sort(key=lambda item: item["score"], reverse=True)
         return {"query": query, "total": min(len(scored), limit),
-                "items": scored[:min(200, max(1, int(limit)))]}
+                "items": scored[:limit]}
 
     def embedding_status(self):
         try:
