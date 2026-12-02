@@ -391,6 +391,8 @@ class CatalogService:
             ocr.tesseract_info(self.cfg.tesseract_cmd, self.cfg.ocr_languages)
         except ocr.OCRUnavailableError as exc:
             raise ServiceError("unavailable", str(exc)) from exc
+        except ValueError as exc:
+            raise ServiceError("bad_request", str(exc)) from exc
         return repo.create_job(
             conn, "ocr_root", {"root_id": root_id, "languages": self.cfg.ocr_languages},
             priority=6,
