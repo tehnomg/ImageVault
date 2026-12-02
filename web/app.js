@@ -148,6 +148,71 @@ async function loadImages() {
   const pages = Math.max(1, Math.ceil(G.total / G.pageSize));
   $("#pg-info").textContent = `${G.page} / ${pages} · всего ${G.total}`;
 }
+
+const SEMANTIC = { active: false, requestId: 0 };
+async function runSemanticSearch() {
+  const query = $("#semantic-q").value.trim();
+  if (!query) {
+    $("#semantic-status").textContent = "Введите поисковый запрос";
+    return;
+  }
+  const requestId = ++SEMANTIC.requestId;
+  const button = $("#semantic-search");
+  button.disabled = true;
+  $("#semantic-status").textContent = "Ищу…";
+  $("#semantic-results").hidden = false;
+  $("#semantic-results").innerHTML = '<div class="muted semantic-empty">Выполняется семантический поиск…</div>';
+  $("#grid").hidden = true;
+  document.querySelector(".pager").hidden = true;
+  try {
+    const params = new URLSearchParams({
+      q: query,
+      limit: $("#semantic-limit").value
+    });
+    const data = await api("/api/semantic/search?" + params);
+    if (requestId !== SEMANTIC.requestId) return;
+    const items = data.items || [];
+    $("#semantic-status").textContent = `Найдено: ${items.length} · модель: EmbeddingGemma 2`;
+    if (!items.length) {
+      $("#semantic-results").innerHTML = '<div class="muted semantic-empty">В индексе пока нет подходящих изображений.</div>';
+      return;
+    }
+    $("#semantic-results").innerHTML = '<div class="semantic-grid">' + items.map(item => {
+      const id = encodeURIComponent(item.image_id);
+      const thumb = `/api/images/${id}/thumbnail`;
+      const image = `<img loading="lazy" src="${thumb}" alt="" onerror="this.hidden=true">`;
+      const name = esc(item.filename);
+      const path = esc(item.relative_path);
+      const score = Number(item.score).toFixed(3);
+      const body = `${image}<div class="semantic-card-info"><b title="${name}">${name}</b><span class="muted" title="${path}">${path}</span><span class="semantic-score">Сходство: ${score}</span></div>`;
+      return item.source_verified
+        ? `<a class="semantic-card" href="/api/images/${id}/original" target="_blank" rel="noopener">${body}</a>`
+        : `<div class="semantic-card semantic-offline">${body}<div class="muted">Источник сейчас недоступен</div></div>`;
+    }).join("") + "</div>";
+  } catch (e) {
+    if (requestId !== SEMANTIC.requestId) return;
+    $("#semantic-status").textContent = "Ошибка поиска";
+    $("#semantic-results").innerHTML = `<div class="err semantic-empty">${esc(e.message)}</div>`;
+  } finally {
+    if (requestId === SEMANTIC.requestId) button.disabled = false;
+  }
+}
+$("#semantic-search").onclick = runSemanticSearch;
+$("#semantic-q").addEventListener("keydown", e => {
+  if (e.key === "Enter") runSemanticSearch();
+});
+$("#semantic-clear").onclick = () => {
+  SEMANTIC.requestId++;
+  SEMANTIC.active = false;
+  $("#semantic-q").value = "";
+  $("#semantic-status").textContent = "";
+  $("#semantic-results").hidden = true;
+  $("#semantic-results").innerHTML = "";
+  $("#semantic-search").disabled = false;
+  $("#grid").hidden = false;
+  document.querySelector(".pager").hidden = false;
+};
+
 $("#f-apply").onclick = () => { G.page = 1; loadImages().catch(e => alert(e.message)); };
 $("#pg-prev").onclick = () => { if (G.page > 1) { G.page--; loadImages(); } };
 $("#pg-next").onclick = () => { if (G.page * G.pageSize < G.total) { G.page++; loadImages(); } };
