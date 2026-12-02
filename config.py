@@ -17,6 +17,9 @@ class Config:
     skip_hidden: bool = True
     extra_exclude_dirs: list = field(default_factory=list)
     auth_token: str | None = None
+    tesseract_cmd: str | None = None
+    ocr_languages: str = "rus+eng"
+    ocr_timeout_seconds: int = 180
 
     @property
     def db_path(self) -> Path: return self.data_dir / "imagevault.db"
