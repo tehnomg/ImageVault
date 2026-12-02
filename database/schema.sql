@@ -369,3 +369,10 @@ CREATE INDEX IF NOT EXISTS ix_duplicate_confirmations_current
 CREATE INDEX IF NOT EXISTS ix_duplicate_confirmations_right
   ON duplicate_confirmations(right_image_id, stale);
 
+
+-- Hash of the exact canonical schema used to create this disposable database.
+CREATE TABLE IF NOT EXISTS schema_state (
+  singleton    INTEGER PRIMARY KEY CHECK(singleton = 1),
+  schema_sha256 TEXT NOT NULL CHECK(length(schema_sha256) = 64),
+  created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
