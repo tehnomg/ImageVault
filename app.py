@@ -12,7 +12,7 @@ from core.errors import ServiceError, HTTP_CODES
 from core.job_manager import JobManager
 from database.db import Database
 from services.catalog import CatalogService
-from api import routes_auth, routes_volumes, routes_images, routes_jobs, routes_duplicates
+from api import routes_auth, routes_volumes, routes_images, routes_jobs, routes_duplicates, routes_ocr
 
 log = logging.getLogger("imagevault.app")
 AUTH_EXEMPT = {"/api/auth/login", "/api/auth/logout", "/api/auth/status"}
@@ -42,6 +42,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     jm.register("thumbnail", catalog.run_thumbnail)
     jm.register("fingerprint_root", catalog.run_fingerprint_root)
     jm.register("confirm_duplicates_root", catalog.run_duplicate_confirmation_root)
+    jm.register("ocr_images", catalog.run_ocr_images)
+    jm.register("ocr_root", catalog.run_ocr_images)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
