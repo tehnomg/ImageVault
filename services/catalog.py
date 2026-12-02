@@ -1,7 +1,7 @@
 from __future__ import annotations
 import logging, uuid
 from pathlib import Path
-from core import image_loader, scanner, volume_manager as vm, fingerprints, duplicate_finder, duplicate_confirmation
+from core import image_loader, scanner, volume_manager as vm, fingerprints, duplicate_finder, duplicate_confirmation, ocr
 from core.errors import ServiceError
 from core.paths import safe_join, path_key
 from database import repository as repo
@@ -346,6 +346,221 @@ class CatalogService:
                          f"Проверка дубликатов: {index}/{len(pairs)}; "
                          f"подтверждено {stats['confirmed']}; ошибок {stats['failed']}")
         return stats
+
+    def request_ocr_images(self, image_ids: list[str]) -> str:
+        ids = list(dict.fromkeys(str(i) for i in image_ids if i))
+        if not ids:
+            raise ServiceError("bad_request", "select at least one image for OCR")
+        if len(ids) > 500:
+            raise ServiceError("bad_request", "OCR selection is limited to 500 images per job")
+        try:
+            ocr.tesseract_info(self.cfg.tesseract_cmd, self.cfg.ocr_languages)
+        except ocr.OCRUnavailableError as exc:
+            raise ServiceError("unavailable", str(exc)) from exc
+        for iid in ids:
+            row = repo.get_image(self.db.conn(), iid)
+            if not row:
+                raise ServiceError("not_found", f"image not found: {iid}")
+            if row["volume_status"] != "online":
+                raise ServiceError("offline", f"image volume is offline: {iid}")
+            if row["scan_status"] != "ok":
+                raise ServiceError("bad_request", f"image is not readable in catalog: {iid}")
+        return repo.create_job(
+            self.db.conn(), "ocr_images",
+            {"image_ids": ids, "languages": self.cfg.ocr_languages}, priority=6,
+        )
+
+    def request_ocr_root(self, root_id: str) -> str:
+        conn = self.db.conn()
+        root = repo.get_root(conn, root_id)
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        volume = repo.get_volume(conn, root["volume_id"])
+        if not volume or volume["status"] != "online":
+            raise ServiceError("offline", "volume is offline")
+        active = conn.execute(
+            "SELECT 1 FROM jobs WHERE kind='ocr_root' "
+            "AND status IN ('pending','running') "
+            "AND json_extract(payload_json,'$.root_id')=? LIMIT 1", (root_id,)
+        ).fetchone()
+        if active:
+            raise ServiceError("conflict", "OCR already queued or running for this root")
+        try:
+            ocr.tesseract_info(self.cfg.tesseract_cmd, self.cfg.ocr_languages)
+        except ocr.OCRUnavailableError as exc:
+            raise ServiceError("unavailable", str(exc)) from exc
+        return repo.create_job(
+            conn, "ocr_root", {"root_id": root_id, "languages": self.cfg.ocr_languages},
+            priority=6,
+        )
+
+    def run_ocr_images(self, payload, ctx):
+        conn = self.db.conn()
+        languages = payload.get("languages") or self.cfg.ocr_languages
+        info = ocr.tesseract_info(self.cfg.tesseract_cmd, languages)
+        if "root_id" in payload:
+            root = repo.get_root(conn, payload["root_id"])
+            if not root:
+                raise ServiceError("not_found", "root not found")
+            volume = repo.get_volume(conn, root["volume_id"])
+            if not volume or volume["status"] != "online":
+                raise ServiceError("offline", "volume went offline")
+            prefix = path_key(root["relative_path"].strip("/"))
+            rows = conn.execute(
+                "SELECT id, relative_path FROM images "
+                "WHERE volume_id=? AND scan_status='ok' ORDER BY relative_path",
+                (volume["id"],),
+            ).fetchall()
+            image_ids = [
+                row["id"] for row in rows
+                if not prefix or path_key(row["relative_path"]) == prefix
+                or path_key(row["relative_path"]).startswith(prefix + "/")
+            ]
+        else:
+            image_ids = list(dict.fromkeys(payload.get("image_ids") or []))
+
+        stats = {"total": len(image_ids), "processed": 0, "unchanged": 0,
+                 "stale": 0, "failed": 0, "characters": 0}
+        for index, iid in enumerate(image_ids, 1):
+            ctx.checkpoint()
+            try:
+                row = repo.get_image(conn, iid)
+                if not row or row["volume_status"] != "online" or row["scan_status"] != "ok":
+                    stats["failed"] += 1
+                    continue
+                source = self.image_file(iid)
+                source_sha = fingerprints.sha256_file(source)
+                cached = conn.execute(
+                    "SELECT 1 FROM image_ocr WHERE image_id=? AND engine='tesseract' "
+                    "AND engine_version=? AND language=? AND source_sha256=? "
+                    "AND stale=0 AND status='completed' LIMIT 1",
+                    (iid, info["version"], languages, source_sha),
+                ).fetchone()
+                if cached:
+                    stats["unchanged"] += 1
+                    continue
+
+                try:
+                    result = ocr.recognize_image(
+                        source, executable=info["executable"], languages=languages,
+                        timeout_seconds=self.cfg.ocr_timeout_seconds,
+                    )
+                except Exception as exc:
+                    if not fingerprints.verify_source_hash(source, source_sha):
+                        with self.db.tx() as tx:
+                            repo.mark_analyses_stale(tx, iid)
+                            repo.delete_fingerprints(tx, iid)
+                            tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (iid,))
+                            tx.execute(
+                                "DELETE FROM duplicate_groups WHERE id NOT IN "
+                                "(SELECT group_id FROM duplicate_members "
+                                "GROUP BY group_id HAVING COUNT(*) >= 2)"
+                            )
+                        stats["stale"] += 1
+                    else:
+                        with self.db.tx() as tx:
+                            tx.execute(
+                                "DELETE FROM image_ocr WHERE image_id=? AND engine='tesseract' "
+                                "AND engine_version=? AND language=?",
+                                (iid, info["version"], languages),
+                            )
+                            tx.execute(
+                                "INSERT INTO image_ocr "
+                                "(id,image_id,engine,engine_version,language,text_content,"
+                                "confidence,source_sha256,status,error,stale) "
+                                "VALUES (?,?,?,?,?,'',NULL,?,'failed',?,0)",
+                                (uuid.uuid4().hex, iid, "tesseract", info["version"],
+                                 languages, source_sha, f"{type(exc).__name__}: {exc}"[:2000]),
+                            )
+                        stats["failed"] += 1
+                    log.warning("OCR failed for image %s: %s", iid, exc)
+                    continue
+
+                if not fingerprints.verify_source_hash(source, source_sha):
+                    with self.db.tx() as tx:
+                        repo.mark_analyses_stale(tx, iid)
+                        repo.delete_fingerprints(tx, iid)
+                        tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (iid,))
+                        tx.execute(
+                            "DELETE FROM duplicate_groups WHERE id NOT IN "
+                            "(SELECT group_id FROM duplicate_members "
+                            "GROUP BY group_id HAVING COUNT(*) >= 2)"
+                        )
+                    stats["stale"] += 1
+                    continue
+
+                with self.db.tx() as tx:
+                    tx.execute(
+                        "DELETE FROM image_ocr WHERE image_id=? AND engine='tesseract' "
+                        "AND engine_version=? AND language=?",
+                        (iid, info["version"], languages),
+                    )
+                    tx.execute(
+                        "INSERT INTO image_ocr "
+                        "(id,image_id,engine,engine_version,language,text_content,"
+                        "confidence,source_sha256,status,error,stale) "
+                        "VALUES (?,?,?,?,?,?,?,?, 'completed',NULL,0)",
+                        (uuid.uuid4().hex, iid, "tesseract", info["version"],
+                         languages, result.text, result.confidence, source_sha),
+                    )
+                stats["processed"] += 1
+                stats["characters"] += len(result.text)
+            except Exception as exc:
+                stats["failed"] += 1
+                log.warning("OCR processing failed for image %s: %s", iid, exc)
+            ctx.progress(
+                index / max(1, len(image_ids)),
+                f"OCR: {index}/{len(image_ids)}; готово {stats['processed']}; "
+                f"без изменений {stats['unchanged']}; ошибок {stats['failed']}",
+            )
+        return stats
+
+    def search_ocr(self, query: str, limit: int = 100):
+        import re
+        tokens = re.findall(r"[\\w]+", query or "", flags=re.UNICODE)
+        if not tokens:
+            return {"total": 0, "items": []}
+        match = " AND ".join('"' + token.replace('"', '""') + '"' for token in tokens[:12])
+        rows = self.db.conn().execute(
+            "SELECT o.id AS ocr_id,o.image_id,o.text_content,o.confidence,o.engine,"
+            "o.engine_version,o.language,o.source_sha256,i.filename,i.relative_path,"
+            "v.status AS volume_status FROM image_ocr_fts f "
+            "JOIN image_ocr o ON o.id=f.ocr_id "
+            "JOIN images i ON i.id=o.image_id "
+            "JOIN volumes v ON v.id=i.volume_id "
+            "WHERE image_ocr_fts MATCH ? AND o.status='completed' AND o.stale=0 "
+            "ORDER BY rank LIMIT ?",
+            (match, min(200, max(1, int(limit)))),
+        ).fetchall()
+        items, stale_ids = [], set()
+        for row in rows:
+            item = dict(row)
+            if row["volume_status"] == "online":
+                try:
+                    source = self.image_file(row["image_id"])
+                    if not fingerprints.verify_source_hash(source, row["source_sha256"] or ""):
+                        stale_ids.add(row["image_id"])
+                        continue
+                    item["source_verified"] = True
+                except (OSError, ServiceError):
+                    continue
+            else:
+                item["source_verified"] = False
+            item.pop("source_sha256", None)
+            item.pop("volume_status", None)
+            items.append(item)
+        if stale_ids:
+            with self.db.tx() as tx:
+                for iid in sorted(stale_ids):
+                    repo.mark_analyses_stale(tx, iid)
+                    repo.delete_fingerprints(tx, iid)
+                    tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (iid,))
+                tx.execute(
+                    "DELETE FROM duplicate_groups WHERE id NOT IN "
+                    "(SELECT group_id FROM duplicate_members "
+                    "GROUP BY group_id HAVING COUNT(*) >= 2)"
+                )
+        return {"total": len(items), "items": items}
 
     def duplicate_candidates(
         self, phash_threshold=8, dhash_threshold=12, max_aspect_ratio_delta=0.15
