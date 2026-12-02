@@ -2,10 +2,9 @@ import json, os, shutil, sys
 import pytest
 import core.scanner as scanner_mod
 from database.db import Database, REQUIRED_TABLES
-import database.db as db_module
 from tests.util import register_and_scan, find_image, rescan
 
-def test_fresh_database_uses_canonical_schema(tmp_path):
+def test_fresh_database_uses_forward_migrations(tmp_path):
     db = Database(tmp_path / "x.db")
     db.init()
     tables = {
@@ -15,11 +14,10 @@ def test_fresh_database_uses_canonical_schema(tmp_path):
     }
     assert REQUIRED_TABLES <= tables
     assert db.conn().execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-    assert db.conn().execute("PRAGMA user_version").fetchone()[0] == 0
-    schema_hash = db.conn().execute(
-        "SELECT schema_sha256 FROM schema_state WHERE singleton=1"
-    ).fetchone()["schema_sha256"]
-    assert len(schema_hash) == 64
+    assert db.conn().execute("PRAGMA user_version").fetchone()[0] == 3
+    assert db.conn().execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_state'"
+    ).fetchone()[0] == 0
 
 
 def test_online_backup_contains_committed_database_state(tmp_path):
@@ -47,22 +45,23 @@ def test_database_init_is_idempotent(tmp_path):
 
 
 
-def test_schema_change_requires_recreating_disposable_database(tmp_path, monkeypatch):
-    db_path = tmp_path / "x.db"
+def test_newer_database_version_is_rejected_without_mutation(tmp_path):
+    db_path = tmp_path / "newer.db"
     db = Database(db_path)
     db.init()
-    changed_schema = tmp_path / "schema.sql"
-    changed_schema.write_bytes(db_module.SCHEMA_FILE.read_bytes() + b"\\n-- changed")
-    monkeypatch.setattr(db_module, "SCHEMA_FILE", changed_schema)
-    with pytest.raises(RuntimeError, match="schema has changed"):
+    db.conn().execute("PRAGMA user_version=4")
+
+    with pytest.raises(RuntimeError, match="newer than this application supports"):
         Database(db_path).init()
+
+    assert db.conn().execute("PRAGMA user_version").fetchone()[0] == 4
 
 
 def test_old_incomplete_database_is_rejected_without_mutation(tmp_path):
     db = Database(tmp_path / "old.db")
     conn = db.conn()
     conn.execute("CREATE TABLE volumes (id TEXT PRIMARY KEY)")
-    with pytest.raises(RuntimeError, match="does not upgrade old databases"):
+    with pytest.raises(RuntimeError, match="refusing to guess"):
         db.init()
     assert [r["name"] for r in conn.execute("PRAGMA table_info(volumes)")] == ["id"]
 
