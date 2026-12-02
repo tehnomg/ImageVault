@@ -249,7 +249,7 @@ class CatalogService:
                  "unchanged": 0, "stale": 0, "failed": 0}
         for index, pair in enumerate(pairs, 1):
             ctx.checkpoint()
-            left_id, right_id = pair["left_id"], pair["right_id"]
+            left_id, right_id = pair.left_id, pair.right_id
             left_fp = conn.execute("SELECT sha256 FROM fingerprints WHERE image_id=?",
                                    (left_id,)).fetchone()
             right_fp = conn.execute("SELECT sha256 FROM fingerprints WHERE image_id=?",
