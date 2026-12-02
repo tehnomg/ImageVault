@@ -142,23 +142,177 @@ async function loadImages() {
       ev.target.checked ? G.selection.add(it.id) : G.selection.delete(it.id);
       $("#sel-count").textContent = G.selection.size ? `выбрано: ${G.selection.size}` : "";
     };
-    cell.onclick = () => openViewer(i);
+    cell.onclick = () => openViewer(G.items[i], i, G.items);
     grid.appendChild(cell);
   }
   const pages = Math.max(1, Math.ceil(G.total / G.pageSize));
   $("#pg-info").textContent = `${G.page} / ${pages} · всего ${G.total}`;
 }
+
+const SEMANTIC = { requestId: 0, lastExport: null, mode: "semantic" };
+
+function renderSearchResults(items, mode) {
+  const box = $("#semantic-results");
+  if (!items.length) {
+    box.innerHTML = '<div class="muted semantic-empty">Совпадений не найдено.</div>';
+    return;
+  }
+  box.innerHTML = '<div class="semantic-grid">' + items.map(item => {
+    const id = encodeURIComponent(item.image_id);
+    const image = `<img loading="lazy" src="/api/images/${id}/thumbnail" alt="" onerror="this.hidden=true">`;
+    const name = esc(item.filename);
+    const path = esc(item.relative_path);
+    const detail = mode === "semantic"
+      ? `<span class="semantic-score">Сходство: ${Number(item.score).toFixed(4)}</span>`
+      : `<span class="ocr-preview">${esc((item.text_content || "").slice(0, 360))}</span>
+         <span class="muted">OCR: ${esc(item.engine || "?")} · ${esc(item.language || "?")} · confidence: ${item.confidence ?? "—"}</span>`;
+    const body = `${image}<div class="semantic-card-info"><b title="${name}">${name}</b><span class="muted" title="${path}">${path}</span>${detail}</div>`;
+    return item.source_verified
+      ? `<button type="button" class="semantic-card semantic-open" data-image-id="${id}">${body}</button>`
+      : `<div class="semantic-card semantic-offline">${body}<div class="muted">Источник сейчас недоступен</div></div>`;
+  }).join("") + "</div>";
+  box.querySelectorAll(".semantic-open").forEach(card => {
+    card.onclick = () => {
+      const index = items.findIndex(x => x.image_id === decodeURIComponent(card.dataset.imageId));
+      if (index >= 0) openViewer({
+        id: items[index].image_id, filename: items[index].filename,
+        scan_status: "ok", volume_status: "online"
+      }, index, items.map(x => ({
+        id: x.image_id, filename: x.filename, scan_status: "ok",
+        volume_status: x.source_verified ? "online" : "offline"
+      })));
+    };
+  });
+}
+
+function setSearchExport(mode, query, limit, data) {
+  SEMANTIC.mode = mode;
+  SEMANTIC.lastExport = {
+    schema_version: 1,
+    search_type: mode,
+    query,
+    limit: Number(limit),
+    exported_at: new Date().toISOString(),
+    total: data.total ?? (data.items || []).length,
+    items: data.items || []
+  };
+  $("#search-export").disabled = false;
+}
+
+function downloadSearchJSON() {
+  if (!SEMANTIC.lastExport) return;
+  const payload = JSON.stringify(SEMANTIC.lastExport, null, 2);
+  const blob = new Blob([payload], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  const safeQuery = SEMANTIC.lastExport.query.toLowerCase()
+    .replace(/[^\p{L}\p{N}-]+/gu, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "query";
+  a.href = url;
+  a.download = `imagevault-${SEMANTIC.lastExport.search_type}-${safeQuery}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+$("#search-export").onclick = downloadSearchJSON;
+
+async function runSemanticSearch() {
+  const query = $("#semantic-q").value.trim();
+  if (!query) {
+    $("#semantic-status").textContent = "Введите поисковый запрос";
+    return;
+  }
+  const requestId = ++SEMANTIC.requestId;
+  const button = $("#semantic-search");
+  button.disabled = true;
+  $("#search-export").disabled = true;
+  $("#semantic-status").textContent = "Ищу по изображениям…";
+  $("#semantic-results").hidden = false;
+  $("#semantic-results").innerHTML = '<div class="muted semantic-empty">Выполняется семантический поиск…</div>';
+  $("#grid").hidden = true;
+  document.querySelector(".pager").hidden = true;
+  try {
+    const limit = $("#semantic-limit").value;
+    const params = new URLSearchParams({ q: query, limit });
+    const data = await api("/api/semantic/search?" + params);
+    if (requestId !== SEMANTIC.requestId) return;
+    setSearchExport("semantic", query, limit, data);
+    $("#semantic-status").textContent = `Семантический поиск · результатов: ${data.items?.length || 0}`;
+    renderSearchResults(data.items || [], "semantic");
+  } catch (e) {
+    if (requestId !== SEMANTIC.requestId) return;
+    $("#semantic-status").textContent = "Ошибка семантического поиска";
+    $("#semantic-results").innerHTML = `<div class="err semantic-empty">${esc(e.message)}</div>`;
+  } finally {
+    if (requestId === SEMANTIC.requestId) button.disabled = false;
+  }
+}
+$("#semantic-search").onclick = runSemanticSearch;
+$("#semantic-q").addEventListener("keydown", e => {
+  if (e.key === "Enter") runSemanticSearch();
+});
+
+async function runOCRSearch() {
+  const query = $("#ocr-q").value.trim();
+  if (!query) {
+    $("#semantic-status").textContent = "Введите текст для OCR-поиска";
+    return;
+  }
+  const requestId = ++SEMANTIC.requestId;
+  const button = $("#ocr-search");
+  button.disabled = true;
+  $("#search-export").disabled = true;
+  $("#semantic-status").textContent = "Ищу текст OCR…";
+  $("#semantic-results").hidden = false;
+  $("#semantic-results").innerHTML = '<div class="muted semantic-empty">Выполняется OCR-поиск…</div>';
+  $("#grid").hidden = true;
+  document.querySelector(".pager").hidden = true;
+  try {
+    const limit = $("#semantic-limit").value;
+    const params = new URLSearchParams({ q: query, limit });
+    const data = await api("/api/ocr/search?" + params);
+    if (requestId !== SEMANTIC.requestId) return;
+    setSearchExport("ocr", query, limit, data);
+    $("#semantic-status").textContent = `Поиск по OCR · результатов: ${data.items?.length || 0}`;
+    renderSearchResults(data.items || [], "ocr");
+  } catch (e) {
+    if (requestId !== SEMANTIC.requestId) return;
+    $("#semantic-status").textContent = "Ошибка OCR-поиска";
+    $("#semantic-results").innerHTML = `<div class="err semantic-empty">${esc(e.message)}</div>`;
+  } finally {
+    if (requestId === SEMANTIC.requestId) button.disabled = false;
+  }
+}
+$("#ocr-search").onclick = runOCRSearch;
+$("#ocr-q").addEventListener("keydown", e => {
+  if (e.key === "Enter") runOCRSearch();
+});
+
+$("#semantic-clear").onclick = () => {
+  SEMANTIC.requestId++;
+  SEMANTIC.lastExport = null;
+  $("#semantic-q").value = "";
+  $("#ocr-q").value = "";
+  $("#semantic-status").textContent = "";
+  $("#semantic-results").hidden = true;
+  $("#semantic-results").innerHTML = "";
+  $("#semantic-search").disabled = false;
+  $("#ocr-search").disabled = false;
+  $("#search-export").disabled = true;
+  $("#grid").hidden = false;
+  document.querySelector(".pager").hidden = false;
+};
 $("#f-apply").onclick = () => { G.page = 1; loadImages().catch(e => alert(e.message)); };
 $("#pg-prev").onclick = () => { if (G.page > 1) { G.page--; loadImages(); } };
 $("#pg-next").onclick = () => { if (G.page * G.pageSize < G.total) { G.page++; loadImages(); } };
 
-const V = { idx: 0, scale: 1, tx: 0, ty: 0, drag: null };
+const V = { idx: 0, items: G.items, scale: 1, tx: 0, ty: 0, drag: null };
 function vTransform() {
   $("#viewer-img").style.transform = `translate(${V.tx}px,${V.ty}px) scale(${V.scale})`;
 }
-async function openViewer(i) {
+async function openViewer(it, i, items = G.items) {
+  V.items = items;
   V.idx = i; V.scale = 1; V.tx = V.ty = 0;
-  const it = G.items[i];
   $("#viewer").hidden = false;
   const img = $("#viewer-img");
   img.src = it.scan_status === "ok" && it.volume_status === "online"
@@ -177,7 +331,7 @@ async function openViewer(i) {
 }
 function vStep(d) {
   const n = V.idx + d;
-  if (n >= 0 && n < G.items.length) openViewer(n);
+  if (n >= 0 && n < V.items.length) openViewer(V.items[n], n, V.items);
 }
 $("#viewer-close").onclick = () => { $("#viewer").hidden = true; };
 $("#viewer-prev").onclick = () => vStep(-1);

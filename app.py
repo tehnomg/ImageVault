@@ -12,6 +12,7 @@ from core.errors import ServiceError, HTTP_CODES
 from core.job_manager import JobManager
 from database.db import Database
 from services.catalog import CatalogService
+from services.scan_pipeline import run_scan_with_auto_embeddings
 from api import routes_auth, routes_volumes, routes_images, routes_jobs, routes_duplicates, routes_ocr, routes_embeddings
 
 log = logging.getLogger("imagevault.app")
@@ -38,7 +39,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     jm = JobManager(db, workers=cfg.workers)
     catalog = CatalogService(db, cfg)
     auth = AuthService(db, cfg)
-    jm.register("scan_root", catalog.run_scan)
+    jm.register("scan_root", lambda payload, ctx: run_scan_with_auto_embeddings(catalog, payload, ctx))
     jm.register("thumbnail", catalog.run_thumbnail)
     jm.register("fingerprint_root", catalog.run_fingerprint_root)
     jm.register("confirm_duplicates_root", catalog.run_duplicate_confirmation_root)

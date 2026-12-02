@@ -26,6 +26,24 @@
   <div id="volumes-list"></div>
 </section>
 <section id="tab-gallery" hidden>
+  <div class="panel semantic-search">
+    <label for="semantic-q"><b>Семантический поиск</b></label>
+    <input id="semantic-q" type="search" placeholder="Например: недостроенное многоэтажное здание" size="42">
+    <select id="semantic-limit" aria-label="Количество результатов">
+      <option value="10">10 результатов</option>
+      <option value="20">20 результатов</option>
+      <option value="50">50 результатов</option>
+    </select>
+    <button id="semantic-search">Найти</button>
+    <button id="semantic-clear" type="button">Очистить</button>
+    <span class="search-separator"></span>
+    <label for="ocr-q"><b>Поиск по OCR</b></label>
+    <input id="ocr-q" type="search" placeholder="Текст на изображении…" size="28">
+    <button id="ocr-search">Искать текст</button>
+    <button id="search-export" type="button" disabled>Export JSON</button>
+    <span id="semantic-status" class="muted" aria-live="polite"></span>
+  </div>
+  <div id="semantic-results" hidden aria-live="polite"></div>
   <div class="panel controls">
     <select id="f-volume"><option value="">все диски</option></select>
     <select id="f-status">

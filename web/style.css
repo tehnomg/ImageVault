@@ -53,3 +53,31 @@ progress { width: 120px; }
 .login-box { background: #1b1b1f; border: 1px solid #2a2a30; border-radius: 10px;
             padding: 24px; display: flex; flex-direction: column; gap: 12px; width: 360px; }
 .err { color: #ff8a8a; font-size: 13px; min-height: 16px; }
+
+[hidden] {
+    display: none !important;
+}
+
+.semantic-search { align-items: center; }
+.semantic-search label { margin-right: 4px; }
+.semantic-search input[type="search"] { flex: 1; min-width: 240px; }
+.semantic-search button:disabled { opacity: .55; cursor: wait; }
+.semantic-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
+.semantic-card { min-width: 0; overflow: hidden; display: flex; flex-direction: column;
+                 background: #1b1b1f; border: 1px solid #2a2a30; border-radius: 8px;
+                 color: inherit; text-decoration: none; }
+.semantic-card:hover { border-color: #4da3ff; }
+.semantic-card img { width: 100%; aspect-ratio: 1; object-fit: cover; background: #101014; }
+.semantic-card-info { display: flex; flex-direction: column; gap: 4px; padding: 8px; min-width: 0; }
+.semantic-card-info b, .semantic-card-info .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.semantic-score { color: #8fc5ff; font-size: 12px; }
+.semantic-offline { opacity: .7; }
+.semantic-empty { padding: 18px 4px; }
+
+.semantic-open { width: 100%; padding: 0; text-align: left; font: inherit; cursor: pointer; }
+
+.search-separator { width: 1px; height: 28px; background: #3a3a44; margin: 0 4px; }
+.ocr-preview { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical;
+               overflow: hidden; white-space: normal; overflow-wrap: anywhere;
+               color: #c4c4cc; font-size: 12px; }
+#search-export:disabled { opacity: .45; cursor: not-allowed; }
