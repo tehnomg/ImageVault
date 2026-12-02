@@ -250,7 +250,8 @@ async function runSemanticSearch() {
 
 async function showImageSearchResults(data, label) {
   setSearchExport("image", label, $("#semantic-limit").value, data);
-  $("#semantic-status").textContent = `Поиск по изображению · результатов: ${data.items?.length || 0}`;
+  const warning = data.verification_window_exhausted ? " · выдача ограничена окном проверки" : "";
+  $("#semantic-status").textContent = `Поиск по изображению · результатов: ${data.items?.length || 0}${warning}`;
   $("#semantic-results").hidden = false;
   $("#grid").hidden = true;
   document.querySelector(".pager").hidden = true;
@@ -392,7 +393,8 @@ $("#viewer-similar").onclick = async () => {
     $("#semantic-results").hidden = false;
     $("#grid").hidden = true;
     document.querySelector(".pager").hidden = true;
-    $("#semantic-status").textContent = `Похожие на ${current.filename || "изображение"} · результатов: ${data.items?.length || 0}`;
+    const warning = data.verification_window_exhausted ? " · выдача ограничена окном проверки" : "";
+    $("#semantic-status").textContent = `Похожие на ${current.filename || "изображение"} · результатов: ${data.items?.length || 0}${warning}`;
     setSearchExport("image", current.filename || current.id, limit, data);
     renderSearchResults(data.items || [], "image");
   } catch (e) {
