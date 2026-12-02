@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import sqlite3
 import threading
@@ -9,11 +10,11 @@ from pathlib import Path
 
 log = logging.getLogger("imagevault.db")
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
+LEGACY_SCHEMA_FILE = Path(__file__).resolve().parent / "schema.sql"
 
 # Databases created by the short-lived canonical-schema development build had
-# user_version=0 and this exact schema fingerprint. Adopt them without
-# rebuilding or rewriting their catalog data.
-LEGACY_CANONICAL_SCHEMA_SHA256 = "1042813e309745113abeb8ca1ceb9f33b5c8d1cd"
+# user_version=0 and a fingerprint of schema.sql. Adopt them without rebuilding
+# or rewriting catalog data. Accept LF and CRLF fingerprints for Windows checkouts.
 LEGACY_REQUIRED_TABLES = {
     "volumes", "roots", "images", "fingerprints", "duplicate_groups",
     "duplicate_members", "analyses", "tags", "tag_synonyms", "image_tags",
@@ -117,7 +118,17 @@ class Database:
         state = connection.execute(
             "SELECT schema_sha256 FROM schema_state WHERE singleton=1"
         ).fetchone()
-        if not state or state["schema_sha256"] != LEGACY_CANONICAL_SCHEMA_SHA256:
+        if not state or not LEGACY_SCHEMA_FILE.is_file():
+            raise RuntimeError(
+                "database has an unknown legacy schema fingerprint; refusing to "
+                "modify it automatically"
+            )
+        schema_bytes = LEGACY_SCHEMA_FILE.read_bytes()
+        accepted_hashes = {
+            hashlib.sha256(schema_bytes).hexdigest(),
+            hashlib.sha256(schema_bytes.replace(b"\\r\\n", b"\\n")).hexdigest(),
+        }
+        if state["schema_sha256"] not in accepted_hashes:
             raise RuntimeError(
                 "database has an unknown legacy schema fingerprint; refusing to "
                 "modify it automatically"
