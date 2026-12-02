@@ -75,3 +75,9 @@ progress { width: 120px; }
 .semantic-empty { padding: 18px 4px; }
 
 .semantic-open { width: 100%; padding: 0; text-align: left; font: inherit; cursor: pointer; }
+
+.search-separator { width: 1px; height: 28px; background: #3a3a44; margin: 0 4px; }
+.ocr-preview { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical;
+               overflow: hidden; white-space: normal; overflow-wrap: anywhere;
+               color: #c4c4cc; font-size: 12px; }
+#search-export:disabled { opacity: .45; cursor: not-allowed; }
