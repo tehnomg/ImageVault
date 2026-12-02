@@ -93,10 +93,10 @@ class EmbeddingClient:
         text = "task: search result | query: " + query
         return self._post({"model": self.model, "input": text})
 
-    def embed_image(self, path: Path) -> np.ndarray:
+    def _embed_image_source(self, source) -> np.ndarray:
         """Encode an EXIF-corrected PNG data URL in the verified input[].content[] shape."""
         buffer = io.BytesIO()
-        with Image.open(path) as image:
+        with Image.open(source) as image:
             if getattr(image, "is_animated", False):
                 image.seek(0)
             image = ImageOps.exif_transpose(image).convert("RGB")
@@ -115,3 +115,11 @@ class EmbeddingClient:
             }],
         }
         return self._post(payload)
+
+    def embed_image(self, path: Path) -> np.ndarray:
+        return self._embed_image_source(path)
+
+    def embed_image_bytes(self, data: bytes) -> np.ndarray:
+        if not isinstance(data, bytes) or not data:
+            raise ValueError("image data must be non-empty bytes")
+        return self._embed_image_source(io.BytesIO(data))
