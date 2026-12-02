@@ -49,5 +49,6 @@ SQLite (WAL). При первом запуске пустая БД создаё�
 
 - docs/ARCHITECTURE.md — архитектура и принятые решения
 - docs/TESTING.md — тестовый план, ручной и LAN-чек-листы
+- docs/OCR.md — настройка Tesseract и OCR-сценарии
 - docs/reports/ — отчёты по этапам
 - CHANGELOG.md — история изменений
