@@ -240,11 +240,9 @@ class CatalogService:
             root_fingerprints, max_aspect_ratio_delta=0.15, max_pairs=2001
         )
         candidates_truncated = len(candidate_pairs) > 2000
+        root_hashes = {row["image_id"]: row["sha256"] for row in root_fingerprints}
         pairs = [p for p in candidate_pairs[:2000]
-                 if next((r["sha256"] for r in root_fingerprints
-                          if r["image_id"] == p.left_id), None)
-                 != next((r["sha256"] for r in root_fingerprints
-                          if r["image_id"] == p.right_id), None)]
+                 if root_hashes.get(p.left_id) != root_hashes.get(p.right_id)]
         stats = {"images_in_root": len(root_ids), "candidates": len(pairs),
                  "candidates_truncated": candidates_truncated,
                  "confirmed": 0, "rejected": 0, "uncertain": 0,
