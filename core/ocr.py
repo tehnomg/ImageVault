@@ -41,7 +41,8 @@ def tesseract_info(command: str | None = None, languages: str = "rus+eng") -> di
     try:
         version = subprocess.run(
             [executable, "--version"], capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=10, check=True,\n            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            encoding="utf-8", errors="replace", timeout=10, check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ).stdout.splitlines()[0].strip()
         listed = subprocess.run(
             [executable, "--list-langs"], capture_output=True, text=True,
@@ -52,7 +53,7 @@ def tesseract_info(command: str | None = None, languages: str = "rus+eng") -> di
 
     available = {line.strip() for line in listed if line.strip() and
                  not line.lower().startswith("list of")}
-    if not re.fullmatch(r"[A-Za-z0-9_]+(?:\\+[A-Za-z0-9_]+)*", languages):
+    if not re.fullmatch(r"[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*", languages):
         raise ValueError("OCR languages must be language codes joined with '+', e.g. rus+eng")
     requested = languages.split("+")
     missing = sorted(set(requested) - available)
@@ -102,7 +103,7 @@ def recognize_image(
     """OCR a normalized first frame without modifying the source image."""
     if timeout_seconds < 1:
         raise ValueError("timeout_seconds must be positive")
-    if not re.fullmatch(r"[A-Za-z0-9_]+(?:\\+[A-Za-z0-9_]+)*", languages):
+    if not re.fullmatch(r"[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*", languages):
         raise ValueError("invalid OCR language expression")
 
     temp_path: Path | None = None
@@ -122,7 +123,8 @@ def recognize_image(
                 [executable, str(temp_path), "stdout", "-l", languages,
                  "--psm", "3", "tsv"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=timeout_seconds, check=False,\n                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=timeout_seconds, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except subprocess.TimeoutExpired as exc:
             raise TimeoutError(
