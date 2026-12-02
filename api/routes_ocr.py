@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from core import ocr
@@ -40,3 +41,13 @@ def search_ocr(
     cat=Depends(get_catalog),
 ):
     return cat.search_ocr(q, limit=limit)
+
+
+@router.post("/ocr/export")
+def export_ocr(payload: OCRSelection, cat=Depends(get_catalog)):
+    text = cat.export_ocr_text(payload.image_ids)
+    return PlainTextResponse(
+        text,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="imagevault-ocr.txt"'},
+    )
