@@ -98,7 +98,7 @@ def visual_candidate_pairs(
     *,
     phash_threshold: int = 8,
     dhash_threshold: int = 12,
-    max_aspect_ratio_delta: float = 0.03,
+    max_aspect_ratio_delta: float = 0.15,
     max_pairs: int | None = 2001,
 ) -> list[ImagePair]:
     """Find review candidates, not confirmed duplicates.
