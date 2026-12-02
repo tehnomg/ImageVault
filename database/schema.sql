@@ -275,7 +275,7 @@ CREATE TABLE IF NOT EXISTS image_ocr (
   language       TEXT,
   text_content   TEXT NOT NULL DEFAULT '',
   confidence     REAL CHECK(confidence IS NULL OR (confidence >= 0.0 AND confidence <= 1.0)),
-  source_sha256  TEXT,
+  source_sha256  TEXT NOT NULL CHECK(length(source_sha256) = 64),
   status         TEXT NOT NULL DEFAULT 'completed'
                  CHECK(status IN ('completed','failed','uncertain')),
   error          TEXT,
@@ -284,6 +284,8 @@ CREATE TABLE IF NOT EXISTS image_ocr (
 );
 CREATE INDEX IF NOT EXISTS ix_ocr_image ON image_ocr(image_id, stale, created_at);
 CREATE INDEX IF NOT EXISTS ix_ocr_engine ON image_ocr(engine, engine_version);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_ocr_profile
+  ON image_ocr(image_id, engine, COALESCE(engine_version, ''), COALESCE(language, ''));
 
 CREATE VIRTUAL TABLE IF NOT EXISTS image_ocr_fts USING fts5(
   ocr_id UNINDEXED,
