@@ -191,9 +191,14 @@ async function runSemanticSearch() {
     }).join("") + "</div>";
     $("#semantic-results").querySelectorAll(".semantic-open").forEach(card => {
       card.onclick = () => {
-        const item = items.find(x => x.image_id === decodeURIComponent(card.dataset.imageId));
-        if (item) openViewer({ id: item.image_id, filename: item.filename, scan_status: "ok", volume_status: "online" }, 0,
-          items.map(x => ({ id: x.image_id, filename: x.filename, scan_status: "ok", volume_status: x.source_verified ? "online" : "offline" })));
+        const index = items.findIndex(x => x.image_id === decodeURIComponent(card.dataset.imageId));
+        if (index >= 0) openViewer({
+          id: items[index].image_id, filename: items[index].filename,
+          scan_status: "ok", volume_status: "online"
+        }, index, items.map(x => ({
+          id: x.image_id, filename: x.filename, scan_status: "ok",
+          volume_status: x.source_verified ? "online" : "offline"
+        })));
       };
     });
   } catch (e) {
