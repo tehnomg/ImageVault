@@ -1,24 +1,39 @@
 import json, os, shutil, sys
 import pytest
 import core.scanner as scanner_mod
-from database.db import Database, MIGRATIONS_DIR
+from database.db import Database, REQUIRED_TABLES
 from tests.util import register_and_scan, find_image, rescan
 
-def test_migrations_fresh(tmp_path):
+def test_fresh_database_uses_canonical_schema(tmp_path):
     db = Database(tmp_path / "x.db")
     db.init()
-    assert db.conn().execute("PRAGMA user_version").fetchone()[0] == 4
+    tables = {
+        row["name"] for row in db.conn().execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    assert REQUIRED_TABLES <= tables
+    assert db.conn().execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert db.conn().execute("PRAGMA user_version").fetchone()[0] == 0
 
-def test_migrations_upgrade_from_v1(tmp_path):
+
+def test_database_init_is_idempotent(tmp_path):
     db = Database(tmp_path / "x.db")
-    c = db.conn()
-    c.executescript((MIGRATIONS_DIR / "0001_initial.sql").read_text(encoding="utf-8"))
-    c.execute("PRAGMA user_version=1")
-    db.migrate()
-    assert c.execute("PRAGMA user_version").fetchone()[0] == 4
-    assert c.execute("SELECT name FROM sqlite_master WHERE name='auth_sessions'").fetchone()
-    cols = [r["name"] for r in c.execute("PRAGMA table_info(volumes)")]
-    assert "identity_warning" in cols
+    db.init()
+    db.init()
+    assert db.conn().execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='images'"
+    ).fetchone()[0] == 1
+
+
+def test_old_incomplete_database_is_rejected_without_mutation(tmp_path):
+    db = Database(tmp_path / "old.db")
+    conn = db.conn()
+    conn.execute("CREATE TABLE volumes (id TEXT PRIMARY KEY)")
+    with pytest.raises(RuntimeError, match="does not upgrade old databases"):
+        db.init()
+    assert [r["name"] for r in conn.execute("PRAGMA table_info(volumes)")] == ["id"]
+
 
 def test_incomplete_walk_no_missing(client, sample, monkeypatch):
     sub = sample / "sub"
@@ -112,42 +127,3 @@ def test_windows_case_insensitive_roots(client, sample):
     assert find_image(client, "p.png")["scan_status"] == "ok"
 
 
-def test_migration_creates_verified_prechange_backup(tmp_path):
-    db_path = tmp_path / "data" / "imagevault.db"
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    db = Database(db_path)
-    conn = db.conn()
-    for version in (1, 2, 3):
-        path = next(MIGRATIONS_DIR.glob(f"{version:04d}_*.sql"))
-        conn.executescript(path.read_text(encoding="utf-8"))
-        conn.execute(f"PRAGMA user_version={version}")
-    conn.execute("INSERT INTO volumes (id, anchor, status) VALUES ('v1', ?, 'online')",
-                 (str(tmp_path),))
-    db.migrate()
-    backups = sorted((db_path.parent / "backups").glob("*.db"))
-    assert len(backups) == 1
-    backup = Database(backups[0])
-    check = backup.conn()
-    assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-    assert check.execute("PRAGMA user_version").fetchone()[0] == 3
-    assert check.execute("SELECT id FROM volumes WHERE id='v1'").fetchone()
-
-
-def test_migration_aborts_if_prechange_backup_fails(tmp_path, monkeypatch):
-    db_path = tmp_path / "imagevault.db"
-    db = Database(db_path)
-    conn = db.conn()
-    conn.executescript((MIGRATIONS_DIR / "0001_initial.sql").read_text(encoding="utf-8"))
-    conn.execute("PRAGMA user_version=1")
-
-    def fail_backup(_destination):
-        raise OSError("simulated backup failure")
-
-    monkeypatch.setattr(db, "backup", fail_backup)
-    with pytest.raises(OSError, match="simulated backup failure"):
-        db.migrate()
-
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
-    assert conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auth_sessions'"
-    ).fetchone() is None
