@@ -202,6 +202,7 @@ class CatalogService:
         ).fetchall()
         records = [dict(row) for row in rows]
         exact = duplicate_finder.exact_duplicate_pairs(records, max_pairs=2001)
+        exact_truncated = len(exact) > 2000
         visual = duplicate_finder.visual_candidate_pairs(
             records,
             phash_threshold=phash_threshold,
@@ -209,6 +210,7 @@ class CatalogService:
             max_aspect_ratio_delta=max_aspect_ratio_delta,
             max_pairs=2001,
         )
+        visual_truncated = len(visual) > 2000
 
         # A cached fingerprint is not evidence that the file is still unchanged.
         # Re-hash every image participating in a candidate before returning a hit.
@@ -270,8 +272,8 @@ class CatalogService:
                 }
                 for p in visual[:2000]
             ],
-            "exact_truncated": len(exact) > 2000 or len(exact) < len(exact) + len(stale_ids),
-            "visual_truncated": len(visual) > 2000,
+            "exact_truncated": exact_truncated,
+            "visual_truncated": visual_truncated,
         }
     def list_images(self, **kw): return repo.list_images(self.db.conn(), **kw)
 
