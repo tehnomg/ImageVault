@@ -62,6 +62,13 @@ def _same_frame_confirmation(
 ) -> ConfirmationResult | None:
     h1, w1 = left.shape
     h2, w2 = right.shape
+    # SSIM is safe only when the decoded canvases are effectively the same size.
+    # Resizes and any crop (including symmetric crops preserving aspect ratio)
+    # must go through geometric overlap estimation instead.
+    width_delta = abs(w1 - w2) / max(w1, w2)
+    height_delta = abs(h1 - h2) / max(h1, h2)
+    if max(width_delta, height_delta) > 0.01:
+        return None
     ratio1, ratio2 = w1 / h1, w2 / h2
     if abs(ratio1 - ratio2) / max(ratio1, ratio2) > 0.015:
         return None
