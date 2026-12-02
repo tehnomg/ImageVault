@@ -175,7 +175,8 @@ class CatalogService:
                             )
                             tx.execute(
                                 "DELETE FROM duplicate_groups WHERE id NOT IN "
-                                "(SELECT DISTINCT group_id FROM duplicate_members)"
+                                "(SELECT group_id FROM duplicate_members "
+                                "GROUP BY group_id HAVING COUNT(*) >= 2)"
                             )
                         fingerprints.store_fingerprint(tx, iid, result)
                     stats["computed"] += 1
@@ -225,17 +226,23 @@ class CatalogService:
             or path_key(row["relative_path"]).startswith(prefix + "/")
         }
         if not root_ids:
-            return {"images_in_root": 0, "candidates": 0, "candidates_truncated": False,
+            return {"images_in_root": 0, "indexed_images": 0, "unfingerprinted_images": 0,
+                    "candidates": 0, "candidates_truncated": False,
                     "confirmed": 0, "rejected": 0, "uncertain": 0,
                     "unchanged": 0, "stale": 0, "failed": 0}
-        placeholders = ",".join("?" for _ in root_ids)
+        # Join by volume and filter the selected root in Python. Building one
+        # SQL IN clause from every image ID hits SQLite's variable limit on
+        # large roots (and needlessly constructs a huge query string).
         indexed_rows = conn.execute(
             "SELECT f.image_id, f.sha256, f.pixel_width, f.pixel_height, "
             "f.pixel_mode, f.phash, f.dhash FROM fingerprints f "
-            "WHERE f.image_id IN (" + placeholders + ") ORDER BY f.image_id",
-            tuple(sorted(root_ids)),
+            "JOIN images i ON i.id=f.image_id "
+            "WHERE i.volume_id=? AND i.scan_status='ok' ORDER BY f.image_id",
+            (volume["id"],),
         ).fetchall()
-        root_fingerprints = [dict(row) for row in indexed_rows]
+        root_fingerprints = [
+            dict(row) for row in indexed_rows if row["image_id"] in root_ids
+        ]
         candidate_pairs = duplicate_finder.visual_candidate_pairs(
             root_fingerprints, max_aspect_ratio_delta=0.15, max_pairs=2001
         )
@@ -286,7 +293,8 @@ class CatalogService:
                             tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (stale_id,))
                         tx.execute(
                             "DELETE FROM duplicate_groups WHERE id NOT IN "
-                            "(SELECT DISTINCT group_id FROM duplicate_members)"
+                            "(SELECT group_id FROM duplicate_members "
+                            "GROUP BY group_id HAVING COUNT(*) >= 2)"
                         )
                     continue
                 result = duplicate_confirmation.confirm_visual_duplicate(left_path, right_path)
@@ -304,7 +312,8 @@ class CatalogService:
                             tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (changed_id,))
                         tx.execute(
                             "DELETE FROM duplicate_groups WHERE id NOT IN "
-                            "(SELECT DISTINCT group_id FROM duplicate_members)"
+                            "(SELECT group_id FROM duplicate_members "
+                            "GROUP BY group_id HAVING COUNT(*) >= 2)"
                         )
                     continue
                 outcome = ("confirmed" if result.confirmed else
