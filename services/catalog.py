@@ -748,6 +748,11 @@ class CatalogService:
                          embeddings.IMAGE_PROMPT_VERSION, source_sha),
                     )
                 stats["processed"] += 1
+            except ServiceError as exc:
+                if exc.code == "unavailable":
+                    raise
+                stats["failed"] += 1
+                log.warning("Embedding processing failed for image %s: %s", iid, exc)
             except Exception as exc:
                 stats["failed"] += 1
                 log.warning("Embedding processing failed for image %s: %s", iid, exc)
