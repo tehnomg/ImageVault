@@ -759,6 +759,8 @@ class CatalogService:
         import numpy as np
 
         limit = min(200, max(1, int(limit)))
+        if not (query or "").strip():
+            raise ServiceError("bad_request", "semantic search query must not be empty")
         try:
             client = embeddings.EmbeddingClient(self.cfg)
             query_vector = client.embed_query(query)
