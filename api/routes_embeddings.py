@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from core.errors import ServiceError
 
@@ -73,4 +74,6 @@ async def semantic_search_by_image(
         chunks.extend(chunk)
     if not chunks:
         raise ServiceError("bad_request", "Image upload is empty.")
-    return cat.search_similar_image_bytes(bytes(chunks), limit=limit)
+    return await run_in_threadpool(
+        cat.search_similar_image_bytes, bytes(chunks), limit=limit
+    )
