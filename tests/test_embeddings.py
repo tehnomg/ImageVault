@@ -48,7 +48,7 @@ def test_text_embedding_uses_search_query_prefix_and_normalizes(monkeypatch, tmp
     install_fake_client(monkeypatch, captured, FakeResponse(raw))
 
     vector = EmbeddingClient(cfg).embed_query("  red car  ")
-    assert captured["url"] == "http://127.0.0.1:1234/v1/embeddings"
+    assert captured["url"] == "http://127.0.0.1:8791/v1/embeddings"
     assert captured["payload"] == {
         "model": "embeddinggemma-2",
         "input": "task: search result | query: red car",
@@ -89,7 +89,7 @@ def test_embedding_client_rejects_non_loopback_and_wrong_dimensions(tmp_path, mo
     with pytest.raises(ValueError, match="local loopback"):
         EmbeddingClient(cfg)
 
-    cfg.embedding_api_base = "http://127.0.0.1:1234"
+    cfg.embedding_api_base = "http://127.0.0.1:8791"
     captured = {}
     install_fake_client(monkeypatch, captured, FakeResponse([1.0, 2.0]))
     with pytest.raises(EmbeddingProtocolError, match="dimension mismatch"):
