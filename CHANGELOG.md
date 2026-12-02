@@ -2,13 +2,27 @@
 
 ## [Unreleased]
 ### Added
-- Migration 0003: storage foundation for image embeddings, multi-label classifications,
-  OCR results and OCR FTS5 search.
-- Derived AI/import analysis, OCR and embeddings are marked stale when source image changes;
-  user-authored classifications are retained.
-- docs/SEMANTIC_SEARCH.md describes provenance, invalidation and external embedding-server boundary.
+- Canonical fresh database schema in `database/schema.sql`; disposable databases store
+  the schema SHA-256 and refuse to start against a changed schema. No in-place migrations
+  are used during this development phase.
+- Storage for image embeddings, multi-label classifications, OCR results, OCR FTS5 search
+  and pairwise duplicate confirmations.
+- Optional Tesseract OCR adapter with background jobs for selected images or a registered
+  root, source-hash validation, FTS5 search and UTF-8 text export.
+- SHA-256, orientation-normalized pixel hash, pHash and dHash extraction with source-change
+  verification; cancellable root-level fingerprint jobs.
+- Pairwise visual duplicate confirmation using SSIM and ORB/RANSAC. Large crops are rejected;
+  small edge trims are provisionally tolerated. No automatic deletion or transitive grouping.
+- Simple online SQLite backup retained via `tools/backup_db.py`.
 
-- Added SHA-256, orientation-normalized pixel hash, pHash and dHash extraction with source-change verification.\n- Added cancellable root-level fingerprint jobs and duplicate candidate API; candidate pairs are freshness-checked before being returned.\n- Visual candidates are pairwise and explicitly unconfirmed; no automatic deletion or transitive grouping.\n\n## [0.2.0] - 2026-11-11
+### Changed
+- Duplicate confirmation reads original files for candidate pairs, validates source hashes
+  before and after comparison, and bounds the comparison raster to 2400 px on its longest side.
+- OCR and duplicate-derived results are invalidated when the source image changes;
+  user-authored classifications are retained.
+- Documentation updated for the fresh-schema workflow, OCR setup and duplicate review.
+
+## [0.2.0] - 2026-11-11
 ### Added
 - Cookie-сессии для браузера: /api/auth/login|logout|status, таблица auth_sessions (миграция 0002).
 - Механизм миграций SQLite по PRAGMA user_version (database/migrations/, транзакционно, с откатом).
@@ -22,7 +36,7 @@
 - follow_symlinks: корректный обход symlink/junction-каталогов с цикл-гардом; наружу тома — skip.
 - Регистронезависимые сравнения путей на Windows (path_key + COLLATE NOCASE).
 ### Changed
-- database/schema.sql заменён migrations/0001_initial.sql (без дублирования схемы).
+- В версии 0.2.0 схема хранилась в database/migrations/; в текущей ветке разработки единый источник — database/schema.sql.
 
 ## [0.1.0] - 2026-11-11
 - Прототип Этапов 0–1 (только в чате, в репозиторий не публиковался).
