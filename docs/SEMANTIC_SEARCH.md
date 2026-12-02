@@ -47,7 +47,7 @@ source changes; derived labels become stale.
 
 OCR runs retain engine/version, language, confidence, source hash, status and stale
 state. FTS5 indexes only completed, non-stale OCR text. Multiple OCR engines/versions
-can coexist.
+can coexist. The first adapter is optional local Tesseract; see `docs/OCR.md`.
 
 ## Processing policy
 
