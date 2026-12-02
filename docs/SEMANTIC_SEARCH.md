@@ -108,3 +108,9 @@ can coexist. The first adapter is optional local Tesseract; see `docs/OCR.md`.
 - Large crops are rejected as new images; small edge trims are provisionally tolerated up to the configured overlap threshold.
 - No automatic deletion or modification of originals.
 - No ANN index until exact search is benchmarked at realistic catalog sizes.
+
+### Image search resource safeguards
+
+Image uploads are capped at 20 MiB and decoded images are capped at 50 million pixels before EXIF transpose or RGB conversion. The async upload route streams the request body and sends embedding/decode/ranking work to FastAPI's thread pool.
+
+Vector ranking reads stored vectors from SQLite in bounded batches and performs batched NumPy cosine scoring. It does not open or hash every original image. Source SHA-256 is checked only for a bounded over-fetch window of top candidates (up to four times the requested page, capped at 800) so stale candidates can be skipped without turning every search into a full-library filesystem scan.
