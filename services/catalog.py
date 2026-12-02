@@ -936,6 +936,10 @@ class CatalogService:
         result = self._search_embedding_vector(
             vector, limit=limit, exclude_image_id=image_id
         )
+        if not fingerprints.verify_source_hash(source, source_sha):
+            with self.db.tx() as tx:
+                repo.mark_analyses_stale(tx, image_id)
+            raise ServiceError("conflict", "Source image changed during similarity search; re-embed it.")
         result["query_image_id"] = image_id
         result["query_source"] = "catalog"
         return result
