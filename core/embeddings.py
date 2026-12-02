@@ -71,6 +71,7 @@ class EmbeddingClient:
                 self.base_url + "/v1/embeddings",
                 json=payload,
                 timeout=self.timeout,
+                trust_env=False,
             )
             response.raise_for_status()
         except httpx.HTTPError as exc:
