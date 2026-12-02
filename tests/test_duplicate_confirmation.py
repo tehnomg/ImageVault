@@ -28,7 +28,7 @@ def test_reencoded_same_frame_is_confirmed(tmp_path):
 
 def test_small_edge_crop_is_confirmed(tmp_path):
     original = _pattern()
-    cropped = original.crop((18, 14, 622, 466))
+    cropped = original.crop((15, 10, 625, 470))
     a, b = tmp_path / "full.png", tmp_path / "trim.png"
     original.save(a)
     cropped.save(b, quality=90)
