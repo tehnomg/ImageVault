@@ -1,4 +1,9 @@
-from pathlib import Path\nfrom subprocess import CompletedProcess\n\nfrom PIL import Image\n\nfrom core.ocr import parse_tsv, recognize_image
+from pathlib import Path
+from subprocess import CompletedProcess
+
+from PIL import Image
+
+from core.ocr import parse_tsv, recognize_image
 
 
 def test_parse_tesseract_tsv_groups_words_into_lines_and_normalizes_confidence():
