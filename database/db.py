@@ -113,6 +113,16 @@ class Database:
                 f"ImageVault database contains {len(fk_errors)} foreign-key violation(s)"
             )
 
+    def backup(self, dest: Path):
+        """Create a consistent online SQLite backup, including committed WAL data."""
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        target = sqlite3.connect(dest)
+        try:
+            self.conn().backup(target)
+        finally:
+            target.close()
+
     @contextmanager
     def tx(self):
         c = self.conn()
