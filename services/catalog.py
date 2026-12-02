@@ -1,6 +1,8 @@
 from __future__ import annotations
 import logging, uuid
 from pathlib import Path
+
+from PIL import Image
 from core import image_loader, scanner, volume_manager as vm, fingerprints, duplicate_finder, duplicate_confirmation, ocr, embeddings
 from core.errors import ServiceError
 from core.paths import safe_join, path_key
