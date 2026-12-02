@@ -1,6 +1,6 @@
 # Semantic search and analysis data foundation
 
-The canonical `database/schema.sql` defines typed, versioned storage for derived image data. It does not run AI/OCR during initial scanning and does not modify source files.
+The versioned SQLite migration chain (`database/migrations/0001–0003`) defines typed storage for derived image data. `database/schema.sql` is retained unchanged only to recognize databases created by the former canonical-schema development build; do not edit it or use it for new schema changes. Migrations do not run AI/OCR during initial scanning and do not modify source files.
 
 ## Existing structures
 
