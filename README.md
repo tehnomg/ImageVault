@@ -1,7 +1,7 @@
 # ImageVault
 
 Локальный каталогизатор изображений (Windows 10/11, Python). Оригиналы никогда не изменяются.
-Статус: **Этапы 0–1, v0.2.0 — код поставлен, тесты выполняются на машине пользователя (UNVERIFIED до приёмки)**.
+Статус: **backend foundation в Draft PR #5; GitHub CI проверяет Ubuntu/Windows. Не готово к merge или локальной приёмке, пока текущий CI не станет зелёным.**
 
 ## Установка (отдельное окружение; WanGP/Strata/LM Studio не затрагиваются)
 
@@ -44,6 +44,8 @@ SQLite (WAL). При первом запуске пустая БД создаё�
 
 OCR — отдельная фоновая операция; для неё требуется отдельно установленный Tesseract OCR с языковыми пакетами (по умолчанию `rus+eng`). ImageVault не устанавливает и не запускает OCR-движок автоматически. См. `docs/OCR.md`.
 
+Семантический поиск использует EmbeddingGemma-2 через локальный llama.cpp server. ImageVault не запускает сервер и не меняет параметры Launcher; настройка адреса и API описана в `docs/SEMANTIC_SEARCH.md`.
+
 ## Данные
 
 `data/imagevault.db`, `data/thumbnails/`, `data/logs/`, `data/config.json`
@@ -54,5 +56,6 @@ OCR — отдельная фоновая операция; для неё тре
 - docs/ARCHITECTURE.md — архитектура и принятые решения
 - docs/TESTING.md — тестовый план, ручной и LAN-чек-листы
 - docs/OCR.md — настройка Tesseract и OCR-сценарии
+- docs/SEMANTIC_SEARCH.md — EmbeddingGemma, OCR, классификация и свежесть производных данных
 - docs/reports/ — отчёты по этапам
 - CHANGELOG.md — история изменений
