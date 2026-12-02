@@ -873,6 +873,7 @@ class CatalogService:
                 try:
                     source = safe_join(Path(row["anchor"]), row["relative_path"])
                     if not source.is_file():
+                        stale_ids.add(row["image_id"])
                         continue
                     if not fingerprints.verify_source_hash(source, row["source_sha256"]):
                         stale_ids.add(row["image_id"])
