@@ -1,0 +1,154 @@
+import hashlib
+import sqlite3
+import struct
+import uuid
+from pathlib import Path
+
+import pytest
+
+from database.db import Database, LEGACY_CANONICAL_SCHEMA_SHA256
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MIGRATIONS = ROOT / "database" / "migrations"
+
+
+def _seed_catalog(connection):
+    volume_id = uuid.uuid4().hex
+    image_id = uuid.uuid4().hex
+    connection.execute(
+        "INSERT INTO volumes (id, anchor, status) VALUES (?, ?, 'online')",
+        (volume_id, "X:/"),
+    )
+    connection.execute(
+        "INSERT INTO images (id, volume_id, relative_path, filename, extension) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (image_id, volume_id, "photos/test.png", "test.png", ".png"),
+    )
+    return volume_id, image_id
+
+
+def _create_v2_database(path):
+    connection = sqlite3.connect(path)
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.executescript(
+        (MIGRATIONS / "0001_initial.sql").read_text(encoding="utf-8")
+        + "\nPRAGMA user_version=1;"
+    )
+    connection.executescript(
+        (MIGRATIONS / "0002_auth_sessions.sql").read_text(encoding="utf-8")
+        + "\nPRAGMA user_version=2;"
+    )
+    volume_id, image_id = _seed_catalog(connection)
+    connection.execute(
+        "INSERT INTO fingerprints (image_id, sha256) VALUES (?, ?)",
+        (image_id, "a" * 64),
+    )
+    connection.execute(
+        "INSERT INTO settings (key, value_json) VALUES ('pilot', '{\"kept\":true}')"
+    )
+    connection.commit()
+    connection.close()
+    return volume_id, image_id
+
+
+def test_v2_database_upgrades_to_v3_without_losing_catalog_data(tmp_path):
+    path = tmp_path / "imagevault.db"
+    volume_id, image_id = _create_v2_database(path)
+
+    db = Database(path)
+    db.init()
+    connection = db.conn()
+
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert connection.execute(
+        "SELECT anchor FROM volumes WHERE id=?", (volume_id,)
+    ).fetchone()[0] == "X:/"
+    assert connection.execute(
+        "SELECT filename FROM images WHERE id=?", (image_id,)
+    ).fetchone()[0] == "test.png"
+    assert connection.execute(
+        "SELECT sha256 FROM fingerprints WHERE image_id=?", (image_id,)
+    ).fetchone()[0] == "a" * 64
+    assert connection.execute(
+        "SELECT value_json FROM settings WHERE key='pilot'"
+    ).fetchone()[0] == '{"kept":true}'
+    tables = {
+        row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    assert {"image_classifications", "image_ocr", "image_ocr_fts",
+            "image_embeddings", "duplicate_confirmations"} <= tables
+    db.init()
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+
+
+def test_legacy_canonical_database_is_adopted_without_rewriting_derived_data(tmp_path):
+    path = tmp_path / "legacy.db"
+    schema_path = ROOT / "database" / "schema.sql"
+    schema = schema_path.read_text(encoding="utf-8")
+    schema_hash = hashlib.sha256(schema.encode("utf-8")).hexdigest()
+    assert schema_hash == LEGACY_CANONICAL_SCHEMA_SHA256
+
+    connection = sqlite3.connect(path)
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.executescript(schema)
+    connection.execute(
+        "INSERT INTO schema_state (singleton, schema_sha256) VALUES (1, ?)",
+        (schema_hash,),
+    )
+    _, image_id = _seed_catalog(connection)
+    connection.execute(
+        "INSERT INTO image_ocr "
+        "(id, image_id, engine, text_content, source_sha256) VALUES (?, ?, ?, ?, ?)",
+        (uuid.uuid4().hex, image_id, "tesseract", "legacy OCR text", "b" * 64),
+    )
+    connection.execute(
+        "INSERT INTO image_embeddings "
+        "(id, image_id, model_id, vector_dim, vector_data, preprocess_version, source_sha256) "
+        "VALUES (?, ?, ?, 2, ?, ?, ?)",
+        (uuid.uuid4().hex, image_id, "EmbeddingGemma-2",
+         struct.pack("<2f", 0.25, 0.75), "rgb-exif-v1", "c" * 64),
+    )
+    connection.execute(
+        "INSERT INTO image_classifications "
+        "(id, image_id, taxonomy, label, source) VALUES (?, ?, ?, ?, 'user')",
+        (uuid.uuid4().hex, image_id, "topic", "kept-label"),
+    )
+    connection.commit()
+    connection.close()
+
+    db = Database(path)
+    db.init()
+    connection = db.conn()
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert connection.execute(
+        "SELECT text_content FROM image_ocr WHERE image_id=?", (image_id,)
+    ).fetchone()[0] == "legacy OCR text"
+    assert connection.execute(
+        "SELECT vector_data FROM image_embeddings WHERE image_id=?", (image_id,)
+    ).fetchone()[0] == struct.pack("<2f", 0.25, 0.75)
+    assert connection.execute(
+        "SELECT label FROM image_classifications WHERE image_id=?", (image_id,)
+    ).fetchone()[0] == "kept-label"
+    assert connection.execute(
+        "SELECT COUNT(*) FROM image_ocr_fts WHERE image_ocr_fts MATCH 'legacy'"
+    ).fetchone()[0] == 1
+
+
+def test_unknown_nonempty_unversioned_database_is_not_modified(tmp_path):
+    path = tmp_path / "unknown.db"
+    connection = sqlite3.connect(path)
+    connection.execute("CREATE TABLE unrelated (value TEXT)")
+    connection.execute("INSERT INTO unrelated VALUES ('preserve me')")
+    connection.commit()
+    connection.close()
+
+    with pytest.raises(RuntimeError, match="refusing to guess"):
+        Database(path).init()
+
+    connection = sqlite3.connect(path)
+    assert connection.execute("SELECT value FROM unrelated").fetchone()[0] == "preserve me"
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 0
+    connection.close()
