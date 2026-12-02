@@ -357,6 +357,8 @@ class CatalogService:
             ocr.tesseract_info(self.cfg.tesseract_cmd, self.cfg.ocr_languages)
         except ocr.OCRUnavailableError as exc:
             raise ServiceError("unavailable", str(exc)) from exc
+        except ValueError as exc:
+            raise ServiceError("bad_request", str(exc)) from exc
         for iid in ids:
             row = repo.get_image(self.db.conn(), iid)
             if not row:
@@ -508,11 +510,12 @@ class CatalogService:
             except Exception as exc:
                 stats["failed"] += 1
                 log.warning("OCR processing failed for image %s: %s", iid, exc)
-            ctx.progress(
-                index / max(1, len(image_ids)),
-                f"OCR: {index}/{len(image_ids)}; готово {stats['processed']}; "
-                f"без изменений {stats['unchanged']}; ошибок {stats['failed']}",
-            )
+            finally:
+                ctx.progress(
+                    index / max(1, len(image_ids)),
+                    f"OCR: {index}/{len(image_ids)}; готово {stats['processed']}; "
+                    f"без изменений {stats['unchanged']}; ошибок {stats['failed']}",
+                )
         return stats
 
     def search_ocr(self, query: str, limit: int = 100):
