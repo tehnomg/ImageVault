@@ -14,7 +14,8 @@ or started by ImageVault, and the original image is never modified.
 
 Tesseract is an external executable; the Python requirements do not install it.
 The adapter normalizes EXIF orientation and converts a temporary copy to PNG before
-recognition. The temporary file is removed after each image.
+recognition. The temporary file is removed after each image. The OCR analysis uses the
+Tesseract engine configured by the user; ImageVault does not manage its installation.
 
 ## API
 
@@ -23,6 +24,7 @@ recognition. The temporary file is removed after each image.
 - `POST /api/roots/{root_id}/ocr` queues all readable images under one registered root.
 - `GET /api/jobs/{job_id}` reports progress and counts.
 - `GET /api/ocr/search?q=...` searches completed OCR text through SQLite FTS5.
+- `POST /api/ocr/export` with the same `image_ids` body downloads selected OCR text as UTF-8 plain text.
 
 OCR runs in cancellable background jobs. A result stores engine/version, languages,
 confidence, source SHA-256 and status. Re-running the same engine/version/language on
