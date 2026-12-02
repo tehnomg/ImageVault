@@ -41,6 +41,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     jm.register("scan_root", catalog.run_scan)
     jm.register("thumbnail", catalog.run_thumbnail)
     jm.register("fingerprint_root", catalog.run_fingerprint_root)
+    jm.register("confirm_duplicates_root", catalog.run_duplicate_confirmation_root)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
