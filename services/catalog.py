@@ -224,10 +224,29 @@ class CatalogService:
             if not prefix or path_key(row["relative_path"]) == prefix
             or path_key(row["relative_path"]).startswith(prefix + "/")
         }
-        candidates = self.duplicate_candidates()
-        pairs = [p for p in candidates["visual_candidates"]
-                 if p["left_id"] in root_ids and p["right_id"] in root_ids]
+        if not root_ids:
+            return {"images_in_root": 0, "candidates": 0, "candidates_truncated": False,
+                    "confirmed": 0, "rejected": 0, "uncertain": 0,
+                    "unchanged": 0, "stale": 0, "failed": 0}
+        placeholders = ",".join("?" for _ in root_ids)
+        indexed_rows = conn.execute(
+            "SELECT f.image_id, f.sha256, f.pixel_width, f.pixel_height, "
+            "f.pixel_mode, f.phash, f.dhash FROM fingerprints f "
+            "WHERE f.image_id IN (" + placeholders + ") ORDER BY f.image_id",
+            tuple(sorted(root_ids)),
+        ).fetchall()
+        root_fingerprints = [dict(row) for row in indexed_rows]
+        candidate_pairs = duplicate_finder.visual_candidate_pairs(
+            root_fingerprints, max_aspect_ratio_delta=0.15, max_pairs=2001
+        )
+        candidates_truncated = len(candidate_pairs) > 2000
+        pairs = [p for p in candidate_pairs[:2000]
+                 if next((r["sha256"] for r in root_fingerprints
+                          if r["image_id"] == p.left_id), None)
+                 != next((r["sha256"] for r in root_fingerprints
+                          if r["image_id"] == p.right_id), None)]
         stats = {"images_in_root": len(root_ids), "candidates": len(pairs),
+                 "candidates_truncated": candidates_truncated,
                  "confirmed": 0, "rejected": 0, "uncertain": 0,
                  "unchanged": 0, "stale": 0, "failed": 0}
         for index, pair in enumerate(pairs, 1):
@@ -254,20 +273,40 @@ class CatalogService:
                 continue
             try:
                 left_path, right_path = self.image_file(left_id), self.image_file(right_id)
-                if (not fingerprints.verify_source_hash(left_path, left_sha)
-                        or not fingerprints.verify_source_hash(right_path, right_sha)):
+                stale_ids = []
+                if not fingerprints.verify_source_hash(left_path, left_sha):
+                    stale_ids.append(left_id)
+                if not fingerprints.verify_source_hash(right_path, right_sha):
+                    stale_ids.append(right_id)
+                if stale_ids:
                     stats["stale"] += 1
                     with self.db.tx() as tx:
+                        for stale_id in stale_ids:
+                            repo.mark_analyses_stale(tx, stale_id)
+                            repo.delete_fingerprints(tx, stale_id)
+                            tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (stale_id,))
                         tx.execute(
-                            "UPDATE duplicate_confirmations SET stale=1 "
-                            "WHERE left_image_id IN (?,?) OR right_image_id IN (?,?)",
-                            (left_id, right_id, left_id, right_id),
+                            "DELETE FROM duplicate_groups WHERE id NOT IN "
+                            "(SELECT DISTINCT group_id FROM duplicate_members)"
                         )
                     continue
                 result = duplicate_confirmation.confirm_visual_duplicate(left_path, right_path)
-                if (not fingerprints.verify_source_hash(left_path, left_sha)
-                        or not fingerprints.verify_source_hash(right_path, right_sha)):
+                changed_ids = []
+                if not fingerprints.verify_source_hash(left_path, left_sha):
+                    changed_ids.append(left_id)
+                if not fingerprints.verify_source_hash(right_path, right_sha):
+                    changed_ids.append(right_id)
+                if changed_ids:
                     stats["stale"] += 1
+                    with self.db.tx() as tx:
+                        for changed_id in changed_ids:
+                            repo.mark_analyses_stale(tx, changed_id)
+                            repo.delete_fingerprints(tx, changed_id)
+                            tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (changed_id,))
+                        tx.execute(
+                            "DELETE FROM duplicate_groups WHERE id NOT IN "
+                            "(SELECT DISTINCT group_id FROM duplicate_members)"
+                        )
                     continue
                 outcome = ("confirmed" if result.confirmed else
                            "uncertain" if result.overlap_fraction is None else "rejected")
