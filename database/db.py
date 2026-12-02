@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import sqlite3
 import threading
@@ -15,7 +16,7 @@ REQUIRED_TABLES = {
     "duplicate_members", "analyses", "tags", "tag_synonyms", "image_tags",
     "videos", "video_frames", "video_analyses", "jobs", "file_actions",
     "settings", "auth_sessions", "image_classifications", "image_ocr",
-    "image_embeddings", "duplicate_confirmations",
+    "image_embeddings", "duplicate_confirmations", "schema_state",
 }
 
 
@@ -59,10 +60,16 @@ class Database:
             if not SCHEMA_FILE.is_file():
                 raise RuntimeError(f"canonical database schema not found: {SCHEMA_FILE}")
             log.info("creating fresh ImageVault database from %s", SCHEMA_FILE)
+            schema_bytes = SCHEMA_FILE.read_bytes()
+            schema_hash = hashlib.sha256(schema_bytes).hexdigest()
             try:
                 c.executescript("BEGIN IMMEDIATE;\n" +
-                                SCHEMA_FILE.read_text(encoding="utf-8") +
+                                schema_bytes.decode("utf-8") +
                                 "\nCOMMIT;")
+                c.execute(
+                    "INSERT INTO schema_state (singleton, schema_sha256) VALUES (1, ?)",
+                    (schema_hash,),
+                )
             except Exception:
                 try:
                     c.execute("ROLLBACK")
@@ -77,6 +84,16 @@ class Database:
                     f"(missing tables: {', '.join(sorted(missing))}). "
                     "This development build does not upgrade old databases. "
                     "Stop ImageVault and recreate the disposable database."
+                )
+            schema_state = c.execute(
+                "SELECT schema_sha256 FROM schema_state WHERE singleton=1"
+            ).fetchone()
+            current_hash = hashlib.sha256(SCHEMA_FILE.read_bytes()).hexdigest()
+            if not schema_state or schema_state["schema_sha256"] != current_hash:
+                raise RuntimeError(
+                    "The canonical database schema has changed since this database "
+                    "was created. This development build does not migrate databases; "
+                    "stop ImageVault and recreate the disposable database."
                 )
             columns = {
                 row["name"] for row in c.execute("PRAGMA table_info(volumes)")
