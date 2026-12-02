@@ -831,18 +831,29 @@ class CatalogService:
                     continue
                 try:
                     vector = np.frombuffer(row["vector_data"], dtype=dtype)
-                    if vector.size != dimension or not np.isfinite(vector).all():
+                    if vector.size != dimension:
                         continue
-                    norm = float(np.linalg.norm(vector))
-                    if not np.isfinite(norm) or norm <= 1e-12:
-                        continue
-                    vectors.append(vector.astype(np.float32, copy=False) / norm)
+                    # Promote float16 before any reduction: its accumulator is
+                    # not precise enough for a 768-dimensional L2 norm.
+                    vectors.append(vector.astype(np.float32, copy=False))
                     records.append(row)
                 except (TypeError, ValueError):
                     log.warning("Ignoring invalid embedding row for image %s", row["image_id"])
             if not vectors:
                 continue
-            scores = np.vstack(vectors) @ query_vector
+
+            matrix = np.vstack(vectors)
+            norms = np.linalg.norm(matrix, axis=1)
+            valid = np.isfinite(matrix).all(axis=1) & np.isfinite(norms) & (norms > 1e-12)
+            if not valid.all():
+                log.warning("Ignoring %d invalid embedding vector(s)", int((~valid).sum()))
+                matrix = matrix[valid]
+                norms = norms[valid]
+                records = [row for row, keep_row in zip(records, valid) if keep_row]
+            if not records:
+                continue
+            matrix /= norms[:, None]
+            scores = matrix @ query_vector
             candidate_count += len(records)
             take = min(keep, len(scores))
             indices = np.argpartition(scores, -take)[-take:] if take < len(scores) else np.arange(len(scores))
@@ -879,17 +890,26 @@ class CatalogService:
                 break
 
         if stale_ids:
+            # Search is observational: invalidate derived analyses, but leave
+            # fingerprints and duplicate membership for the fingerprint job
+            # to reconcile. A file may be changing while it is being hashed.
             with self.db.tx() as tx:
                 for iid in sorted(stale_ids):
                     repo.mark_analyses_stale(tx, iid)
-                    repo.delete_fingerprints(tx, iid)
-                    tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (iid,))
-                tx.execute(
-                    "DELETE FROM duplicate_groups WHERE id NOT IN "
-                    "(SELECT group_id FROM duplicate_members "
-                    "GROUP BY group_id HAVING COUNT(*) >= 2)"
-                )
-        return {"total": len(items), "candidate_vectors": candidate_count, "items": items}
+
+        verification_window = len(best_rows)
+        verification_window_exhausted = (
+            len(items) < limit
+            and verification_window == keep
+            and candidate_count > verification_window
+        )
+        return {
+            "total": len(items),
+            "candidate_vectors": candidate_count,
+            "verification_window": verification_window,
+            "verification_window_exhausted": verification_window_exhausted,
+            "items": items,
+        }
 
     def search_similar_image(self, image_id: str, limit: int = 24):
         import numpy as np
