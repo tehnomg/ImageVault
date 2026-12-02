@@ -39,18 +39,19 @@ def _catalog(tmp_path):
     return CatalogService(db, cfg), ids, root
 
 
-def _store_vector(service, image_id, vector):
+def _store_vector(service, image_id, vector, dtype="float32"):
     from core import embeddings, fingerprints
     path = service.image_file(image_id)
     source_sha = fingerprints.sha256_file(path)
+    numpy_dtype = "<f4" if dtype == "float32" else "<f2"
     service.db.conn().execute(
         "INSERT INTO image_embeddings "
         "(id,image_id,model_id,model_revision,backend,vector_dim,vector_dtype,"
         "vector_data,normalized,preprocess_version,prompt_version,source_sha256,stale) "
-        "VALUES (?,?,?,?,?,?, 'float32', ?,1,?,?,?,0)",
+        "VALUES (?,?,?,?,?,?,?,?,1,?,?,?,0)",
         (uuid.uuid4().hex, image_id, service.cfg.embedding_model_id,
          service.cfg.embedding_model_revision, service.cfg.embedding_backend,
-         service.cfg.embedding_dimension, np.asarray(vector, dtype="<f4").tobytes(),
+         service.cfg.embedding_dimension, dtype, np.asarray(vector, dtype=numpy_dtype).tobytes(),
          embeddings.IMAGE_PREPROCESS_VERSION, embeddings.IMAGE_PROMPT_VERSION, source_sha),
     )
 
@@ -74,6 +75,95 @@ def test_catalog_image_similarity_reuses_vector_and_excludes_query(tmp_path, mon
     assert [item["image_id"] for item in result["items"]] == [ids[1]]
     assert result["items"][0]["score"] == 1.0
 
+
+
+def test_float16_vectors_are_promoted_before_norm(tmp_path):
+    service, ids, _ = _catalog(tmp_path)
+    query = np.zeros(768, dtype=np.float32)
+    query[0] = 1.0
+    candidate = np.full(768, 0.1, dtype=np.float16)
+    candidate[0] = 1.0
+    _store_vector(service, ids[0], query)
+    _store_vector(service, ids[1], candidate, dtype="float16")
+
+    result = service.search_similar_image(ids[0], limit=10)
+    expected = float(
+        np.asarray(candidate, dtype=np.float32)[0]
+        / np.linalg.norm(np.asarray(candidate, dtype=np.float32))
+    )
+    assert len(result["items"]) == 1
+    assert np.isclose(result["items"][0]["score"], expected, rtol=0, atol=1e-7)
+
+
+def test_search_marks_stale_analysis_without_deleting_fingerprint_or_membership(tmp_path):
+    service, ids, root = _catalog(tmp_path)
+    query = np.zeros(768, dtype=np.float32)
+    query[0] = 1.0
+    _store_vector(service, ids[0], query)
+    _store_vector(service, ids[1], query)
+
+    candidate_path = root / "candidate.png"
+    Image.new("RGB", (80, 60), "red").save(candidate_path)
+
+    conn = service.db.conn()
+    conn.execute(
+        "INSERT INTO fingerprints (image_id,sha256) VALUES (?,?)",
+        (ids[1], "previous-source-hash"),
+    )
+    group_id = uuid.uuid4().hex
+    conn.execute("INSERT INTO duplicate_groups (id,kind) VALUES (?, 'byte')", (group_id,))
+    conn.execute(
+        "INSERT INTO duplicate_members (group_id,image_id) VALUES (?,?)",
+        (group_id, ids[1]),
+    )
+
+    result = service.search_similar_image(ids[0], limit=10)
+    assert result["items"] == []
+    assert conn.execute(
+        "SELECT 1 FROM fingerprints WHERE image_id=?", (ids[1],)
+    ).fetchone()
+    assert conn.execute(
+        "SELECT 1 FROM duplicate_members WHERE group_id=? AND image_id=?",
+        (group_id, ids[1]),
+    ).fetchone()
+    assert conn.execute(
+        "SELECT stale FROM image_embeddings WHERE image_id=?", (ids[1],)
+    ).fetchone()["stale"] == 1
+
+
+def test_search_reports_when_verification_window_truncates_results(tmp_path):
+    service, ids, root = _catalog(tmp_path)
+    query = np.zeros(768, dtype=np.float32)
+    query[0] = 1.0
+    _store_vector(service, ids[0], query)
+
+    conn = service.db.conn()
+    volume_id = conn.execute(
+        "SELECT volume_id FROM images WHERE id=?", (ids[0],)
+    ).fetchone()["volume_id"]
+    for index in range(4):
+        name = f"stale-{index}.png"
+        path = root / name
+        Image.new("RGB", (80, 60), "white").save(path)
+        image_id = uuid.uuid4().hex
+        conn.execute(
+            "INSERT INTO images (id,volume_id,relative_path,filename,extension,scan_status) "
+            "VALUES (?,?,?,?,?,'ok')",
+            (image_id, volume_id, f"collection/{name}", name, ".png"),
+        )
+        _store_vector(service, image_id, query)
+        Image.new("RGB", (80, 60), "red").save(path)
+
+    low_score = query.copy()
+    low_score[0] = 0.5
+    low_score[1] = np.sqrt(0.75)
+    _store_vector(service, ids[1], low_score)
+
+    result = service._search_embedding_vector(query, limit=1, exclude_image_id=ids[0])
+    assert result["items"] == []
+    assert result["candidate_vectors"] == 5
+    assert result["verification_window"] == 4
+    assert result["verification_window_exhausted"] is True
 
 def test_uploaded_image_similarity_embeds_once_and_does_not_persist_upload(tmp_path, monkeypatch):
     service, ids, _ = _catalog(tmp_path)
