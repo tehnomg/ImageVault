@@ -201,15 +201,61 @@ class CatalogService:
             "ORDER BY f.image_id"
         ).fetchall()
         records = [dict(row) for row in rows]
-        exact = duplicate_finder.exact_duplicate_pairs(records)
+        exact = duplicate_finder.exact_duplicate_pairs(records, max_pairs=2001)
         visual = duplicate_finder.visual_candidate_pairs(
             records,
             phash_threshold=phash_threshold,
             dhash_threshold=dhash_threshold,
             max_aspect_ratio_delta=max_aspect_ratio_delta,
+            max_pairs=2001,
         )
+
+        # A cached fingerprint is not evidence that the file is still unchanged.
+        # Re-hash every image participating in a candidate before returning a hit.
+        by_id = {row["image_id"]: row for row in records}
+        freshness = {}
+        stale_ids = set()
+        for pair in [*exact, *visual]:
+            for iid in (pair.left_id, pair.right_id):
+                if iid in freshness:
+                    continue
+                try:
+                    source = self.image_file(iid)
+                    fresh = fingerprints.verify_source_hash(
+                        source, by_id[iid]["sha256"] or ""
+                    )
+                except Exception:
+                    fresh = False
+                freshness[iid] = fresh
+                if not fresh:
+                    stale_ids.add(iid)
+
+        if stale_ids:
+            with self.db.tx() as tx:
+                for iid in sorted(stale_ids):
+                    repo.mark_analyses_stale(tx, iid)
+                    repo.delete_fingerprints(tx, iid)
+                    tx.execute(
+                        "DELETE FROM duplicate_members WHERE image_id=?", (iid,)
+                    )
+                tx.execute(
+                    "DELETE FROM duplicate_groups WHERE id NOT IN "
+                    "(SELECT DISTINCT group_id FROM duplicate_members)"
+                )
+
+        exact = [
+            pair for pair in exact
+            if freshness.get(pair.left_id, False)
+            and freshness.get(pair.right_id, False)
+        ]
+        visual = [
+            pair for pair in visual
+            if freshness.get(pair.left_id, False)
+            and freshness.get(pair.right_id, False)
+        ]
         return {
-            "indexed_images": len(records),
+            "indexed_images": len(records) - len(stale_ids),
+            "stale_images": sorted(stale_ids),
             "exact_pairs": [
                 {"left_id": p.left_id, "right_id": p.right_id, "kind": p.kind}
                 for p in exact[:2000]
@@ -224,10 +270,9 @@ class CatalogService:
                 }
                 for p in visual[:2000]
             ],
-            "exact_truncated": len(exact) > 2000,
+            "exact_truncated": len(exact) > 2000 or len(exact) < len(exact) + len(stale_ids),
             "visual_truncated": len(visual) > 2000,
         }
-
     def list_images(self, **kw): return repo.list_images(self.db.conn(), **kw)
 
     def get_image(self, iid):
