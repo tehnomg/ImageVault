@@ -115,14 +115,18 @@ def test_windows_case_insensitive_roots(client, sample):
 def test_migration_creates_verified_prechange_backup(tmp_path):
     db_path = tmp_path / "data" / "imagevault.db"
     db = Database(db_path)
-    db.init()
     conn = db.conn()
+    for version in (1, 2, 3):
+        migration = MIGRATIONS_DIR / f"{version:04d}_" 
+        path = next(MIGRATIONS_DIR.glob(f"{version:04d}_*.sql"))
+        conn.executescript(path.read_text(encoding="utf-8"))
+        conn.execute(f"PRAGMA user_version={version}")
     conn.execute("INSERT INTO volumes (id, anchor, status) VALUES ('v1', ?, 'online')",
                  (str(tmp_path),))
     db.migrate()
     backups = sorted((db_path.parent / "backups").glob("*.db"))
-    assert backups
-    backup = Database(backups[-1])
+    assert len(backups) == 1
+    backup = Database(backups[0])
     check = backup.conn()
     assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert check.execute("PRAGMA user_version").fetchone()[0] == 3
