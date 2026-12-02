@@ -19,7 +19,7 @@ instruction must not silently overwrite an embedding created under another promp
 Only float32 and float16 are accepted initially. int8 is deliberately deferred until
 the schema also stores and validates quantization scale/zero-point metadata. Vectors
 are little-endian contiguous IEEE-754 values and their BLOB length is constrained by
-dimension and dtype. The initial EmbeddingGemma integration uses 768 dimensions.
+dimension and dtype. The planned EmbeddingGemma-2 integration uses 768 dimensions.
 
 Every vector stores the SHA-256 of the exact source file. A derived result is usable
 only when it is not stale AND its source hash matches the current file hash. File
@@ -55,6 +55,6 @@ can coexist. The first adapter is optional local Tesseract; see `docs/OCR.md`.
 - The first OCR adapter is optional local Tesseract; it is not installed or launched automatically by ImageVault.
 - OCR, classification, fingerprints and embeddings run as cancellable background jobs.
 - Model/preprocessing/prompt profiles remain distinct.
-- Cropped images are not considered duplicates by the initial duplicate workflow.
+- Large crops are rejected as new images; small edge trims are provisionally tolerated up to the configured overlap threshold.
 - No automatic deletion or modification of originals.
 - No ANN index until exact search is benchmarked at realistic catalog sizes.
