@@ -72,7 +72,7 @@ def _aspect_ratio(row: Mapping) -> float | None:
     return float(width) / float(height)
 
 
-def exact_duplicate_pairs(rows: Iterable[Mapping]) -> list[ImagePair]:
+def exact_duplicate_pairs(\n    rows: Iterable[Mapping], *, max_pairs: int | None = 2001\n) -> list[ImagePair]:
     """Return byte-identical pairs. File names and paths are deliberately ignored."""
     by_hash: dict[str, list[str]] = {}
     for row in rows:
