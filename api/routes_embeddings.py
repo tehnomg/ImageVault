@@ -72,6 +72,5 @@ async def semantic_search_by_image(
             raise ServiceError("bad_request", "Image upload is limited to 20 MiB.")
         chunks.extend(chunk)
     if not chunks:
-        from core.errors import ServiceError
         raise ServiceError("bad_request", "Image upload is empty.")
     return cat.search_similar_image_bytes(bytes(chunks), limit=limit)
