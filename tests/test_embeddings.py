@@ -117,3 +117,18 @@ def test_image_embedding_accepts_bytes_without_temporary_file(monkeypatch, tmp_p
 def test_image_embedding_bytes_rejects_empty_payload(tmp_path):
     with pytest.raises(ValueError, match="non-empty bytes"):
         EmbeddingClient(Config(data_dir=tmp_path / "data")).embed_image_bytes(b"")
+
+
+def test_image_embedding_rejects_excessive_dimensions_before_decode(monkeypatch, tmp_path):
+    class OversizedImage:
+        size = (10_000, 6_000)
+        is_animated = False
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr("core.embeddings.Image.open", lambda source: OversizedImage())
+    client = EmbeddingClient(Config(data_dir=tmp_path / "data"))
+    with pytest.raises(ValueError, match="pixel safety limit"):
+        client.embed_image_bytes(b"fake-image")
