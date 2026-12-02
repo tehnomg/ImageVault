@@ -2,9 +2,7 @@
 
 ## [Unreleased]
 ### Added
-- Canonical fresh database schema in `database/schema.sql`; disposable databases store
-  the schema SHA-256 and refuse to start against a changed schema. No in-place migrations
-  are used during this development phase.
+- Restored transactional SQLite migrations and added migration 0003 for OCR, semantic embeddings, classifications and duplicate confirmations. Existing version-2 databases upgrade forward; verified databases from the former canonical-schema build are adopted without rewriting catalog data. `database/schema.sql` remains frozen as a legacy fingerprint reference.
 - Storage for image embeddings, multi-label classifications, OCR results, OCR FTS5 search
   and pairwise duplicate confirmations.
 - Local EmbeddingGemma-2 client for llama.cpp, cancellable image-embedding jobs, normalized
@@ -22,7 +20,7 @@
   before and after comparison, and bounds the comparison raster to 2400 px on its longest side.
 - OCR and duplicate-derived results are invalidated when the source image changes;
   user-authored classifications are retained.
-- Documentation updated for the fresh-schema workflow, OCR setup and duplicate review.
+- Documentation updated for forward database migrations, OCR setup and duplicate review.
 
 ## [0.2.0] - 2026-11-11
 ### Added
