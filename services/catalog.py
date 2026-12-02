@@ -1,7 +1,7 @@
 from __future__ import annotations
-import logging
+import logging, uuid
 from pathlib import Path
-from core import image_loader, scanner, volume_manager as vm, fingerprints, duplicate_finder
+from core import image_loader, scanner, volume_manager as vm, fingerprints, duplicate_finder, duplicate_confirmation
 from core.errors import ServiceError
 from core.paths import safe_join, path_key
 from database import repository as repo
@@ -189,6 +189,117 @@ class CatalogService:
             )
         return stats
 
+    def request_duplicate_confirmation_root(self, root_id: str) -> str:
+        conn = self.db.conn()
+        root = repo.get_root(conn, root_id)
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        volume = repo.get_volume(conn, root["volume_id"])
+        if not volume or volume["status"] != "online":
+            raise ServiceError("offline", "volume is offline")
+        active = conn.execute(
+            "SELECT 1 FROM jobs WHERE kind='confirm_duplicates_root' "
+            "AND status IN ('pending','running') "
+            "AND json_extract(payload_json,'$.root_id')=? LIMIT 1", (root_id,)
+        ).fetchone()
+        if active:
+            raise ServiceError("conflict", "duplicate confirmation already queued or running")
+        return repo.create_job(conn, "confirm_duplicates_root", {"root_id": root_id}, priority=4)
+
+    def run_duplicate_confirmation_root(self, payload, ctx):
+        conn = self.db.conn()
+        root = repo.get_root(conn, payload["root_id"])
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        volume = repo.get_volume(conn, root["volume_id"])
+        if not volume or volume["status"] != "online":
+            raise ServiceError("offline", "volume is offline")
+        prefix = path_key(root["relative_path"].strip("/"))
+        rows = conn.execute(
+            "SELECT id, relative_path FROM images WHERE volume_id=? AND scan_status='ok'",
+            (volume["id"],),
+        ).fetchall()
+        root_ids = {
+            row["id"] for row in rows
+            if not prefix or path_key(row["relative_path"]) == prefix
+            or path_key(row["relative_path"]).startswith(prefix + "/")
+        }
+        candidates = self.duplicate_candidates()
+        pairs = [p for p in candidates["visual_candidates"]
+                 if p["left_id"] in root_ids and p["right_id"] in root_ids]
+        stats = {"images_in_root": len(root_ids), "candidates": len(pairs),
+                 "confirmed": 0, "rejected": 0, "uncertain": 0,
+                 "unchanged": 0, "stale": 0, "failed": 0}
+        for index, pair in enumerate(pairs, 1):
+            ctx.checkpoint()
+            left_id, right_id = pair["left_id"], pair["right_id"]
+            left_fp = conn.execute("SELECT sha256 FROM fingerprints WHERE image_id=?",
+                                   (left_id,)).fetchone()
+            right_fp = conn.execute("SELECT sha256 FROM fingerprints WHERE image_id=?",
+                                    (right_id,)).fetchone()
+            if not left_fp or not right_fp:
+                stats["stale"] += 1
+                continue
+            left_sha, right_sha = left_fp["sha256"], right_fp["sha256"]
+            cached = conn.execute(
+                "SELECT outcome FROM duplicate_confirmations WHERE left_image_id=? "
+                "AND right_image_id=? AND stale=0 AND algorithm_version=? "
+                "AND left_sha256=? AND right_sha256=?",
+                (left_id, right_id, duplicate_confirmation.CONFIRMATION_VERSION,
+                 left_sha, right_sha),
+            ).fetchone()
+            if cached:
+                stats["unchanged"] += 1
+                stats[cached["outcome"]] += 1
+                continue
+            try:
+                left_path, right_path = self.image_file(left_id), self.image_file(right_id)
+                if (not fingerprints.verify_source_hash(left_path, left_sha)
+                        or not fingerprints.verify_source_hash(right_path, right_sha)):
+                    stats["stale"] += 1
+                    with self.db.tx() as tx:
+                        tx.execute(
+                            "UPDATE duplicate_confirmations SET stale=1 "
+                            "WHERE left_image_id IN (?,?) OR right_image_id IN (?,?)",
+                            (left_id, right_id, left_id, right_id),
+                        )
+                    continue
+                result = duplicate_confirmation.confirm_visual_duplicate(left_path, right_path)
+                if (not fingerprints.verify_source_hash(left_path, left_sha)
+                        or not fingerprints.verify_source_hash(right_path, right_sha)):
+                    stats["stale"] += 1
+                    continue
+                outcome = ("confirmed" if result.confirmed else
+                           "uncertain" if result.overlap_fraction is None else "rejected")
+                with self.db.tx() as tx:
+                    tx.execute(
+                        "INSERT INTO duplicate_confirmations "
+                        "(id,left_image_id,right_image_id,left_sha256,right_sha256,outcome,"
+                        "method,confidence,overlap_fraction,inliers,good_matches,reason,"
+                        "algorithm_version,stale,checked_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?) "
+                        "ON CONFLICT(left_image_id,right_image_id) DO UPDATE SET "
+                        "left_sha256=excluded.left_sha256,right_sha256=excluded.right_sha256,"
+                        "outcome=excluded.outcome,method=excluded.method,"
+                        "confidence=excluded.confidence,overlap_fraction=excluded.overlap_fraction,"
+                        "inliers=excluded.inliers,good_matches=excluded.good_matches,"
+                        "reason=excluded.reason,algorithm_version=excluded.algorithm_version,"
+                        "stale=0,checked_at=excluded.checked_at",
+                        (uuid.uuid4().hex, left_id, right_id, left_sha, right_sha, outcome,
+                         result.method, result.confidence, result.overlap_fraction,
+                         result.inliers, result.good_matches, result.reason,
+                         result.version, utcnow()),
+                    )
+                stats[outcome] += 1
+            except Exception as exc:
+                stats["failed"] += 1
+                log.warning("duplicate confirmation failed for %s/%s: %s",
+                            left_id, right_id, exc)
+            ctx.progress(index / max(1, len(pairs)),
+                         f"Проверка дубликатов: {index}/{len(pairs)}; "
+                         f"подтверждено {stats['confirmed']}; ошибок {stats['failed']}")
+        return stats
+
     def duplicate_candidates(
         self, phash_threshold=8, dhash_threshold=12, max_aspect_ratio_delta=0.03
     ):
@@ -255,6 +366,25 @@ class CatalogService:
             if freshness.get(pair.left_id, False)
             and freshness.get(pair.right_id, False)
         ]
+        fingerprint_by_id = {row["image_id"]: row for row in records}
+        visual_payload = []
+        for pair in visual[:2000]:
+            left_fp, right_fp = fingerprint_by_id[pair.left_id], fingerprint_by_id[pair.right_id]
+            confirmation = self.db.conn().execute(
+                "SELECT outcome,method,confidence,overlap_fraction,reason,checked_at "
+                "FROM duplicate_confirmations WHERE left_image_id=? AND right_image_id=? "
+                "AND stale=0 AND algorithm_version=? AND left_sha256=? AND right_sha256=?",
+                (pair.left_id, pair.right_id, duplicate_confirmation.CONFIRMATION_VERSION,
+                 left_fp["sha256"], right_fp["sha256"]),
+            ).fetchone()
+            visual_payload.append({
+                "left_id": pair.left_id, "right_id": pair.right_id,
+                "phash_distance": pair.phash_distance,
+                "dhash_distance": pair.dhash_distance,
+                "aspect_ratio_delta": pair.aspect_ratio_delta,
+                "confirmed": bool(confirmation and confirmation["outcome"] == "confirmed"),
+                "confirmation": dict(confirmation) if confirmation else None,
+            })
         return {
             "indexed_images": len(records) - len(stale_ids),
             "stale_images": sorted(stale_ids),
@@ -262,16 +392,7 @@ class CatalogService:
                 {"left_id": p.left_id, "right_id": p.right_id, "kind": p.kind}
                 for p in exact[:2000]
             ],
-            "visual_candidates": [
-                {
-                    "left_id": p.left_id, "right_id": p.right_id,
-                    "phash_distance": p.phash_distance,
-                    "dhash_distance": p.dhash_distance,
-                    "aspect_ratio_delta": p.aspect_ratio_delta,
-                    "confirmed": False,
-                }
-                for p in visual[:2000]
-            ],
+            "visual_candidates": visual_payload,
             "exact_truncated": exact_truncated,
             "visual_truncated": visual_truncated,
         }
