@@ -40,8 +40,8 @@ def test_recognize_image_uses_oriented_temporary_png_and_cleans_it(tmp_path, mon
     seen = []
 
     tsv = (
-        "level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n"
-        "5\\t1\\t1\\t1\\t1\\t1\\t0\\t0\\t10\\t10\\t95\\tHello\\n"
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+        "5\t1\t1\t1\t1\t1\t0\t0\t10\t10\t95\tHello\n"
     )
 
     def fake_run(command, **kwargs):
