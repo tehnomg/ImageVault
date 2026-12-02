@@ -114,6 +114,7 @@ def test_windows_case_insensitive_roots(client, sample):
 
 def test_migration_creates_verified_prechange_backup(tmp_path):
     db_path = tmp_path / "data" / "imagevault.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     db = Database(db_path)
     conn = db.conn()
     for version in (1, 2, 3):
