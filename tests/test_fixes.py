@@ -7,7 +7,7 @@ from tests.util import register_and_scan, find_image, rescan
 def test_migrations_fresh(tmp_path):
     db = Database(tmp_path / "x.db")
     db.init()
-    assert db.conn().execute("PRAGMA user_version").fetchone()[0] == 3
+    assert db.conn().execute("PRAGMA user_version").fetchone()[0] == 4
 
 def test_migrations_upgrade_from_v1(tmp_path):
     db = Database(tmp_path / "x.db")
@@ -110,3 +110,20 @@ def test_windows_case_insensitive_roots(client, sample):
     wait_idle(client)
 
     assert find_image(client, "p.png")["scan_status"] == "ok"
+
+
+def test_migration_creates_verified_prechange_backup(tmp_path):
+    db_path = tmp_path / "data" / "imagevault.db"
+    db = Database(db_path)
+    db.init()
+    conn = db.conn()
+    conn.execute("INSERT INTO volumes (id, anchor, status) VALUES ('v1', ?, 'online')",
+                 (str(tmp_path),))
+    db.migrate()
+    backups = sorted((db_path.parent / "backups").glob("*.db"))
+    assert backups
+    backup = Database(backups[-1])
+    check = backup.conn()
+    assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert check.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert check.execute("SELECT id FROM volumes WHERE id='v1'").fetchone()
