@@ -226,7 +226,7 @@ class CatalogService:
                     fresh = fingerprints.verify_source_hash(
                         source, by_id[iid]["sha256"] or ""
                     )
-                except Exception:
+                except (OSError, ServiceError):
                     fresh = False
                 freshness[iid] = fresh
                 if not fresh:
