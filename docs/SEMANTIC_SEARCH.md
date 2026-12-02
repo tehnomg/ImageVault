@@ -1,7 +1,6 @@
 # Semantic search and analysis data foundation
 
-Migration 0003 adds typed, versioned storage for derived image data. It does not run
-AI/OCR during initial scanning and does not modify source files.
+The canonical `database/schema.sql` defines typed, versioned storage for derived image data. It does not run AI/OCR during initial scanning and does not modify source files.
 
 ## Existing structures
 
