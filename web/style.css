@@ -73,3 +73,5 @@ progress { width: 120px; }
 .semantic-score { color: #8fc5ff; font-size: 12px; }
 .semantic-offline { opacity: .7; }
 .semantic-empty { padding: 18px 4px; }
+
+.semantic-open { width: 100%; padding: 0; text-align: left; font: inherit; cursor: pointer; }
