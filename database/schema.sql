@@ -2,7 +2,7 @@
 -- Fresh database bootstrap only. This file is the single source of truth.
 -- During development, change this schema directly and recreate disposable test databases.
 
--- ===== database/migrations/0001_initial.sql =====
+-- Core catalog, file metadata, jobs and duplicate candidate tables
 CREATE TABLE IF NOT EXISTS volumes (
   id            TEXT PRIMARY KEY,
   marker_uuid   TEXT,
@@ -230,7 +230,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS images_fts USING fts5(
   tokenize = "unicode61 remove_diacritics 2"
 );
 
--- ===== database/migrations/0002_auth_sessions.sql =====
+-- Authentication sessions
 CREATE TABLE IF NOT EXISTS auth_sessions (
   id           TEXT PRIMARY KEY,
   created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -241,9 +241,8 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
 CREATE INDEX IF NOT EXISTS ix_sessions_expires ON auth_sessions(expires_at);
 
 
--- ===== database/migrations/0003_semantic_search_foundation.sql =====
+-- OCR, semantic embeddings and multi-label classifications
 -- Semantic-search data foundation.
--- Existing catalog rows and source files are not modified by this migration.
 
 CREATE TABLE IF NOT EXISTS image_classifications (
   id             TEXT PRIMARY KEY,
@@ -339,7 +338,7 @@ CREATE INDEX IF NOT EXISTS ix_embeddings_image
 CREATE INDEX IF NOT EXISTS ix_embeddings_current
   ON image_embeddings(model_id, model_revision, stale, vector_dim);
 
--- ===== database/migrations/0004_duplicate_confirmations.sql =====
+-- Pairwise full-resolution duplicate confirmation results
 -- Pairwise full-resolution duplicate confirmation results.
 -- A pair is never inferred transitively; each ordered pair carries its own evidence.
 
