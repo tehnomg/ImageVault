@@ -12,7 +12,7 @@ from core.errors import ServiceError, HTTP_CODES
 from core.job_manager import JobManager
 from database.db import Database
 from services.catalog import CatalogService
-from api import routes_auth, routes_volumes, routes_images, routes_jobs, routes_duplicates, routes_ocr
+from api import routes_auth, routes_volumes, routes_images, routes_jobs, routes_duplicates, routes_ocr, routes_embeddings
 
 log = logging.getLogger("imagevault.app")
 AUTH_EXEMPT = {"/api/auth/login", "/api/auth/logout", "/api/auth/status"}
@@ -44,6 +44,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     jm.register("confirm_duplicates_root", catalog.run_duplicate_confirmation_root)
     jm.register("ocr_images", catalog.run_ocr_images)
     jm.register("ocr_root", catalog.run_ocr_images)
+    jm.register("embedding_images", catalog.run_embedding_images)
+    jm.register("embedding_root", catalog.run_embedding_images)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -74,7 +76,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return await call_next(request)
 
     for r in (routes_auth.router, routes_volumes.router,
-              routes_images.router, routes_jobs.router, routes_duplicates.router, routes_ocr.router):
+              routes_images.router, routes_jobs.router, routes_duplicates.router, routes_ocr.router, routes_embeddings.router):
         app.include_router(r)
 
     @app.get("/")
