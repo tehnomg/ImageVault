@@ -348,7 +348,7 @@ class CatalogService:
         return stats
 
     def duplicate_candidates(
-        self, phash_threshold=8, dhash_threshold=12, max_aspect_ratio_delta=0.03
+        self, phash_threshold=8, dhash_threshold=12, max_aspect_ratio_delta=0.15
     ):
         rows = self.db.conn().execute(
             "SELECT f.image_id, f.sha256, f.pixel_hash, f.pixel_width, "
@@ -400,7 +400,8 @@ class CatalogService:
                     )
                 tx.execute(
                     "DELETE FROM duplicate_groups WHERE id NOT IN "
-                    "(SELECT DISTINCT group_id FROM duplicate_members)"
+                    "(SELECT group_id FROM duplicate_members "
+                    "GROUP BY group_id HAVING COUNT(*) >= 2)"
                 )
 
         exact = [
