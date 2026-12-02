@@ -13,6 +13,7 @@ from PIL import Image, ImageOps
 
 
 IMAGE_PREPROCESS_VERSION = "rgb-exif-png-max2048-v1"
+MAX_IMAGE_PIXELS = 50_000_000
 IMAGE_PROMPT_VERSION = "image-input-v1"
 QUERY_PROMPT_VERSION = "search-result-query-v1"
 
@@ -99,6 +100,11 @@ class EmbeddingClient:
         with Image.open(source) as image:
             if getattr(image, "is_animated", False):
                 image.seek(0)
+            width, height = image.size
+            if width < 1 or height < 1 or width * height > MAX_IMAGE_PIXELS:
+                raise ValueError(
+                    f"image dimensions exceed the {MAX_IMAGE_PIXELS:,}-pixel safety limit"
+                )
             image = ImageOps.exif_transpose(image).convert("RGB")
             image.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
             image.save(buffer, format="PNG")
