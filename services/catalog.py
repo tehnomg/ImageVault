@@ -831,6 +831,127 @@ class CatalogService:
         return {"query": query, "total": min(len(scored), limit),
                 "items": scored[:limit]}
 
+
+    def _search_embedding_vector(self, query_vector, limit=24, exclude_image_id=None):
+        import numpy as np
+
+        limit = min(200, max(1, int(limit)))
+        query_vector = np.asarray(query_vector, dtype=np.float32)
+        if query_vector.ndim != 1 or query_vector.size != int(self.cfg.embedding_dimension):
+            raise ServiceError("bad_request", "image embedding has an unexpected dimension")
+        if not np.isfinite(query_vector).all():
+            raise ServiceError("bad_request", "image embedding contains non-finite values")
+        query_norm = float(np.linalg.norm(query_vector))
+        if not np.isfinite(query_norm) or query_norm <= 1e-12:
+            raise ServiceError("bad_request", "image embedding has an invalid norm")
+        query_vector = query_vector / query_norm
+
+        conn = self.db.conn()
+        rows = conn.execute(
+            "SELECT e.image_id,e.vector_data,e.vector_dtype,e.source_sha256,"
+            "i.filename,i.relative_path,v.status AS volume_status "
+            "FROM image_embeddings e JOIN images i ON i.id=e.image_id "
+            "JOIN volumes v ON v.id=i.volume_id "
+            "WHERE e.model_id=? AND e.model_revision=? AND e.vector_dim=? "
+            "AND e.preprocess_version=? AND e.prompt_version=? AND e.stale=0 "
+            "AND i.scan_status='ok'",
+            (self.cfg.embedding_model_id, self.cfg.embedding_model_revision,
+             int(self.cfg.embedding_dimension), embeddings.IMAGE_PREPROCESS_VERSION,
+             embeddings.IMAGE_PROMPT_VERSION),
+        ).fetchall()
+        scored, stale_ids = [], set()
+        for row in rows:
+            iid = row["image_id"]
+            if iid == exclude_image_id:
+                continue
+            if row["volume_status"] == "online":
+                try:
+                    source = self.image_file(iid)
+                    if not fingerprints.verify_source_hash(source, row["source_sha256"]):
+                        stale_ids.add(iid)
+                        continue
+                    verified = True
+                except (OSError, ServiceError):
+                    continue
+            else:
+                verified = False
+            dtype = "<f4" if row["vector_dtype"] == "float32" else "<f2"
+            vector = np.frombuffer(row["vector_data"], dtype=dtype).astype(np.float32)
+            if vector.size != query_vector.size or not np.isfinite(vector).all():
+                log.warning("Ignoring invalid embedding row for image %s", iid)
+                continue
+            norm = float(np.linalg.norm(vector))
+            if not np.isfinite(norm) or norm <= 1e-12:
+                continue
+            scored.append({
+                "image_id": iid, "filename": row["filename"],
+                "relative_path": row["relative_path"],
+                "score": float(np.dot(query_vector, vector / norm)),
+                "source_verified": verified,
+            })
+        if stale_ids:
+            with self.db.tx() as tx:
+                for iid in sorted(stale_ids):
+                    repo.mark_analyses_stale(tx, iid)
+                    repo.delete_fingerprints(tx, iid)
+                    tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (iid,))
+                tx.execute(
+                    "DELETE FROM duplicate_groups WHERE id NOT IN "
+                    "(SELECT group_id FROM duplicate_members "
+                    "GROUP BY group_id HAVING COUNT(*) >= 2)"
+                )
+        scored.sort(key=lambda item: item["score"], reverse=True)
+        return {"total": min(len(scored), limit), "items": scored[:limit]}
+
+    def search_similar_image(self, image_id: str, limit: int = 24):
+        import numpy as np
+
+        row = repo.get_image(self.db.conn(), image_id)
+        if not row:
+            raise ServiceError("not_found", "image not found")
+        if row["volume_status"] != "online" or row["scan_status"] != "ok":
+            raise ServiceError("offline", "source image is not currently accessible")
+        source = self.image_file(image_id)
+        source_sha = fingerprints.sha256_file(source)
+        cached = self.db.conn().execute(
+            "SELECT vector_data,vector_dtype,vector_dim,source_sha256 FROM image_embeddings "
+            "WHERE image_id=? AND model_id=? AND model_revision=? AND vector_dim=? "
+            "AND preprocess_version=? AND prompt_version=? AND stale=0 LIMIT 1",
+            (image_id, self.cfg.embedding_model_id, self.cfg.embedding_model_revision,
+             int(self.cfg.embedding_dimension), embeddings.IMAGE_PREPROCESS_VERSION,
+             embeddings.IMAGE_PROMPT_VERSION),
+        ).fetchone()
+        if not cached or cached["source_sha256"] != source_sha:
+            if cached:
+                with self.db.tx() as tx:
+                    repo.mark_analyses_stale(tx, image_id)
+            raise ServiceError(
+                "conflict",
+                "This image has no current embedding. Run its embedding job, then retry."
+            )
+        dtype = "<f4" if cached["vector_dtype"] == "float32" else "<f2"
+        vector = np.frombuffer(cached["vector_data"], dtype=dtype).astype(np.float32)
+        if vector.size != int(self.cfg.embedding_dimension) or not np.isfinite(vector).all():
+            raise ServiceError("conflict", "Stored image embedding is invalid; re-embed this image.")
+        result = self._search_embedding_vector(
+            vector, limit=limit, exclude_image_id=image_id
+        )
+        result["query_image_id"] = image_id
+        result["query_source"] = "catalog"
+        return result
+
+    def search_similar_image_bytes(self, image_data: bytes, limit: int = 24):
+        try:
+            client = embeddings.EmbeddingClient(self.cfg)
+            vector = client.embed_image_bytes(image_data)
+        except embeddings.EmbeddingProtocolError as exc:
+            raise ServiceError("unavailable", str(exc)) from exc
+        except (OSError, ValueError) as exc:
+            raise ServiceError("bad_request", f"Unsupported or invalid image: {exc}") from exc
+        result = self._search_embedding_vector(vector, limit=limit)
+        result["query_source"] = "upload"
+        return result
+
     def embedding_status(self):
         try:
             client = embeddings.EmbeddingClient(self.cfg)
