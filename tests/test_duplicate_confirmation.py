@@ -54,3 +54,25 @@ def test_unrelated_images_are_not_confirmed(tmp_path):
     Image.new("RGB", (640, 480), "black").save(tmp_path / "b.png")
     result = confirm_visual_duplicate(tmp_path / "a.png", tmp_path / "b.png")
     assert not result.confirmed
+
+def test_resized_same_frame_is_confirmed_by_geometry(tmp_path):
+    original = _pattern()
+    resized = original.resize((320, 240))
+    a, b = tmp_path / "original.png", tmp_path / "resized.png"
+    original.save(a)
+    resized.save(b)
+    result = confirm_visual_duplicate(a, b)
+    assert result.confirmed
+    assert result.overlap_fraction is not None
+    assert result.overlap_fraction >= 0.90
+
+
+def test_symmetric_quarter_crop_is_not_confirmed(tmp_path):
+    original = _pattern()
+    cropped = original.crop((80, 60, 560, 420))
+    a, b = tmp_path / "full.png", tmp_path / "symmetric-crop.png"
+    original.save(a)
+    cropped.save(b)
+    result = confirm_visual_duplicate(a, b, max_crop_fraction=0.10)
+    assert not result.confirmed
+    assert result.overlap_fraction is None or result.overlap_fraction < 0.90
