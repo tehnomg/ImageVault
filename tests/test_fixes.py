@@ -2,6 +2,7 @@ import json, os, shutil, sys
 import pytest
 import core.scanner as scanner_mod
 from database.db import Database, REQUIRED_TABLES
+import database.db as db_module
 from tests.util import register_and_scan, find_image, rescan
 
 def test_fresh_database_uses_canonical_schema(tmp_path):
@@ -15,6 +16,10 @@ def test_fresh_database_uses_canonical_schema(tmp_path):
     assert REQUIRED_TABLES <= tables
     assert db.conn().execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert db.conn().execute("PRAGMA user_version").fetchone()[0] == 0
+    schema_hash = db.conn().execute(
+        "SELECT schema_sha256 FROM schema_state WHERE singleton=1"
+    ).fetchone()["schema_sha256"]
+    assert len(schema_hash) == 64
 
 
 def test_database_init_is_idempotent(tmp_path):
@@ -24,6 +29,18 @@ def test_database_init_is_idempotent(tmp_path):
     assert db.conn().execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='images'"
     ).fetchone()[0] == 1
+
+
+
+def test_schema_change_requires_recreating_disposable_database(tmp_path, monkeypatch):
+    db_path = tmp_path / "x.db"
+    db = Database(db_path)
+    db.init()
+    changed_schema = tmp_path / "schema.sql"
+    changed_schema.write_bytes(db_module.SCHEMA_FILE.read_bytes() + b"\\n-- changed")
+    monkeypatch.setattr(db_module, "SCHEMA_FILE", changed_schema)
+    with pytest.raises(RuntimeError, match="schema has changed"):
+        Database(db_path).init()
 
 
 def test_old_incomplete_database_is_rejected_without_mutation(tmp_path):
