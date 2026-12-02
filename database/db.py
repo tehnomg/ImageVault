@@ -126,7 +126,7 @@ class Database:
         schema_bytes = LEGACY_SCHEMA_FILE.read_bytes()
         accepted_hashes = {
             hashlib.sha256(schema_bytes).hexdigest(),
-            hashlib.sha256(schema_bytes.replace(b"\\r\\n", b"\\n")).hexdigest(),
+            hashlib.sha256(schema_bytes.replace(b"\r\n", b"\n")).hexdigest(),
         }
         if state["schema_sha256"] not in accepted_hashes:
             raise RuntimeError(
