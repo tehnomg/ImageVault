@@ -1,14 +1,32 @@
 # Full-resolution duplicate confirmation
 
-This stage consumes candidates from the perceptual-hash index and checks the originals.
-It does not scan the catalog and does not create/delete duplicate groups.
+This stage consumes perceptual-hash candidates from one explicitly registered root
+and reads only the original files belonging to those candidate pairs. It does not
+rescan the root, create transitive groups, move files, or delete anything.
 
-- Same-frame files are compared using SSIM after normalization to a common preview size.
-- Small edge trims are checked with ORB feature correspondences and a RANSAC homography.
-- The overlap fraction is measured against the larger aligned frame. The default allows
-  at most 10% area loss. A 25% crop is therefore a new image.
-- Feature-poor images may return a negative/uncertain result rather than a false positive.
-- Every result carries method, confidence, overlap, inlier counts and a reason.
+## Workflow
 
-The 10% threshold is an initial configurable policy. It must be validated on the user's
-real-world examples before the confirmation result is used to create persistent groups.
+1. Run the root fingerprint job first: `POST /api/roots/{root_id}/fingerprints`.
+2. Queue full-resolution confirmation: `POST /api/roots/{root_id}/duplicate-confirmations`.
+3. Poll the returned job through `GET /api/jobs/{job_id}`.
+4. Review pairwise evidence through `GET /api/duplicates/candidates`.
+
+The confirmation job scopes candidate generation to the selected root, rechecks
+both source SHA-256 values before and after image comparison, and stores each
+ordered pair independently. A changed source invalidates its derived confirmation
+and fingerprint. A~B and B~C never imply A~C.
+
+## Comparison policy
+
+- Same-size canvases use SSIM after normalization to a common preview size.
+- Resized images and crops use ORB feature correspondences plus a RANSAC homography.
+- The overlap fraction is measured against the larger aligned frame. The default
+  allows at most 10% area loss. A crop removing about 25% of the image is treated
+  as a new image.
+- Feature-poor images are marked uncertain rather than accepted as duplicates.
+- Every stored result includes source hashes, algorithm version, method, confidence,
+  overlap, inlier counts, and a reason.
+
+The 10% threshold is an initial policy, not a universal truth. It must be validated
+against real collection examples before duplicate review or group-building relies on it.
+No automatic deletion or quarantine action is performed by this module.
