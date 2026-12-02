@@ -7,6 +7,7 @@
     python tools\check_env.py
     python -m pytest tests -q
 Все тесты используют синтетические данные во временных каталогах. База создаётся с нуля из единой схемы `database/schema.sql`; её SHA-256 сохраняется в `schema_state`, поэтому при изменении схемы старая тестовая БД отклоняется и требует пересоздания. Миграций нет.
+Для ручного сброса: остановить ImageVault и удалить только `data/imagevault.db`, `data/imagevault.db-wal`, `data/imagevault.db-shm`. Не удалять `config.json`, `thumbnails`, `logs` или оригиналы.
 Пользовательские архивы не затрагиваются. Destructive-операций нет.
 
 ## 2. Ручной сценарий (localhost)
