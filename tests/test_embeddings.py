@@ -94,3 +94,26 @@ def test_embedding_client_rejects_non_loopback_and_wrong_dimensions(tmp_path, mo
     install_fake_client(monkeypatch, captured, FakeResponse([1.0, 2.0]))
     with pytest.raises(EmbeddingProtocolError, match="dimension mismatch"):
         EmbeddingClient(cfg).embed_query("test")
+
+
+
+def test_image_embedding_accepts_bytes_without_temporary_file(monkeypatch, tmp_path):
+    source = tmp_path / "source.png"
+    Image.new("RGB", (12, 8), "white").save(source)
+    raw = source.read_bytes()
+    captured = {}
+    install_fake_client(
+        monkeypatch, captured, FakeResponse([1.0] + [0.0] * 767)
+    )
+
+    vector = EmbeddingClient(Config(data_dir=tmp_path / "data")).embed_image_bytes(raw)
+    assert vector.shape == (768,)
+    assert captured["payload"]["input"][0]["content"][0]["type"] == "image_url"
+    assert captured["payload"]["input"][0]["content"][0]["image_url"]["url"].startswith(
+        "data:image/png;base64,"
+    )
+
+
+def test_image_embedding_bytes_rejects_empty_payload(tmp_path):
+    with pytest.raises(ValueError, match="non-empty bytes"):
+        EmbeddingClient(Config(data_dir=tmp_path / "data")).embed_image_bytes(b"")
