@@ -15,6 +15,14 @@ LEGACY_SCHEMA_FILE = Path(__file__).resolve().parent / "schema.sql"
 # Databases created by the short-lived canonical-schema development build had
 # user_version=0 and a fingerprint of schema.sql. Adopt them without rebuilding
 # or rewriting catalog data. Accept LF and CRLF fingerprints for Windows checkouts.
+REQUIRED_TABLES = {
+    "volumes", "roots", "images", "fingerprints", "duplicate_groups",
+    "duplicate_members", "analyses", "tags", "tag_synonyms", "image_tags",
+    "videos", "video_frames", "video_analyses", "jobs", "file_actions",
+    "settings", "auth_sessions", "image_classifications", "image_ocr",
+    "image_ocr_fts", "image_embeddings", "duplicate_confirmations",
+}
+
 LEGACY_REQUIRED_TABLES = {
     "volumes", "roots", "images", "fingerprints", "duplicate_groups",
     "duplicate_members", "analyses", "tags", "tag_synonyms", "image_tags",
