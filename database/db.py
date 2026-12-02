@@ -64,10 +64,10 @@ class Database:
             schema_hash = hashlib.sha256(schema_bytes).hexdigest()
             try:
                 script = schema_bytes.decode("utf-8") + (
-                    "\\nINSERT INTO schema_state (singleton, schema_sha256) "
+                    "\nINSERT INTO schema_state (singleton, schema_sha256) "
                     f"VALUES (1, '{schema_hash}');"
                 )
-                c.executescript("BEGIN IMMEDIATE;\\n" + script + "\\nCOMMIT;")
+                c.executescript("BEGIN IMMEDIATE;\n" + script + "\nCOMMIT;")
             except Exception:
                 try:
                     c.execute("ROLLBACK")
