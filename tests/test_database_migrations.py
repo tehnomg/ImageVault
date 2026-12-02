@@ -1,3 +1,4 @@
+import hashlib
 import sqlite3
 import struct
 import uuid
@@ -87,7 +88,7 @@ def test_legacy_canonical_database_is_adopted_without_rewriting_derived_data(tmp
     path = tmp_path / "legacy.db"
     schema_path = ROOT / "database" / "schema.sql"
     schema_bytes = schema_path.read_bytes()
-    schema_hash = __import__("hashlib").sha256(schema_bytes).hexdigest()
+    schema_hash = hashlib.sha256(schema_bytes).hexdigest()
     schema = schema_bytes.decode("utf-8")
 
     connection = sqlite3.connect(path)
