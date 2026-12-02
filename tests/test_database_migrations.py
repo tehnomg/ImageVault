@@ -52,6 +52,22 @@ def _create_v2_database(path):
     return volume_id, image_id
 
 
+
+def test_fresh_database_applies_all_migrations(tmp_path):
+    db = Database(tmp_path / "fresh.db")
+    db.init()
+    connection = db.conn()
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+    volume_columns = {
+        row["name"] for row in connection.execute("PRAGMA table_info(volumes)")
+    }
+    assert "identity_warning" in volume_columns
+    assert connection.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='image_embeddings'"
+    ).fetchone()[0] == 1
+    db.init()
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+
 def test_v2_database_upgrades_to_v3_without_losing_catalog_data(tmp_path):
     path = tmp_path / "imagevault.db"
     volume_id, image_id = _create_v2_database(path)
