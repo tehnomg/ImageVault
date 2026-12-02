@@ -59,17 +59,24 @@ class EmbeddingClient:
 
     def __init__(self, cfg):
         self.base_url = _validate_local_base_url(cfg.embedding_api_base)
-        self.model = cfg.embedding_model_id
+        self.model = str(cfg.embedding_model_id).strip()
         self.dimension = int(cfg.embedding_dimension)
         self.timeout = float(cfg.embedding_timeout_seconds)
+        if not self.model or self.dimension < 1 or self.timeout <= 0:
+            raise ValueError("embedding model, dimension and positive timeout are required")
 
     def _post(self, payload: dict) -> np.ndarray:
-        response = httpx.post(
-            self.base_url + "/v1/embeddings",
-            json=payload,
-            timeout=self.timeout,
-        )
-        response.raise_for_status()
+        try:
+            response = httpx.post(
+                self.base_url + "/v1/embeddings",
+                json=payload,
+                timeout=self.timeout,
+            )
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise EmbeddingProtocolError(
+                f"Embedding server request failed: {exc}"
+            ) from exc
         try:
             body = response.json()
             values = body["data"][0]["embedding"]
