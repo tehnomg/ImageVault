@@ -11,6 +11,12 @@ def fingerprint_root(root_id: str, cat=Depends(get_catalog)):
     return {"job_id": cat.request_fingerprint_root(root_id)}
 
 
+@router.post("/roots/{root_id}/duplicate-confirmations")
+def confirm_duplicates_root(root_id: str, cat=Depends(get_catalog)):
+    """Queue full-resolution pairwise confirmation for candidates under one registered root."""
+    return {"job_id": cat.request_duplicate_confirmation_root(root_id)}
+
+
 @router.get("/duplicates/candidates")
 def duplicate_candidates(
     phash_threshold: int = Query(8, ge=0, le=32),
