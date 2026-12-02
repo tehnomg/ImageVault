@@ -142,3 +142,25 @@ def test_image_similarity_api_validates_limit(client):
         headers={"content-type": "image/png"},
     )
     assert response.status_code == 422
+
+
+def test_image_similarity_api_offloads_blocking_search(client, monkeypatch):
+    captured = {}
+
+    async def fake_threadpool(func, *args, **kwargs):
+        captured["func"] = func
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return {"query_source": "upload", "items": [], "total": 0}
+
+    monkeypatch.setattr("api.routes_embeddings.run_in_threadpool", fake_threadpool)
+    response = client.post(
+        "/api/semantic/by-image",
+        content=b"fake-image",
+        headers={"content-type": "image/png"},
+    )
+    assert response.status_code == 200
+    assert captured["func"].__self__ is client.app.state.catalog
+    assert captured["func"].__func__ is CatalogService.search_similar_image_bytes
+    assert captured["args"] == (b"fake-image",)
+    assert captured["kwargs"] == {"limit": 24}
