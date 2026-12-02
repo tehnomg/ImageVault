@@ -7,6 +7,8 @@
   are used during this development phase.
 - Storage for image embeddings, multi-label classifications, OCR results, OCR FTS5 search
   and pairwise duplicate confirmations.
+- Local EmbeddingGemma-2 client for llama.cpp, cancellable image-embedding jobs, normalized
+  768D float32 storage, source-verified exact cosine search and a connection-status endpoint.
 - Optional Tesseract OCR adapter with background jobs for selected images or a registered
   root, source-hash validation, FTS5 search and UTF-8 text export.
 - SHA-256, orientation-normalized pixel hash, pHash and dHash extraction with source-change
