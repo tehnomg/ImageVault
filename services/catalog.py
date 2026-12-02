@@ -1,7 +1,7 @@
 from __future__ import annotations
 import logging
 from pathlib import Path
-from core import image_loader, scanner, volume_manager as vm
+from core import image_loader, scanner, volume_manager as vm, fingerprints, duplicate_finder
 from core.errors import ServiceError
 from core.paths import safe_join, path_key
 from database import repository as repo
@@ -103,6 +103,122 @@ class CatalogService:
             log.warning("thumbnail failed for %s: %s", iid, e)
             return {"skipped": "corrupt"}
         return {"thumbnail": str(dst)}
+
+
+    def request_fingerprint_root(self, root_id) -> str:
+        conn = self.db.conn()
+        root = repo.get_root(conn, root_id)
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        volume = repo.get_volume(conn, root["volume_id"])
+        if not volume or volume["status"] != "online":
+            raise ServiceError("offline", "volume is offline")
+        active = conn.execute(
+            "SELECT 1 FROM jobs WHERE kind='fingerprint_root' "
+            "AND status IN ('pending','running') "
+            "AND json_extract(payload_json,'$.root_id')=? LIMIT 1",
+            (root_id,),
+        ).fetchone()
+        if active:
+            raise ServiceError("conflict", "fingerprinting already queued or running")
+        return repo.create_job(
+            conn, "fingerprint_root", {"root_id": root_id}, priority=5
+        )
+
+    def run_fingerprint_root(self, payload, ctx):
+        conn = self.db.conn()
+        root = repo.get_root(conn, payload["root_id"])
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        volume = repo.get_volume(conn, root["volume_id"])
+        if not volume or volume["status"] != "online":
+            raise ServiceError("offline", "volume went offline")
+
+        prefix = path_key(root["relative_path"].strip("/"))
+        rows = conn.execute(
+            "SELECT id, relative_path FROM images "
+            "WHERE volume_id=? AND scan_status='ok' ORDER BY relative_path",
+            (volume["id"],),
+        ).fetchall()
+        targets = [
+            row for row in rows
+            if not prefix or path_key(row["relative_path"]) == prefix
+            or path_key(row["relative_path"]).startswith(prefix + "/")
+        ]
+        stats = {"total": len(targets), "computed": 0, "unchanged": 0, "failed": 0}
+        for index, row in enumerate(targets, 1):
+            ctx.checkpoint()
+            iid = row["id"]
+            try:
+                source = self.image_file(iid)
+                current_sha = fingerprints.sha256_file(source)
+                cached = conn.execute(
+                    "SELECT sha256 FROM fingerprints WHERE image_id=?", (iid,)
+                ).fetchone()
+                if cached and cached["sha256"] == current_sha:
+                    stats["unchanged"] += 1
+                else:
+                    result = fingerprints.compute_fingerprint(source)
+                    if not fingerprints.verify_source_hash(source, result.sha256):
+                        raise fingerprints.SourceChangedError(
+                            f"source changed before fingerprint commit: {source}"
+                        )
+                    with self.db.tx() as tx:
+                        if cached and cached["sha256"] != result.sha256:
+                            repo.mark_analyses_stale(tx, iid)
+                            tx.execute(
+                                "DELETE FROM duplicate_members WHERE image_id=?", (iid,)
+                            )
+                        fingerprints.store_fingerprint(tx, iid, result)
+                    stats["computed"] += 1
+            except Exception as exc:
+                stats["failed"] += 1
+                log.warning("fingerprint failed for image %s: %s", iid, exc)
+            ctx.progress(
+                index / max(1, len(targets)),
+                f"Отпечатки: {index}/{len(targets)}; "
+                f"новых/обновлённых {stats['computed']}; ошибок {stats['failed']}",
+            )
+        return stats
+
+    def duplicate_candidates(
+        self, phash_threshold=8, dhash_threshold=12, max_aspect_ratio_delta=0.03
+    ):
+        rows = self.db.conn().execute(
+            "SELECT f.image_id, f.sha256, f.pixel_hash, f.pixel_width, "
+            "f.pixel_height, f.pixel_mode, f.phash, f.dhash, f.algo_version "
+            "FROM fingerprints f JOIN images i ON i.id=f.image_id "
+            "JOIN volumes v ON v.id=i.volume_id "
+            "WHERE i.scan_status='ok' AND v.status='online' "
+            "ORDER BY f.image_id"
+        ).fetchall()
+        records = [dict(row) for row in rows]
+        exact = duplicate_finder.exact_duplicate_pairs(records)
+        visual = duplicate_finder.visual_candidate_pairs(
+            records,
+            phash_threshold=phash_threshold,
+            dhash_threshold=dhash_threshold,
+            max_aspect_ratio_delta=max_aspect_ratio_delta,
+        )
+        return {
+            "indexed_images": len(records),
+            "exact_pairs": [
+                {"left_id": p.left_id, "right_id": p.right_id, "kind": p.kind}
+                for p in exact[:2000]
+            ],
+            "visual_candidates": [
+                {
+                    "left_id": p.left_id, "right_id": p.right_id,
+                    "phash_distance": p.phash_distance,
+                    "dhash_distance": p.dhash_distance,
+                    "aspect_ratio_delta": p.aspect_ratio_delta,
+                    "confirmed": False,
+                }
+                for p in visual[:2000]
+            ],
+            "exact_truncated": len(exact) > 2000,
+            "visual_truncated": len(visual) > 2000,
+        }
 
     def list_images(self, **kw): return repo.list_images(self.db.conn(), **kw)
 
