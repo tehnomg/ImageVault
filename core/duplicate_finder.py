@@ -72,7 +72,9 @@ def _aspect_ratio(row: Mapping) -> float | None:
     return float(width) / float(height)
 
 
-def exact_duplicate_pairs(\n    rows: Iterable[Mapping], *, max_pairs: int | None = 2001\n) -> list[ImagePair]:
+def exact_duplicate_pairs(
+    rows: Iterable[Mapping], *, max_pairs: int | None = 2001
+) -> list[ImagePair]:
     """Return byte-identical pairs. File names and paths are deliberately ignored."""
     by_hash: dict[str, list[str]] = {}
     for row in rows:
@@ -86,6 +88,8 @@ def exact_duplicate_pairs(\n    rows: Iterable[Mapping], *, max_pairs: int | Non
         for index, left in enumerate(ids):
             for right in ids[index + 1:]:
                 pairs.append(ImagePair(left, right, "byte"))
+                if max_pairs is not None and len(pairs) >= max_pairs:
+                    return sorted(pairs)
     return sorted(pairs)
 
 
@@ -95,6 +99,7 @@ def visual_candidate_pairs(
     phash_threshold: int = 8,
     dhash_threshold: int = 12,
     max_aspect_ratio_delta: float = 0.03,
+    max_pairs: int | None = 2001,
 ) -> list[ImagePair]:
     """Find review candidates, not confirmed duplicates.
 
@@ -148,4 +153,6 @@ def visual_candidate_pairs(
                 dhash_distance, ratio_delta,
             )
             pairs[(left, right)] = pair
+            if max_pairs is not None and len(pairs) >= max_pairs:
+                return sorted(pairs.values())
     return sorted(pairs.values())
