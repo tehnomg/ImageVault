@@ -1,7 +1,7 @@
 from __future__ import annotations
 import logging, uuid
 from pathlib import Path
-from core import image_loader, scanner, volume_manager as vm, fingerprints, duplicate_finder, duplicate_confirmation, ocr
+from core import image_loader, scanner, volume_manager as vm, fingerprints, duplicate_finder, duplicate_confirmation, ocr, embeddings
 from core.errors import ServiceError
 from core.paths import safe_join, path_key
 from database import repository as repo
@@ -614,6 +614,222 @@ class CatalogService:
                     "GROUP BY group_id HAVING COUNT(*) >= 2)"
                 )
         return "\n".join(blocks)
+
+    def request_embedding_images(self, image_ids: list[str]) -> str:
+        ids = list(dict.fromkeys(str(i) for i in image_ids if i))
+        if not ids:
+            raise ServiceError("bad_request", "select at least one image for embeddings")
+        if len(ids) > 500:
+            raise ServiceError("bad_request", "embedding selection is limited to 500 images per job")
+        for iid in ids:
+            row = repo.get_image(self.db.conn(), iid)
+            if not row:
+                raise ServiceError("not_found", f"image not found: {iid}")
+            if row["volume_status"] != "online":
+                raise ServiceError("offline", f"image volume is offline: {iid}")
+            if row["scan_status"] != "ok":
+                raise ServiceError("bad_request", f"image is not readable in catalog: {iid}")
+        return repo.create_job(
+            self.db.conn(), "embedding_images", {"image_ids": ids}, priority=5,
+        )
+
+    def request_embedding_root(self, root_id: str) -> str:
+        conn = self.db.conn()
+        root = repo.get_root(conn, root_id)
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        volume = repo.get_volume(conn, root["volume_id"])
+        if not volume or volume["status"] != "online":
+            raise ServiceError("offline", "volume is offline")
+        active = conn.execute(
+            "SELECT 1 FROM jobs WHERE kind='embedding_root' "
+            "AND status IN ('pending','running') "
+            "AND json_extract(payload_json,'$.root_id')=? LIMIT 1", (root_id,)
+        ).fetchone()
+        if active:
+            raise ServiceError("conflict", "embeddings already queued or running for this root")
+        return repo.create_job(
+            conn, "embedding_root", {"root_id": root_id}, priority=5,
+        )
+
+    def run_embedding_images(self, payload, ctx):
+        import numpy as np
+
+        conn = self.db.conn()
+        client = embeddings.EmbeddingClient(self.cfg)
+        if "root_id" in payload:
+            root = repo.get_root(conn, payload["root_id"])
+            if not root:
+                raise ServiceError("not_found", "root not found")
+            volume = repo.get_volume(conn, root["volume_id"])
+            if not volume or volume["status"] != "online":
+                raise ServiceError("offline", "volume went offline")
+            prefix = path_key(root["relative_path"].strip("/"))
+            rows = conn.execute(
+                "SELECT id, relative_path FROM images "
+                "WHERE volume_id=? AND scan_status='ok' ORDER BY relative_path",
+                (volume["id"],),
+            ).fetchall()
+            image_ids = [
+                row["id"] for row in rows
+                if not prefix or path_key(row["relative_path"]) == prefix
+                or path_key(row["relative_path"]).startswith(prefix + "/")
+            ]
+        else:
+            image_ids = list(dict.fromkeys(payload.get("image_ids") or []))
+
+        model_id = self.cfg.embedding_model_id
+        revision = self.cfg.embedding_model_revision
+        dimension = int(self.cfg.embedding_dimension)
+        stats = {"total": len(image_ids), "processed": 0, "unchanged": 0,
+                 "stale": 0, "failed": 0}
+        for index, iid in enumerate(image_ids, 1):
+            ctx.checkpoint()
+            try:
+                row = repo.get_image(conn, iid)
+                if not row or row["volume_status"] != "online" or row["scan_status"] != "ok":
+                    stats["failed"] += 1
+                    continue
+                source = self.image_file(iid)
+                source_sha = fingerprints.sha256_file(source)
+                cached = conn.execute(
+                    "SELECT 1 FROM image_embeddings WHERE image_id=? AND model_id=? "
+                    "AND model_revision=? AND vector_dim=? AND preprocess_version=? "
+                    "AND prompt_version=? AND source_sha256=? AND stale=0 LIMIT 1",
+                    (iid, model_id, revision, dimension,
+                     embeddings.IMAGE_PREPROCESS_VERSION,
+                     embeddings.IMAGE_PROMPT_VERSION, source_sha),
+                ).fetchone()
+                if cached:
+                    stats["unchanged"] += 1
+                    continue
+
+                try:
+                    vector = client.embed_image(source)
+                except Exception as exc:
+                    stats["failed"] += 1
+                    log.warning("Embedding failed for image %s: %s", iid, exc)
+                    continue
+
+                if not fingerprints.verify_source_hash(source, source_sha):
+                    with self.db.tx() as tx:
+                        repo.mark_analyses_stale(tx, iid)
+                        repo.delete_fingerprints(tx, iid)
+                        tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (iid,))
+                        tx.execute(
+                            "DELETE FROM duplicate_groups WHERE id NOT IN "
+                            "(SELECT group_id FROM duplicate_members "
+                            "GROUP BY group_id HAVING COUNT(*) >= 2)"
+                        )
+                    stats["stale"] += 1
+                    continue
+
+                vector_data = np.asarray(vector, dtype="<f4").tobytes(order="C")
+                with self.db.tx() as tx:
+                    tx.execute(
+                        "INSERT INTO image_embeddings "
+                        "(id,image_id,model_id,model_revision,backend,vector_dim,"
+                        "vector_dtype,vector_data,normalized,preprocess_version,"
+                        "prompt_version,source_sha256,stale) "
+                        "VALUES (?,?,?,?,?,?, 'float32', ?,1,?,?,?,0) "
+                        "ON CONFLICT(image_id,model_id,model_revision,"
+                        "preprocess_version,prompt_version) DO UPDATE SET "
+                        "backend=excluded.backend,vector_dim=excluded.vector_dim,"
+                        "vector_dtype=excluded.vector_dtype,vector_data=excluded.vector_data,"
+                        "normalized=1,source_sha256=excluded.source_sha256,"
+                        "stale=0,created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+                        (uuid.uuid4().hex, iid, model_id, revision,
+                         self.cfg.embedding_backend, dimension, vector_data,
+                         embeddings.IMAGE_PREPROCESS_VERSION,
+                         embeddings.IMAGE_PROMPT_VERSION, source_sha),
+                    )
+                stats["processed"] += 1
+            except Exception as exc:
+                stats["failed"] += 1
+                log.warning("Embedding processing failed for image %s: %s", iid, exc)
+            finally:
+                ctx.progress(
+                    index / max(1, len(image_ids)),
+                    f"Эмбеддинги: {index}/{len(image_ids)}; готово {stats['processed']}; "
+                    f"без изменений {stats['unchanged']}; ошибок {stats['failed']}",
+                )
+        return stats
+
+    def search_semantic(self, query: str, limit: int = 100):
+        import numpy as np
+
+        try:
+            client = embeddings.EmbeddingClient(self.cfg)
+            query_vector = client.embed_query(query)
+        except (ValueError, embeddings.EmbeddingProtocolError) as exc:
+            raise ServiceError("unavailable", str(exc)) from exc
+
+        conn = self.db.conn()
+        rows = conn.execute(
+            "SELECT e.image_id,e.vector_data,e.vector_dtype,e.source_sha256,"
+            "i.filename,i.relative_path,v.status AS volume_status "
+            "FROM image_embeddings e JOIN images i ON i.id=e.image_id "
+            "JOIN volumes v ON v.id=i.volume_id "
+            "WHERE e.model_id=? AND e.model_revision=? AND e.vector_dim=? "
+            "AND e.preprocess_version=? AND e.prompt_version=? AND e.stale=0 "
+            "AND i.scan_status='ok'",
+            (self.cfg.embedding_model_id, self.cfg.embedding_model_revision,
+             int(self.cfg.embedding_dimension), embeddings.IMAGE_PREPROCESS_VERSION,
+             embeddings.IMAGE_PROMPT_VERSION),
+        ).fetchall()
+        scored, stale_ids = [], set()
+        for row in rows:
+            if row["volume_status"] == "online":
+                try:
+                    source = self.image_file(row["image_id"])
+                    if not fingerprints.verify_source_hash(source, row["source_sha256"]):
+                        stale_ids.add(row["image_id"])
+                        continue
+                    verified = True
+                except (OSError, ServiceError):
+                    continue
+            else:
+                verified = False
+            dtype = "<f4" if row["vector_dtype"] == "float32" else "<f2"
+            vector = np.frombuffer(row["vector_data"], dtype=dtype).astype(np.float32)
+            if vector.size != query_vector.size or not np.isfinite(vector).all():
+                log.warning("Ignoring invalid embedding row for image %s", row["image_id"])
+                continue
+            norm = float(np.linalg.norm(vector))
+            if norm <= 1e-12:
+                continue
+            score = float(np.dot(query_vector, vector / norm))
+            scored.append({
+                "image_id": row["image_id"], "filename": row["filename"],
+                "relative_path": row["relative_path"], "score": score,
+                "source_verified": verified,
+            })
+        if stale_ids:
+            with self.db.tx() as tx:
+                for iid in sorted(stale_ids):
+                    repo.mark_analyses_stale(tx, iid)
+                    repo.delete_fingerprints(tx, iid)
+                    tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (iid,))
+                tx.execute(
+                    "DELETE FROM duplicate_groups WHERE id NOT IN "
+                    "(SELECT group_id FROM duplicate_members "
+                    "GROUP BY group_id HAVING COUNT(*) >= 2)"
+                )
+        scored.sort(key=lambda item: item["score"], reverse=True)
+        return {"query": query, "total": min(len(scored), limit),
+                "items": scored[:min(200, max(1, int(limit)))]}
+
+    def embedding_status(self):
+        try:
+            client = embeddings.EmbeddingClient(self.cfg)
+            vector = client.embed_query("ImageVault local embedding connection test")
+            return {"available": True, "model": self.cfg.embedding_model_id,
+                    "revision": self.cfg.embedding_model_revision,
+                    "dimension": int(vector.size), "backend": self.cfg.embedding_backend}
+        except (ValueError, embeddings.EmbeddingProtocolError) as exc:
+            return {"available": False, "error": str(exc),
+                    "model": self.cfg.embedding_model_id,
+                    "revision": self.cfg.embedding_model_revision}
 
     def duplicate_candidates(
         self, phash_threshold=8, dhash_threshold=12, max_aspect_ratio_delta=0.15
