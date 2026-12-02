@@ -22,6 +22,21 @@ def test_fresh_database_uses_canonical_schema(tmp_path):
     assert len(schema_hash) == 64
 
 
+def test_online_backup_contains_committed_database_state(tmp_path):
+    db = Database(tmp_path / "data" / "imagevault.db")
+    db.init()
+    db.conn().execute(
+        "INSERT INTO volumes (id, anchor, status) VALUES ('backup-test', 'X:/', 'online')"
+    )
+    destination = tmp_path / "backups" / "snapshot.db"
+    db.backup(destination)
+    check = Database(destination).conn()
+    assert check.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert check.execute(
+        "SELECT id FROM volumes WHERE id='backup-test'"
+    ).fetchone()["id"] == "backup-test"
+
+
 def test_database_init_is_idempotent(tmp_path):
     db = Database(tmp_path / "x.db")
     db.init()
