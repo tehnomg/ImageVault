@@ -41,6 +41,9 @@ class Database:
     def migrate(self):
         c = self.conn()
         current = c.execute("PRAGMA user_version").fetchone()[0]
+        has_existing_schema = c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+        ).fetchone() is not None
         migs = _migrations()
         if [n for n, _ in migs] != list(range(1, len(migs) + 1)):
             raise RuntimeError("migration numbering must be sequential without gaps")
@@ -48,7 +51,7 @@ class Database:
             if n <= current:
                 continue
             # Snapshot existing catalogs before applying any schema change.
-            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
+            if has_existing_schema:
                 self._backup_before_migration(n)
             sql = f.read_text(encoding="utf-8")
             log.info("applying migration %04d (%s)", n, f.name)
