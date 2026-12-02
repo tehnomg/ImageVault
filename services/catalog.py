@@ -522,7 +522,7 @@ class CatalogService:
 
     def search_ocr(self, query: str, limit: int = 100):
         import re
-        tokens = re.findall(r"[\\w]+", query or "", flags=re.UNICODE)
+        tokens = re.findall(r"[\w]+", query or "", flags=re.UNICODE)
         if not tokens:
             return {"total": 0, "items": []}
         match = " AND ".join('"' + token.replace('"', '""') + '"' for token in tokens[:12])
