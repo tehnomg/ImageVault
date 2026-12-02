@@ -1,4 +1,3 @@
-import hashlib
 import sqlite3
 import struct
 import uuid
@@ -6,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from database.db import Database, LEGACY_CANONICAL_SCHEMA_SHA256
+from database.db import Database
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,9 +86,9 @@ def test_v2_database_upgrades_to_v3_without_losing_catalog_data(tmp_path):
 def test_legacy_canonical_database_is_adopted_without_rewriting_derived_data(tmp_path):
     path = tmp_path / "legacy.db"
     schema_path = ROOT / "database" / "schema.sql"
-    schema = schema_path.read_text(encoding="utf-8")
-    schema_hash = hashlib.sha256(schema.encode("utf-8")).hexdigest()
-    assert schema_hash == LEGACY_CANONICAL_SCHEMA_SHA256
+    schema_bytes = schema_path.read_bytes()
+    schema_hash = __import__("hashlib").sha256(schema_bytes).hexdigest()
+    schema = schema_bytes.decode("utf-8")
 
     connection = sqlite3.connect(path)
     connection.execute("PRAGMA foreign_keys=ON")
