@@ -567,6 +567,54 @@ class CatalogService:
                 )
         return {"total": len(items), "items": items}
 
+    def export_ocr_text(self, image_ids: list[str]) -> str:
+        ids = list(dict.fromkeys(str(i) for i in image_ids if i))[:500]
+        if not ids:
+            raise ServiceError("bad_request", "select at least one image for OCR export")
+        conn = self.db.conn()
+        blocks, stale_ids = [], set()
+        for iid in ids:
+            row = repo.get_image(conn, iid)
+            if not row:
+                continue
+            result = conn.execute(
+                "SELECT engine,engine_version,language,text_content,source_sha256 "
+                "FROM image_ocr WHERE image_id=? AND status='completed' AND stale=0 "
+                "ORDER BY created_at DESC LIMIT 1", (iid,)
+            ).fetchone()
+            if not result:
+                continue
+            verified = False
+            if row["volume_status"] == "online":
+                try:
+                    source = self.image_file(iid)
+                    if not fingerprints.verify_source_hash(source, result["source_sha256"] or ""):
+                        stale_ids.add(iid)
+                        continue
+                    verified = True
+                except (OSError, ServiceError):
+                    continue
+            marker = "verified" if verified else "offline-cache-unverified"
+            blocks.append(
+                f"===== {row['filename']} =====\n"
+                f"Path: {row['relative_path']}\n"
+                f"OCR: {result['engine']} {result['engine_version'] or ''} "
+                f"[{result['language'] or 'unspecified'}; {marker}]\n\n"
+                f"{result['text_content']}\n"
+            )
+        if stale_ids:
+            with self.db.tx() as tx:
+                for iid in sorted(stale_ids):
+                    repo.mark_analyses_stale(tx, iid)
+                    repo.delete_fingerprints(tx, iid)
+                    tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (iid,))
+                tx.execute(
+                    "DELETE FROM duplicate_groups WHERE id NOT IN "
+                    "(SELECT group_id FROM duplicate_members "
+                    "GROUP BY group_id HAVING COUNT(*) >= 2)"
+                )
+        return "\n".join(blocks)
+
     def duplicate_candidates(
         self, phash_threshold=8, dhash_threshold=12, max_aspect_ratio_delta=0.15
     ):
