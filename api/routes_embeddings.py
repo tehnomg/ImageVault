@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
+from core.errors import ServiceError
 
 from .deps import get_catalog
 
@@ -54,7 +55,6 @@ async def semantic_search_by_image(
 ):
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if not content_type.startswith("image/"):
-        from core.errors import ServiceError
         raise ServiceError("bad_request", "Send one image as the raw request body (image/*).")
 
     max_bytes = 20 * 1024 * 1024
@@ -62,16 +62,13 @@ async def semantic_search_by_image(
     if content_length:
         try:
             if int(content_length) > max_bytes:
-                from core.errors import ServiceError
                 raise ServiceError("bad_request", "Image upload is limited to 20 MiB.")
         except ValueError:
-            from core.errors import ServiceError
             raise ServiceError("bad_request", "Invalid Content-Length header.")
 
     chunks = bytearray()
     async for chunk in request.stream():
         if len(chunks) + len(chunk) > max_bytes:
-            from core.errors import ServiceError
             raise ServiceError("bad_request", "Image upload is limited to 20 MiB.")
         chunks.extend(chunk)
     if not chunks:
