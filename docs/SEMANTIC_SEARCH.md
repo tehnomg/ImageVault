@@ -19,7 +19,7 @@ instruction must not silently overwrite an embedding created under another promp
 Only float32 and float16 are accepted initially. int8 is deliberately deferred until
 the schema also stores and validates quantization scale/zero-point metadata. Vectors
 are little-endian contiguous IEEE-754 values and their BLOB length is constrained by
-dimension and dtype. The planned EmbeddingGemma-2 integration uses 768 dimensions.
+dimension and dtype. The EmbeddingGemma-2 client uses 768 dimensions and stores normalized little-endian float32 vectors.
 
 Every vector stores the SHA-256 of the exact source file. A derived result is usable
 only when it is not stale AND its source hash matches the current file hash. File
@@ -35,6 +35,47 @@ rewrite its launch settings. The verified integration contract is
 `image_url` data URL. Text queries use the prefix
 `task: search result | query: ...`. Do not use the `/embedding` endpoint or
 `image_data`: previous tests showed that path could silently return text-only vectors.
+
+## EmbeddingGemma-2 client
+
+The client talks only to a user-started local llama.cpp server. It never launches the
+server or edits Launcher settings. The known working setup is llama.cpp build `b12864`
+with `mmproj-embeddinggemma-2-BF16.gguf`, started by
+`LlamaServerLauncher_win_x64-1.0.exe`.
+
+Configuration in `data/config.json`:
+- `embedding_api_base`: server origin without `/v1`; default
+  `http://127.0.0.1:1234`. Set it to the actual host/port configured in Launcher.
+- `embedding_model_id`: defaults to `embeddinggemma-2`.
+- `embedding_model_revision`: change this when the model weights/quantization change;
+  different revisions are never mixed in one search.
+- `embedding_dimension`: 768; `embedding_timeout_seconds`: 120.
+- `embedding_backend`: provenance label, defaults to `llama.cpp-b12864`.
+
+The endpoint is `POST /v1/embeddings`. Text queries are sent as the string
+`task: search result | query: ...`. Image requests use the verified nested form:
+`input[0].content[0].type = image_url` and
+`input[0].content[0].image_url.url = data:image/png;base64,...`.
+The response vector is read from `data[0].embedding`. The client checks dimension and
+finite values, then L2-normalizes the vector. The old `/embedding` + `image_data`
+form is intentionally not used because it previously returned text-only vectors.
+
+Images are EXIF-corrected, converted to RGB PNG and capped at 2048 px on the longest
+side before encoding. The source file itself is never changed. Only loopback HTTP(S)
+addresses are accepted; no remote embedding service is contacted.
+
+API:
+- `GET /api/embeddings/status` sends a small query to verify the configured server.
+- `POST /api/embeddings/images` with `{"image_ids":["..."]}` queues selected images
+  (up to 500).
+- `POST /api/roots/{root_id}/embeddings` queues one registered root.
+- `GET /api/semantic/search?q=...` embeds the text query and performs exact cosine
+  search over vectors for the configured model/revision. No ANN index is used yet.
+
+Image embeddings are background jobs. Each vector stores the source SHA-256; the file
+is hashed before and after embedding. Search verifies online source files again and
+marks stale vectors unusable. Offline-volume results can be returned as unverified
+cached hits. The server must be running before embedding jobs or semantic searches.
 
 ## Classifications
 
