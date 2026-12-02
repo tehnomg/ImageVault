@@ -243,8 +243,9 @@ class CatalogService:
         root_hashes = {row["image_id"]: row["sha256"] for row in root_fingerprints}
         pairs = [p for p in candidate_pairs[:2000]
                  if root_hashes.get(p.left_id) != root_hashes.get(p.right_id)]
-        stats = {"images_in_root": len(root_ids), "candidates": len(pairs),
-                 "candidates_truncated": candidates_truncated,
+        stats = {"images_in_root": len(root_ids), "indexed_images": len(root_fingerprints),
+                 "unfingerprinted_images": len(root_ids) - len(root_fingerprints),
+                 "candidates": len(pairs), "candidates_truncated": candidates_truncated,
                  "confirmed": 0, "rejected": 0, "uncertain": 0,
                  "unchanged": 0, "stale": 0, "failed": 0}
         for index, pair in enumerate(pairs, 1):
