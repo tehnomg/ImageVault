@@ -365,5 +365,6 @@ def test_full_candidate_window_does_not_report_exhaustion(tmp_path):
     )
     assert result["candidate_vectors"] == 4
     assert result["candidate_window"] == 4
-    assert result["sources_checked"] == 4
+    # Search stops after collecting the requested page (limit=1).
+    assert result["sources_checked"] == 1
     assert result["verification_window_exhausted"] is False
