@@ -45,7 +45,7 @@ with `mmproj-embeddinggemma-2-BF16.gguf`, started by
 
 Configuration in `data/config.json`:
 - `embedding_api_base`: server origin without `/v1`; default
-  `http://127.0.0.1:1234`. Set it to the actual host/port configured in Launcher.
+  `http://127.0.0.1:8791`. Set it to the actual host/port configured in Launcher.
 - `embedding_model_id`: defaults to `embeddinggemma-2`.
 - `embedding_model_revision`: change this when the model weights/quantization change;
   different revisions are never mixed in one search.
@@ -77,6 +77,15 @@ is hashed before and after embedding. Search verifies online source files again 
 marks stale vectors unusable. Offline-volume results can be returned as unverified
 cached hits. The server must be running before embedding jobs or semantic searches.
 
+## Image-to-image search
+
+Two paths share the same exact-cosine ranking and the configured embedding profile:
+
+- `GET /api/images/{image_id}/similar?limit=24` reuses the current stored vector for a catalog image. It excludes the query image itself, verifies the source SHA-256, and makes no embedding-server request. If the vector is missing or stale, the API returns a conflict and asks the caller to run the image embedding job first.
+- `POST /api/semantic/by-image?limit=24` accepts one raw image in the request body with an `image/*` content type. The upload is capped at 20 MiB, normalized through the same EXIF/RGB/PNG/max-2048 pipeline, and embedded once. The endpoint does not persist the uploaded file or its vector.
+
+Both endpoints search only vectors matching the active model/revision/dimension/preprocessing/prompt profile. Online candidates are source-hash verified; offline-volume hits are marked unverified. Results use the same `score` and `source_verified` fields as text semantic search.
+
 ## Classifications
 
 Classifications are multi-label and scoped by taxonomy. An image may simultaneously
@@ -99,3 +108,9 @@ can coexist. The first adapter is optional local Tesseract; see `docs/OCR.md`.
 - Large crops are rejected as new images; small edge trims are provisionally tolerated up to the configured overlap threshold.
 - No automatic deletion or modification of originals.
 - No ANN index until exact search is benchmarked at realistic catalog sizes.
+
+### Image search resource safeguards
+
+Image uploads are capped at 20 MiB and decoded images are capped at 50 million pixels before EXIF transpose or RGB conversion. The async upload route streams the request body and sends embedding/decode/ranking work to FastAPI's thread pool.
+
+Vector ranking reads stored vectors from SQLite in bounded batches and performs batched NumPy cosine scoring. Equal scores are ordered deterministically by image ID. It does not open or hash every original image. Source SHA-256 is checked only for a bounded candidate window (up to four times the requested page, capped at 800); the API reports both the candidate-window capacity and the number of online source files actually checked. If a temporary source-volume loss marks an embedding stale, a later fingerprint job can restore it without re-embedding only when the current source hash, stored embedding source hash, and active embedding profile all match.

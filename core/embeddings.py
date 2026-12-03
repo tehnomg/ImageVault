@@ -13,6 +13,7 @@ from PIL import Image, ImageOps
 
 
 IMAGE_PREPROCESS_VERSION = "rgb-exif-png-max2048-v1"
+MAX_IMAGE_PIXELS = 50_000_000
 IMAGE_PROMPT_VERSION = "image-input-v1"
 QUERY_PROMPT_VERSION = "search-result-query-v1"
 
@@ -93,12 +94,17 @@ class EmbeddingClient:
         text = "task: search result | query: " + query
         return self._post({"model": self.model, "input": text})
 
-    def embed_image(self, path: Path) -> np.ndarray:
+    def _embed_image_source(self, source) -> np.ndarray:
         """Encode an EXIF-corrected PNG data URL in the verified input[].content[] shape."""
         buffer = io.BytesIO()
-        with Image.open(path) as image:
+        with Image.open(source) as image:
             if getattr(image, "is_animated", False):
                 image.seek(0)
+            width, height = image.size
+            if width < 1 or height < 1 or width * height > MAX_IMAGE_PIXELS:
+                raise ValueError(
+                    f"image dimensions exceed the {MAX_IMAGE_PIXELS:,}-pixel safety limit"
+                )
             image = ImageOps.exif_transpose(image).convert("RGB")
             image.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
             image.save(buffer, format="PNG")
@@ -115,3 +121,11 @@ class EmbeddingClient:
             }],
         }
         return self._post(payload)
+
+    def embed_image(self, path: Path) -> np.ndarray:
+        return self._embed_image_source(path)
+
+    def embed_image_bytes(self, data: bytes) -> np.ndarray:
+        if not isinstance(data, bytes) or not data:
+            raise ValueError("image data must be non-empty bytes")
+        return self._embed_image_source(io.BytesIO(data))

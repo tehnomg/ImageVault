@@ -35,6 +35,9 @@
       <option value="50">50 результатов</option>
     </select>
     <button id="semantic-search">Найти</button>
+    <label for="image-query-file">Поиск по изображению</label>
+    <input id="image-query-file" type="file" accept="image/*">
+    <button id="image-query-search" type="button">Найти похожие</button>
     <button id="semantic-clear" type="button">Очистить</button>
     <span class="search-separator"></span>
     <label for="ocr-q"><b>Поиск по OCR</b></label>
@@ -80,6 +83,7 @@
   <div id="viewer-img-wrap"><img id="viewer-img" alt=""></div>
   <aside id="viewer-info">
     <button id="viewer-close">✕ (Esc)</button>
+    <button id="viewer-similar" type="button">Найти похожие</button>
     <div id="viewer-meta"></div>
   </aside>
   <button id="viewer-prev" class="vnav">‹</button>
