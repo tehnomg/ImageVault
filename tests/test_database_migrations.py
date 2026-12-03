@@ -168,3 +168,78 @@ def test_unknown_nonempty_unversioned_database_is_not_modified(tmp_path):
     assert connection.execute("SELECT value FROM unrelated").fetchone()[0] == "preserve me"
     assert connection.execute("PRAGMA user_version").fetchone()[0] == 0
     connection.close()
+
+
+def test_v1_database_upgrades_through_all_forward_migrations(tmp_path):
+    path = tmp_path / "v1.db"
+    connection = sqlite3.connect(path)
+    connection.execute("PRAGMA foreign_keys=ON")
+    connection.executescript(
+        (MIGRATIONS / "0001_initial.sql").read_text(encoding="utf-8")
+        + "\\nPRAGMA user_version=1;"
+    )
+    volume_id, image_id = _seed_catalog(connection)
+    connection.execute(
+        "INSERT INTO fingerprints (image_id, sha256) VALUES (?, ?)",
+        (image_id, "d" * 64),
+    )
+    connection.commit()
+    connection.close()
+
+    db = Database(path)
+    db.init()
+    connection = db.conn()
+
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert connection.execute(
+        "SELECT anchor FROM volumes WHERE id=?", (volume_id,)
+    ).fetchone()[0] == "X:/"
+    assert connection.execute(
+        "SELECT sha256 FROM fingerprints WHERE image_id=?", (image_id,)
+    ).fetchone()[0] == "d" * 64
+    assert connection.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='auth_sessions'"
+    ).fetchone()[0] == 1
+    assert connection.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='image_embeddings'"
+    ).fetchone()[0] == 1
+
+
+def test_failed_migration_rolls_back_and_can_be_retried(tmp_path, monkeypatch):
+    import database.db as db_module
+
+    migration_dir = tmp_path / "migrations"
+    migration_dir.mkdir()
+    (migration_dir / "0001_initial.sql").write_text(
+        "CREATE TABLE baseline (value TEXT);", encoding="utf-8"
+    )
+    monkeypatch.setattr(db_module, "MIGRATIONS_DIR", migration_dir)
+
+    path = tmp_path / "rollback.db"
+    db = Database(path)
+    db.init()
+    connection = db.conn()
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+
+    migration_path = migration_dir / "0002_broken.sql"
+    migration_path.write_text(
+        "CREATE TABLE transient (value TEXT);\\n"
+        "THIS IS INTENTIONALLY INVALID SQL;\\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(sqlite3.OperationalError):
+        db.migrate()
+
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert connection.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='transient'"
+    ).fetchone()[0] == 0
+
+    migration_path.write_text(
+        "CREATE TABLE recovered (value TEXT);", encoding="utf-8"
+    )
+    db.migrate()
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert connection.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='recovered'"
+    ).fetchone()[0] == 1
