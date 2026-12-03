@@ -166,18 +166,30 @@ class CatalogService:
                     # embedding stale while the source volume was temporarily
                     # unavailable. Restore only vectors proven to match the
                     # current source bytes and the active embedding profile.
-                    with self.db.tx() as tx:
-                        tx.execute(
-                            "UPDATE image_embeddings SET stale=0 "
-                            "WHERE image_id=? AND source_sha256=? AND model_id=? "
-                            "AND model_revision=? AND vector_dim=? "
-                            "AND preprocess_version=? AND prompt_version=?",
-                            (iid, current_sha, self.cfg.embedding_model_id,
-                             self.cfg.embedding_model_revision,
-                             int(self.cfg.embedding_dimension),
-                             embeddings.IMAGE_PREPROCESS_VERSION,
-                             embeddings.IMAGE_PROMPT_VERSION),
-                        )
+                    stale_vector = conn.execute(
+                        "SELECT 1 FROM image_embeddings WHERE image_id=? AND stale=1 "
+                        "AND source_sha256=? AND model_id=? AND model_revision=? "
+                        "AND vector_dim=? AND preprocess_version=? AND prompt_version=? "
+                        "LIMIT 1",
+                        (iid, current_sha, self.cfg.embedding_model_id,
+                         self.cfg.embedding_model_revision,
+                         int(self.cfg.embedding_dimension),
+                         embeddings.IMAGE_PREPROCESS_VERSION,
+                         embeddings.IMAGE_PROMPT_VERSION),
+                    ).fetchone()
+                    if stale_vector and fingerprints.verify_source_hash(source, current_sha):
+                        with self.db.tx() as tx:
+                            tx.execute(
+                                "UPDATE image_embeddings SET stale=0 "
+                                "WHERE image_id=? AND source_sha256=? AND model_id=? "
+                                "AND model_revision=? AND vector_dim=? AND stale=1 "
+                                "AND preprocess_version=? AND prompt_version=?",
+                                (iid, current_sha, self.cfg.embedding_model_id,
+                                 self.cfg.embedding_model_revision,
+                                 int(self.cfg.embedding_dimension),
+                                 embeddings.IMAGE_PREPROCESS_VERSION,
+                                 embeddings.IMAGE_PROMPT_VERSION),
+                            )
                     stats["unchanged"] += 1
                 else:
                     result = fingerprints.compute_fingerprint(source)
