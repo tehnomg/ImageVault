@@ -906,7 +906,9 @@ class CatalogService:
                 try:
                     source = safe_join(Path(row["anchor"]), row["relative_path"])
                     if not source.is_file():
-                        stale_ids.add(row["image_id"])
+                        # An unavailable source is not evidence that its bytes
+                        # changed. Skip it for this request, but preserve all
+                        # content-derived data (OCR, confirmations, embeddings).
                         continue
                     if not fingerprints.verify_source_hash(source, row["source_sha256"]):
                         stale_ids.add(row["image_id"])
