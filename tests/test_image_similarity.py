@@ -1,5 +1,6 @@
 import uuid
 from io import BytesIO
+from types import SimpleNamespace
 
 import numpy as np
 from PIL import Image
@@ -8,6 +9,7 @@ from config import Config
 from core.embeddings import EmbeddingClient
 from database.db import Database
 from services.catalog import CatalogService
+from core import fingerprints
 
 
 def _catalog(tmp_path):
@@ -162,7 +164,8 @@ def test_search_reports_when_verification_window_truncates_results(tmp_path):
     result = service._search_embedding_vector(query, limit=1, exclude_image_id=ids[0])
     assert result["items"] == []
     assert result["candidate_vectors"] == 5
-    assert result["verification_window"] == 4
+    assert result["candidate_window"] == 4
+    assert result["sources_checked"] == 4
     assert result["verification_window_exhausted"] is True
 
 def test_uploaded_image_similarity_embeds_once_and_does_not_persist_upload(tmp_path, monkeypatch):
@@ -254,3 +257,83 @@ def test_image_similarity_api_offloads_blocking_search(client, monkeypatch):
     assert captured["func"].__func__ is CatalogService.search_similar_image_bytes
     assert captured["args"] == (b"fake-image",)
     assert captured["kwargs"] == {"limit": 24}
+
+
+def test_similarity_ties_are_ordered_by_image_id(tmp_path):
+    service, ids, root = _catalog(tmp_path)
+    query = np.zeros(768, dtype=np.float32)
+    query[0] = 1.0
+    candidate_ids = []
+    conn = service.db.conn()
+    volume_id = conn.execute(
+        "SELECT volume_id FROM images WHERE id=?", (ids[0],)
+    ).fetchone()["volume_id"]
+    for index in range(6):
+        name = f"tie-{index}.png"
+        Image.new("RGB", (80, 60), "black").save(root / name)
+        image_id = uuid.uuid4().hex
+        conn.execute(
+            "INSERT INTO images (id,volume_id,relative_path,filename,extension,scan_status) "
+            "VALUES (?,?,?,?,?,'ok')",
+            (image_id, volume_id, f"collection/{name}", name, ".png"),
+        )
+        _store_vector(service, image_id, query)
+        candidate_ids.append(image_id)
+
+    result = service._search_embedding_vector(
+        query, limit=1, exclude_image_id=ids[0]
+    )
+    assert result["items"][0]["image_id"] == min(candidate_ids)
+
+
+def test_verification_window_reports_capacity_and_actual_checks(tmp_path):
+    service, ids, root = _catalog(tmp_path)
+    query = np.zeros(768, dtype=np.float32)
+    query[0] = 1.0
+    _store_vector(service, ids[1], query)
+
+    result = service._search_embedding_vector(
+        query, limit=1, exclude_image_id=ids[0]
+    )
+    assert result["candidate_window"] == 1
+    assert result["sources_checked"] == 1
+    assert result["verification_window_exhausted"] is False
+
+
+def test_fingerprint_job_restores_matching_embedding_after_temporary_volume_loss(tmp_path):
+    service, ids, root = _catalog(tmp_path)
+    query = np.zeros(768, dtype=np.float32)
+    query[0] = 1.0
+    _store_vector(service, ids[0], query)
+    _store_vector(service, ids[1], query)
+
+    conn = service.db.conn()
+    candidate_path = root / "candidate.png"
+    original_bytes = candidate_path.read_bytes()
+    fingerprint = fingerprints.compute_fingerprint(candidate_path)
+    fingerprints.store_fingerprint(conn, ids[1], fingerprint)
+    volume_id = conn.execute(
+        "SELECT volume_id FROM images WHERE id=?", (ids[1],)
+    ).fetchone()["volume_id"]
+    root_id = uuid.uuid4().hex
+    conn.execute(
+        "INSERT INTO roots (id,volume_id,relative_path) VALUES (?,?,?)",
+        (root_id, volume_id, "collection"),
+    )
+
+    candidate_path.unlink()
+    result = service.search_similar_image(ids[0], limit=10)
+    assert result["items"] == []
+    assert conn.execute(
+        "SELECT stale FROM image_embeddings WHERE image_id=?", (ids[1],)
+    ).fetchone()["stale"] == 1
+
+    candidate_path.write_bytes(original_bytes)
+    stats = service.run_fingerprint_root(
+        {"root_id": root_id},
+        SimpleNamespace(checkpoint=lambda: None, progress=lambda *args: None),
+    )
+    assert stats["unchanged"] == 1
+    assert conn.execute(
+        "SELECT stale FROM image_embeddings WHERE image_id=?", (ids[1],)
+    ).fetchone()["stale"] == 0
