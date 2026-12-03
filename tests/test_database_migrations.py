@@ -176,7 +176,7 @@ def test_v1_database_upgrades_through_all_forward_migrations(tmp_path):
     connection.execute("PRAGMA foreign_keys=ON")
     connection.executescript(
         (MIGRATIONS / "0001_initial.sql").read_text(encoding="utf-8")
-        + "\\nPRAGMA user_version=1;"
+        + "\nPRAGMA user_version=1;"
     )
     volume_id, image_id = _seed_catalog(connection)
     connection.execute(
@@ -223,8 +223,8 @@ def test_failed_migration_rolls_back_and_can_be_retried(tmp_path, monkeypatch):
 
     migration_path = migration_dir / "0002_broken.sql"
     migration_path.write_text(
-        "CREATE TABLE transient (value TEXT);\\n"
-        "THIS IS INTENTIONALLY INVALID SQL;\\n",
+        "CREATE TABLE transient (value TEXT);\n"
+        "THIS IS INTENTIONALLY INVALID SQL;\n",
         encoding="utf-8",
     )
     with pytest.raises(sqlite3.OperationalError):
