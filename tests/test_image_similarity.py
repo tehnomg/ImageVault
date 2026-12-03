@@ -322,11 +322,13 @@ def test_fingerprint_job_restores_matching_embedding_after_temporary_volume_loss
     )
 
     candidate_path.unlink()
+    # Simulate a stale embedding left by an earlier version/search path. The
+    # fingerprint job must still be able to restore it after the volume returns.
+    conn.execute(
+        "UPDATE image_embeddings SET stale=1 WHERE image_id=?", (ids[1],)
+    )
     result = service.search_similar_image(ids[0], limit=10)
     assert result["items"] == []
-    assert conn.execute(
-        "SELECT stale FROM image_embeddings WHERE image_id=?", (ids[1],)
-    ).fetchone()["stale"] == 1
 
     candidate_path.write_bytes(original_bytes)
     stats = service.run_fingerprint_root(
@@ -337,6 +339,61 @@ def test_fingerprint_job_restores_matching_embedding_after_temporary_volume_loss
     assert conn.execute(
         "SELECT stale FROM image_embeddings WHERE image_id=?", (ids[1],)
     ).fetchone()["stale"] == 0
+
+
+
+
+def test_unavailable_source_does_not_invalidate_content_derived_data(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    service, ids, root = _catalog(tmp_path)
+    query = np.zeros(768, dtype=np.float32)
+    query[0] = 1.0
+    _store_vector(service, ids[0], query)
+    _store_vector(service, ids[1], query)
+
+    conn = service.db.conn()
+    candidate_path = root / "candidate.png"
+    source_sha = fingerprints.sha256_file(candidate_path)
+    conn.execute(
+        "INSERT INTO image_ocr "
+        "(id,image_id,engine,text_content,source_sha256) VALUES (?,?,?,?,?)",
+        (uuid.uuid4().hex, ids[1], "tesseract", "качели", source_sha),
+    )
+    left_id, right_id = sorted(ids)
+    left_path = service.image_file(left_id)
+    right_path = service.image_file(right_id)
+    conn.execute(
+        "INSERT INTO duplicate_confirmations "
+        "(id,left_image_id,right_image_id,left_sha256,right_sha256,outcome,method,"
+        "confidence,algorithm_version,stale) VALUES (?,?,?,?,?,'confirmed','manual',"
+        "1.0,1,0)",
+        (uuid.uuid4().hex, left_id, right_id,
+         fingerprints.sha256_file(left_path), fingerprints.sha256_file(right_path)),
+    )
+
+    original_is_file = Path.is_file
+    def unavailable(self):
+        if self == candidate_path:
+            return False
+        return original_is_file(self)
+    monkeypatch.setattr(Path, "is_file", unavailable)
+
+    result = service.search_similar_image(ids[0], limit=10)
+    assert result["items"] == []
+    assert conn.execute(
+        "SELECT stale FROM image_embeddings WHERE image_id=?", (ids[1],)
+    ).fetchone()["stale"] == 0
+    assert conn.execute(
+        "SELECT stale FROM image_ocr WHERE image_id=?", (ids[1],)
+    ).fetchone()["stale"] == 0
+    assert conn.execute(
+        "SELECT stale FROM duplicate_confirmations WHERE left_image_id=? "
+        "AND right_image_id=?", (left_id, right_id)
+    ).fetchone()["stale"] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) AS n FROM image_ocr_fts WHERE image_id=?", (ids[1],)
+    ).fetchone()["n"] == 1
 
 
 def test_full_candidate_window_does_not_report_exhaustion(tmp_path):
