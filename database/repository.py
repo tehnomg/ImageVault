@@ -95,7 +95,18 @@ def delete_fingerprints(conn, iid):
     conn.execute("DELETE FROM fingerprints WHERE image_id=?", (iid,))
 
 def mark_analyses_stale(conn, iid):
+    """Invalidate derived analysis data when the source image changes.
+
+    User-authored classifications are retained; machine/import-derived results
+    are marked stale and excluded from search until recomputed.
+    """
     conn.execute("UPDATE analyses SET stale=1 WHERE image_id=?", (iid,))
+    conn.execute(
+        "UPDATE image_classifications SET stale=1 "
+        "WHERE image_id=? AND source IN ('rule','ai','import')", (iid,))
+    conn.execute("UPDATE image_ocr SET stale=1 WHERE image_id=?", (iid,))
+    conn.execute("UPDATE image_embeddings SET stale=1 WHERE image_id=?", (iid,))
+    conn.execute("UPDATE duplicate_confirmations SET stale=1 WHERE left_image_id=? OR right_image_id=?", (iid, iid))
 
 def create_job(conn, kind, payload: dict, priority=0) -> str:
     jid = uuid.uuid4().hex

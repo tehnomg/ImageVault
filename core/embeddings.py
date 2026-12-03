@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+import base64
+import io
+import ipaddress
+import math
+from pathlib import Path
+from urllib.parse import urlparse
+
+import httpx
+import numpy as np
+from PIL import Image, ImageOps
+
+
+IMAGE_PREPROCESS_VERSION = "rgb-exif-png-max2048-v1"
+IMAGE_PROMPT_VERSION = "image-input-v1"
+QUERY_PROMPT_VERSION = "search-result-query-v1"
+
+
+class EmbeddingProtocolError(RuntimeError):
+    pass
+
+
+def _validate_local_base_url(value: str) -> str:
+    parsed = urlparse(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("embedding_api_base must be an HTTP(S) URL")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("embedding_api_base must not contain credentials, query or fragment")
+    host = parsed.hostname.lower()
+    is_loopback = host == "localhost"
+    try:
+        is_loopback = is_loopback or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        pass
+    if not is_loopback:
+        raise ValueError("ImageVault only connects to a local loopback embedding server")
+    if parsed.path not in {"", "/"}:
+        raise ValueError("embedding_api_base must be the server origin without /v1")
+    return value.rstrip("/")
+
+
+def _normalize_vector(values, dimension: int) -> np.ndarray:
+    vector = np.asarray(values, dtype=np.float32)
+    if vector.ndim != 1 or vector.size != dimension:
+        raise EmbeddingProtocolError(
+            f"embedding dimension mismatch: expected {dimension}, got {vector.size}"
+        )
+    if not np.isfinite(vector).all():
+        raise EmbeddingProtocolError("embedding contains non-finite values")
+    norm = float(np.linalg.norm(vector))
+    if not math.isfinite(norm) or norm <= 1e-12:
+        raise EmbeddingProtocolError("embedding vector has zero/invalid norm")
+    return np.asarray(vector / norm, dtype="<f4")
+
+
+class EmbeddingClient:
+    """OpenAI-compatible llama.cpp client for EmbeddingGemma-2 text and image vectors."""
+
+    def __init__(self, cfg):
+        self.base_url = _validate_local_base_url(cfg.embedding_api_base)
+        self.model = str(cfg.embedding_model_id).strip()
+        self.dimension = int(cfg.embedding_dimension)
+        self.timeout = float(cfg.embedding_timeout_seconds)
+        if not self.model or self.dimension < 1 or self.timeout <= 0:
+            raise ValueError("embedding model, dimension and positive timeout are required")
+
+    def _post(self, payload: dict) -> np.ndarray:
+        try:
+            with httpx.Client(timeout=self.timeout, trust_env=False) as client:
+                response = client.post(
+                    self.base_url + "/v1/embeddings",
+                    json=payload,
+                )
+                response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise EmbeddingProtocolError(
+                f"Embedding server request failed: {exc}"
+            ) from exc
+        try:
+            body = response.json()
+            values = body["data"][0]["embedding"]
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise EmbeddingProtocolError(
+                "llama.cpp response does not contain data[0].embedding"
+            ) from exc
+        return _normalize_vector(values, self.dimension)
+
+    def embed_query(self, query: str) -> np.ndarray:
+        query = (query or "").strip()
+        if not query:
+            raise ValueError("semantic search query must not be empty")
+        text = "task: search result | query: " + query
+        return self._post({"model": self.model, "input": text})
+
+    def embed_image(self, path: Path) -> np.ndarray:
+        """Encode an EXIF-corrected PNG data URL in the verified input[].content[] shape."""
+        buffer = io.BytesIO()
+        with Image.open(path) as image:
+            if getattr(image, "is_animated", False):
+                image.seek(0)
+            image = ImageOps.exif_transpose(image).convert("RGB")
+            image.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+            image.save(buffer, format="PNG")
+        data_url = "data:image/png;base64," + base64.b64encode(
+            buffer.getvalue()
+        ).decode("ascii")
+        payload = {
+            "model": self.model,
+            "input": [{
+                "content": [{
+                    "type": "image_url",
+                    "image_url": {"url": data_url},
+                }]
+            }],
+        }
+        return self._post(payload)
