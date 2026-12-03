@@ -162,6 +162,22 @@ class CatalogService:
                     and cached["sha256"] == current_sha
                     and cached["algo_version"] == fingerprints.ALGORITHM_VERSION
                 ):
+                    # A previous similarity lookup may have marked this
+                    # embedding stale while the source volume was temporarily
+                    # unavailable. Restore only vectors proven to match the
+                    # current source bytes and the active embedding profile.
+                    with self.db.tx() as tx:
+                        tx.execute(
+                            "UPDATE image_embeddings SET stale=0 "
+                            "WHERE image_id=? AND source_sha256=? AND model_id=? "
+                            "AND model_revision=? AND vector_dim=? "
+                            "AND preprocess_version=? AND prompt_version=?",
+                            (iid, current_sha, self.cfg.embedding_model_id,
+                             self.cfg.embedding_model_revision,
+                             int(self.cfg.embedding_dimension),
+                             embeddings.IMAGE_PREPROCESS_VERSION,
+                             embeddings.IMAGE_PROMPT_VERSION),
+                        )
                     stats["unchanged"] += 1
                 else:
                     result = fingerprints.compute_fingerprint(source)
@@ -802,7 +818,7 @@ class CatalogService:
             "JOIN volumes v ON v.id=i.volume_id "
             "WHERE e.model_id=? AND e.model_revision=? AND e.vector_dim=? "
             "AND e.preprocess_version=? AND e.prompt_version=? AND e.stale=0 "
-            "AND i.scan_status='ok'",
+            "AND i.scan_status='ok' ORDER BY e.image_id",
             (self.cfg.embedding_model_id, self.cfg.embedding_model_revision,
              int(self.cfg.embedding_dimension), embeddings.IMAGE_PREPROCESS_VERSION,
              embeddings.IMAGE_PROMPT_VERSION),
@@ -856,20 +872,25 @@ class CatalogService:
             scores = matrix @ query_vector
             candidate_count += len(records)
             take = min(keep, len(scores))
-            indices = np.argpartition(scores, -take)[-take:] if take < len(scores) else np.arange(len(scores))
+            batch_ids = np.asarray([row["image_id"] for row in records])
+            indices = np.lexsort((batch_ids, -scores))[:take]
             merged_scores = np.concatenate((best_scores, scores[indices]))
             merged_rows = best_rows + [records[int(index)] for index in indices]
             take = min(keep, len(merged_scores))
-            chosen = np.argpartition(merged_scores, -take)[-take:] if take < len(merged_scores) else np.arange(len(merged_scores))
+            merged_ids = np.asarray([row["image_id"] for row in merged_rows])
+            chosen = np.lexsort((merged_ids, -merged_scores))[:take]
             best_scores = merged_scores[chosen]
             best_rows = [merged_rows[int(index)] for index in chosen]
 
-        order = np.argsort(best_scores)[::-1]
+        best_ids = np.asarray([row["image_id"] for row in best_rows])
+        order = np.lexsort((best_ids, -best_scores))
         items = []
+        sources_checked = 0
         for index in order:
             row = best_rows[int(index)]
             verified = False
             if row["volume_status"] == "online":
+                sources_checked += 1
                 try:
                     source = safe_join(Path(row["anchor"]), row["relative_path"])
                     if not source.is_file():
@@ -898,17 +919,18 @@ class CatalogService:
                 for iid in sorted(stale_ids):
                     repo.mark_analyses_stale(tx, iid)
 
-        verification_window = len(best_rows)
-        verification_window_exhausted = (
+        candidate_window = len(best_rows)
+        candidate_window_exhausted = (
             len(items) < limit
-            and verification_window == keep
-            and candidate_count > verification_window
+            and candidate_window == keep
+            and candidate_count > candidate_window
         )
         return {
             "total": len(items),
             "candidate_vectors": candidate_count,
-            "verification_window": verification_window,
-            "verification_window_exhausted": verification_window_exhausted,
+            "candidate_window": candidate_window,
+            "sources_checked": sources_checked,
+            "verification_window_exhausted": candidate_window_exhausted,
             "items": items,
         }
 
