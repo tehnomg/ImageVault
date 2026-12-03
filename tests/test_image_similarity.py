@@ -425,3 +425,78 @@ def test_full_candidate_window_does_not_report_exhaustion(tmp_path):
     # Search stops after collecting the requested page (limit=1).
     assert result["sources_checked"] == 1
     assert result["verification_window_exhausted"] is False
+
+
+
+def test_unavailable_candidates_filling_window_report_truncation(tmp_path):
+    service, ids, root = _catalog(tmp_path)
+    query = np.zeros(768, dtype=np.float32)
+    query[0] = 1.0
+    _store_vector(service, ids[0], query)
+
+    conn = service.db.conn()
+    volume_id = conn.execute(
+        "SELECT volume_id FROM images WHERE id=?", (ids[0],)
+    ).fetchone()["volume_id"]
+
+    # Four lexicographically first candidates are unavailable. A live fifth
+    # candidate exists, but falls outside the bounded verification window.
+    for index in range(4):
+        image_id = f"{index + 1:032x}"
+        name = f"unavailable-{index}.png"
+        path = root / name
+        Image.new("RGB", (80, 60), "black").save(path)
+        conn.execute(
+            "INSERT INTO images (id,volume_id,relative_path,filename,extension,scan_status) "
+            "VALUES (?,?,?,?,?,'ok')",
+            (image_id, volume_id, f"collection/{name}", name, ".png"),
+        )
+        _store_vector(service, image_id, query)
+        path.unlink()
+
+    live_id = "f" * 32
+    live_name = "live-outside-window.png"
+    Image.new("RGB", (80, 60), "black").save(root / live_name)
+    conn.execute(
+        "INSERT INTO images (id,volume_id,relative_path,filename,extension,scan_status) "
+        "VALUES (?,?,?,?,?,'ok')",
+        (live_id, volume_id, f"collection/{live_name}", live_name, ".png"),
+    )
+    _store_vector(service, live_id, query)
+
+    result = service._search_embedding_vector(
+        query, limit=1, exclude_image_id=ids[0]
+    )
+    assert result["candidate_vectors"] == 5
+    assert result["candidate_window"] == 4
+    assert result["sources_checked"] == 4
+    assert result["items"] == []
+    assert result["verification_window_exhausted"] is True
+
+
+def test_oserror_while_checking_source_does_not_invalidate_content_data(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    service, ids, root = _catalog(tmp_path)
+    query = np.zeros(768, dtype=np.float32)
+    query[0] = 1.0
+    _store_vector(service, ids[0], query)
+    _store_vector(service, ids[1], query)
+
+    candidate_path = root / "candidate.png"
+    original_is_file = Path.is_file
+
+    def inaccessible(self):
+        if self == candidate_path:
+            raise PermissionError("simulated temporary access denial")
+        return original_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", inaccessible)
+    result = service.search_similar_image(ids[0], limit=10)
+
+    assert result["items"] == []
+    assert service.db.conn().execute(
+        "SELECT stale FROM image_embeddings WHERE image_id=?", (ids[1],)
+    ).fetchone()["stale"] == 0
