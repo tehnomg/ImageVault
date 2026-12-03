@@ -337,3 +337,33 @@ def test_fingerprint_job_restores_matching_embedding_after_temporary_volume_loss
     assert conn.execute(
         "SELECT stale FROM image_embeddings WHERE image_id=?", (ids[1],)
     ).fetchone()["stale"] == 0
+
+
+def test_full_candidate_window_does_not_report_exhaustion(tmp_path):
+    service, ids, root = _catalog(tmp_path)
+    query = np.zeros(768, dtype=np.float32)
+    query[0] = 1.0
+    _store_vector(service, ids[1], query)
+
+    conn = service.db.conn()
+    volume_id = conn.execute(
+        "SELECT volume_id FROM images WHERE id=?", (ids[0],)
+    ).fetchone()["volume_id"]
+    for index in range(3):
+        name = f"valid-{index}.png"
+        Image.new("RGB", (80, 60), "black").save(root / name)
+        image_id = uuid.uuid4().hex
+        conn.execute(
+            "INSERT INTO images (id,volume_id,relative_path,filename,extension,scan_status) "
+            "VALUES (?,?,?,?,?,'ok')",
+            (image_id, volume_id, f"collection/{name}", name, ".png"),
+        )
+        _store_vector(service, image_id, query)
+
+    result = service._search_embedding_vector(
+        query, limit=1, exclude_image_id=ids[0]
+    )
+    assert result["candidate_vectors"] == 4
+    assert result["candidate_window"] == 4
+    assert result["sources_checked"] == 4
+    assert result["verification_window_exhausted"] is False
