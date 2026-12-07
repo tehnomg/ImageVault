@@ -137,6 +137,7 @@ def test_missing_rows_are_marked_in_one_transaction(client, sample, monkeypatch)
     from database import repository as repo
 
     vid, _ = register_and_scan(client, sample)
+    # These three files are part of tests.make_test_data.build_sample_tree.
     missing_names = ("gradient_q40.jpg", "solid.png", "anim.webp")
     for name in missing_names:
         (sample / name).unlink()
