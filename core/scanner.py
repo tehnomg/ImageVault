@@ -155,6 +155,7 @@ def scan_root(db, cfg, volume: dict, root: dict, ctx) -> dict:
                 alias = (parts[0] + "/" if len(parts) == 2 else "") + name[1:]
                 skip_keys.append(path_key(alias))
         pkey = path_key(prefix)
+        missing_ids = []
         for row in repo.images_under_root(conn, volume["id"]):
             k = path_key(row["relative_path"])
             if prefix and not _under(k, pkey):
@@ -163,8 +164,11 @@ def scan_root(db, cfg, volume: dict, root: dict, ctx) -> dict:
                 continue
             if any(_under(k, s) for s in skip_keys):
                 continue
-            repo.update_image(conn, row["id"], scan_status="missing")
-            stats["missing"] += 1
+            missing_ids.append(row["id"])
+        if missing_ids:
+            # One transaction avoids an autocommit/fsync for every missing image.
+            with db.tx():
+                stats["missing"] = repo.mark_images_missing(conn, missing_ids)
         stats["missing_check"] = "complete"
     ctx.progress(1.0, f"готово: {stats}")
     return stats
