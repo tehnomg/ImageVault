@@ -53,3 +53,107 @@ def test_offline_not_deletable(client, sample):
     client.app.state.db.conn().execute("UPDATE volumes SET status='offline' WHERE id=?", (vid,))
     assert client.get(f"/api/images/{img['id']}/original").status_code == 409
     assert client.get("/api/images").json()["total"] == 12
+
+def test_missing_rows_are_updated_in_bounded_batches(client, sample):
+    from database import repository as repo
+
+    vid, _ = register_and_scan(client, sample)
+    db = client.app.state.db
+    conn = db.conn()
+    image_ids = [uuid.uuid4().hex for _ in range(1001)]
+    rows = [
+        (iid, vid, f"batch-missing/{i}.png", f"{i}.png", ".png", "ok")
+        for i, iid in enumerate(image_ids)
+    ]
+    already_missing = uuid.uuid4().hex
+    rows.append((already_missing, vid, "batch-missing/already.png",
+                 "already.png", ".png", "missing"))
+    with db.tx():
+        conn.executemany(
+            "INSERT INTO images "
+            "(id, volume_id, relative_path, filename, extension, scan_status) "
+            "VALUES (?,?,?,?,?,?)",
+            rows,
+        )
+
+    with db.tx():
+        updated = repo.mark_images_missing(conn, [*image_ids, already_missing])
+
+    assert updated == 1001
+    count = conn.execute(
+        "SELECT COUNT(*) FROM images "
+        "WHERE volume_id=? AND relative_path LIKE 'batch-missing/%' "
+        "AND scan_status='missing'",
+        (vid,),
+    ).fetchone()[0]
+    assert count == 1002
+
+
+def test_missing_check_is_scoped_to_scanned_root(client, sample):
+    left = sample / "left"
+    right = sample / "right"
+    left.mkdir()
+    right.mkdir()
+    Image.new("RGB", (20, 20), "red").save(left / "left.png")
+    Image.new("RGB", (20, 20), "blue").save(right / "right.png")
+
+    response = client.post("/api/volumes", json={"path": str(sample)})
+    assert response.status_code == 200, response.text
+    volume = response.json()
+    vid = volume["id"]
+    base_rel = os.path.relpath(
+        os.path.realpath(sample),
+        os.path.realpath(volume["anchor"]),
+    ).replace(chr(92), "/")
+    if base_rel == ".":
+        base_rel = ""
+
+    root_ids = {}
+    for name in ("left", "right"):
+        relative = f"{base_rel}/{name}".strip("/")
+        created = client.post(
+            f"/api/volumes/{vid}/roots",
+            json={"relative_path": relative},
+        )
+        assert created.status_code == 200, created.text
+        root_ids[name] = created.json()["id"]
+
+    for name in ("left", "right"):
+        started = client.post(f"/api/roots/{root_ids[name]}/scan")
+        assert started.status_code == 200, started.text
+        wait_idle(client)
+
+    right_row = find_image(client, "right.png")
+    (left / "left.png").unlink()
+    started = client.post(f"/api/roots/{root_ids['left']}/scan")
+    assert started.status_code == 200, started.text
+    wait_idle(client)
+
+    right_after = client.get(f"/api/images/{right_row['id']}").json()
+    assert right_after["scan_status"] == "ok"
+
+
+def test_missing_rows_are_marked_in_one_transaction(client, sample, monkeypatch):
+    from database import repository as repo
+
+    vid, _ = register_and_scan(client, sample)
+    # These three files are part of tests.make_test_data.build_sample_tree.
+    missing_names = ("gradient_q40.jpg", "solid.png", "anim.webp")
+    for name in missing_names:
+        (sample / name).unlink()
+
+    calls = []
+    original = repo.mark_images_missing
+
+    def tracked(conn, image_ids):
+        ids = list(image_ids)
+        calls.append((len(ids), conn.in_transaction))
+        return original(conn, ids)
+
+    monkeypatch.setattr("core.scanner.repo.mark_images_missing", tracked)
+    rescan(client, vid)
+
+    assert calls == [(len(missing_names), True)]
+    for name in missing_names:
+        image = find_image(client, name)
+        assert image["scan_status"] == "missing"

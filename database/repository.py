@@ -66,6 +66,22 @@ def images_under_root(conn, vid):
     return _rows(conn.execute(
         "SELECT id, relative_path FROM images WHERE volume_id=? AND scan_status!='missing'", (vid,)))
 
+def mark_images_missing(conn, image_ids) -> int:
+    """Mark image rows missing in bounded SQL batches; caller owns the transaction."""
+    ids = list(image_ids)
+    updated = 0
+    batch_size = 500  # Stay below SQLite's traditional 999 bind-variable limit.
+    for offset in range(0, len(ids), batch_size):
+        batch = ids[offset:offset + batch_size]
+        placeholders = ",".join("?" for _ in batch)
+        cur = conn.execute(
+            f"UPDATE images SET scan_status='missing' "
+            f"WHERE scan_status!='missing' AND id IN ({placeholders})",
+            batch,
+        )
+        updated += cur.rowcount
+    return updated
+
 _ORDERS = {"name": "filename COLLATE NOCASE", "mtime": "mtime_ns",
            "size": "file_size", "scanned": "scanned_at"}
 
