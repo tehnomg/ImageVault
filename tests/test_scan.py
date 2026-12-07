@@ -131,3 +131,28 @@ def test_missing_check_is_scoped_to_scanned_root(client, sample):
 
     right_after = client.get(f"/api/images/{right_row['id']}").json()
     assert right_after["scan_status"] == "ok"
+
+
+def test_missing_rows_are_marked_in_one_transaction(client, sample, monkeypatch):
+    from database import repository as repo
+
+    vid, _ = register_and_scan(client, sample)
+    missing_names = ("gradient_q40.jpg", "solid.png", "tiny.gif")
+    for name in missing_names:
+        (sample / name).unlink()
+
+    calls = []
+    original = repo.mark_images_missing
+
+    def tracked(conn, image_ids):
+        ids = list(image_ids)
+        calls.append((len(ids), conn.in_transaction))
+        return original(conn, ids)
+
+    monkeypatch.setattr("core.scanner.repo.mark_images_missing", tracked)
+    rescan(client, vid)
+
+    assert calls == [(len(missing_names), True)]
+    for name in missing_names:
+        image = find_image(client, name)
+        assert image["scan_status"] == "missing"
