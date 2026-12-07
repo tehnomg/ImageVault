@@ -45,10 +45,15 @@ def scan_root(db, cfg, volume: dict, root: dict, ctx) -> dict:
     data_norm = os.path.normcase(str(cfg.data_dir.resolve()))
     # The security boundary is the registered root, not the physical volume anchor.
     root_real = _canonical(root_abs)
-    stats = {"files": 0, "new": 0, "changed": 0, "corrupt": 0, "missing": 0}
+    stats = {"files": 0, "new": 0, "changed": 0, "corrupt": 0, "missing": 0,
+             "skipped_by_reason": {}, "aliases_created": 0,
+             "protected_by_skipped_path": 0, "protected_by_alias": 0}
     seen: set[str] = set()
     walk_errors: list[str] = []
-    skipped_dirs: list[str] = []
+    # (relative path, skip reason). Reason decides whether an alias is allowed.
+    skipped_dirs: list[tuple[str, str]] = []
+    # Directories whose contents were fully enumerated in this pass.
+    walked_dirs: set[str] = set()
     st0 = root_abs.stat()
     visited = {(st0.st_dev, st0.st_ino)}
     stack = [root_abs]
@@ -62,6 +67,7 @@ def scan_root(db, cfg, volume: dict, root: dict, ctx) -> dict:
             walk_errors.append(rel_of(d))
             log.warning("cannot list %s: %s", d, e)
             continue
+        walked_dirs.add(path_key(rel_of(d)))
         for entry in entries:
             try:
                 st = entry.stat(follow_symlinks=False)
@@ -75,7 +81,7 @@ def scan_root(db, cfg, volume: dict, root: dict, ctx) -> dict:
             is_link = is_reparse or is_symlink
             if is_link and not follow:
                 # Preserve prior catalog rows for both directory and file links.
-                skipped_dirs.append(rel_of(entry.path))
+                skipped_dirs.append((rel_of(entry.path), "symlink"))
                 continue
             try:
                 is_dir = entry.is_dir(follow_symlinks=follow)
@@ -85,7 +91,7 @@ def scan_root(db, cfg, volume: dict, root: dict, ctx) -> dict:
                 # across multiple sibling directories, not just for the first one.
                 st_eff = os.stat(entry.path) if (is_link or (os.name == "nt" and is_dir)) else st
             except FileNotFoundError:
-                skipped_dirs.append(rel_of(entry.path))  # broken link: do not mark old rows missing
+                skipped_dirs.append((rel_of(entry.path), "broken_link"))
                 continue
             except OSError as e:
                 walk_errors.append(rel_of(entry.path))
@@ -97,30 +103,37 @@ def scan_root(db, cfg, volume: dict, root: dict, ctx) -> dict:
                 try:
                     target_real = _canonical(entry.path)
                 except (OSError, ValueError) as e:
-                    skipped_dirs.append(rel_link)
+                    skipped_dirs.append((rel_link, "broken_link"))
                     log.warning("cannot resolve link %s: %s; skipped", entry.path, e)
                     continue
                 if not _is_within(target_real, root_real):
-                    skipped_dirs.append(rel_link)
+                    skipped_dirs.append((rel_link, "outside_root"))
                     log.warning("link escapes registered root, skipped: %s -> %s",
                                 entry.path, target_real)
                     continue
             if is_dir:
                 name = entry.name
                 rel_d = rel_of(entry.path)
-                if name.lower() in excl or name.startswith("."):
-                    skipped_dirs.append(rel_d)
+                # Same skip conditions as before; only the recorded reason differs.
+                # data_dir and exclusions outrank the dot-name so `.git`, `.cache`
+                # or a dot-named data dir can never be treated as a hidden rename.
+                if os.path.normcase(os.path.realpath(entry.path)) == data_norm:
+                    skipped_dirs.append((rel_d, "data_dir"))
+                    continue
+                if name.lower() in excl:
+                    skipped_dirs.append((rel_d, "excluded"))
+                    continue
+                if name.startswith("."):
+                    # A dot-named link is a link, not a renamed directory.
+                    skipped_dirs.append((rel_d, "symlink" if is_link else "dot_name"))
                     continue
                 if cfg.skip_hidden and attrs & HIDDEN:
-                    skipped_dirs.append(rel_d)
-                    continue
-                if os.path.normcase(os.path.realpath(entry.path)) == data_norm:
-                    skipped_dirs.append(rel_d)
+                    skipped_dirs.append((rel_d, "windows_hidden"))
                     continue
                 if follow:
                     key = (st_eff.st_dev, st_eff.st_ino)
                     if key in visited:
-                        skipped_dirs.append(rel_d)
+                        skipped_dirs.append((rel_d, "cycle"))
                         continue
                     visited.add(key)
                 stack.append(Path(entry.path))
@@ -138,22 +151,35 @@ def scan_root(db, cfg, volume: dict, root: dict, ctx) -> dict:
                 if stats["files"] % 100 == 0:
                     ctx.progress(None, f"{stats['files']} файлов: +{stats['new']} новых, "
                                        f"~{stats['changed']} изменено")
+    for _, reason in skipped_dirs:
+        stats["skipped_by_reason"][reason] = stats["skipped_by_reason"].get(reason, 0) + 1
     if walk_errors:
         stats["missing_check"] = "skipped_incomplete_walk"
         log.warning("missing-check skipped: %d access errors under root %s",
                     len(walk_errors), root_abs)
     else:
-        skip_keys = []
-        for skipped in skipped_dirs:
-            skip_keys.append(path_key(skipped))
+        exact_keys = []
+        alias_keys = []
+        for skipped, reason in skipped_dirs:
+            # Exact skipped paths keep protecting their subtree for every reason.
+            exact_keys.append(path_key(skipped))
 
-            # A directory may have been renamed to a hidden name.
-            # Preserve catalog entries from its previous non-hidden path.
+            # A plain directory may have been renamed to a hidden name.
+            # `dot_name` is assigned only inside the is_dir branch, so it already
+            # excludes files, links, exclusions, data_dir, hidden attr and cycles.
+            if reason != "dot_name":
+                continue
             parts = skipped.rsplit("/", 1)
             name = parts[-1]
-            if name.startswith(".") and len(name) > 1:
-                alias = (parts[0] + "/" if len(parts) == 2 else "") + name[1:]
-                skip_keys.append(path_key(alias))
+            if not (name.startswith(".") and len(name) > 1):
+                continue
+            alias = (parts[0] + "/" if len(parts) == 2 else "") + name[1:]
+            # If the visible counterpart was enumerated in this pass, the rename
+            # hypothesis is disproved: its own rows must be judged normally.
+            if path_key(alias) in walked_dirs:
+                continue
+            alias_keys.append(path_key(alias))
+            stats["aliases_created"] += 1
         pkey = path_key(prefix)
         missing_ids = []
         for row in repo.images_under_root(conn, volume["id"]):
@@ -162,7 +188,11 @@ def scan_root(db, cfg, volume: dict, root: dict, ctx) -> dict:
                 continue
             if k in seen:
                 continue
-            if any(_under(k, s) for s in skip_keys):
+            if any(_under(k, s) for s in exact_keys):
+                stats["protected_by_skipped_path"] += 1
+                continue
+            if any(_under(k, s) for s in alias_keys):
+                stats["protected_by_alias"] += 1
                 continue
             missing_ids.append(row["id"])
         if missing_ids:
