@@ -13,6 +13,11 @@ def list_images(volume_id: str | None = None, status: str | None = None,
     return cat.list_images(volume_id=volume_id, status=status, q=q, order=order,
                            direction=direction, page=page, page_size=page_size)
 
+@router.get("/images/folders")
+def list_image_folders(volume_id: str, prefix: str | None = None, cat=Depends(get_catalog)):
+    return {"items": cat.list_image_folders(volume_id, prefix)}
+
+
 @router.get("/images/{iid}")
 def get_image(iid: str, cat=Depends(get_catalog)):
     return cat.get_image(iid)
