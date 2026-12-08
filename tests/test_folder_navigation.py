@@ -11,7 +11,7 @@ def test_folder_navigation_lists_indexed_child_folders_and_filters_images(client
 
     volume_id, _ = register_and_scan(client, sample)
     volume = next(v for v in client.get("/api/volumes").json()["items"] if v["id"] == volume_id)
-    root_prefix = os.path.relpath(sample, volume["anchor"]).replace("\\\\", "/")
+    root_prefix = os.path.relpath(sample, volume["anchor"]).replace("\\", "/")
     if root_prefix == ".":
         root_prefix = ""
 
