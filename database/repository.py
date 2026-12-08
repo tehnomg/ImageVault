@@ -109,18 +109,18 @@ def list_images(conn, volume_id=None, status=None, q=None, prefix=None,
 
 def list_image_folders(conn, volume_id, prefix=None):
     """List indexed child folders for one volume; empty/unindexed folders are omitted."""
-    prefix = (prefix or "").replace("\\\\", "/").strip("/")
+    prefix = (prefix or "").replace("\\", "/").strip("/")
     sql = "SELECT relative_path FROM images WHERE volume_id=? AND scan_status!='missing'"
     params = [volume_id]
     if prefix:
-        escaped = prefix.replace("\\\\", "\\\\\\\\").replace("%", "\\\\%").replace("_", "\\\\_")
-        sql += " AND relative_path LIKE ? ESCAPE '\\\\'"
+        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        sql += " AND relative_path LIKE ? ESCAPE '\\'"
         params.append(escaped + "/%")
 
     folders = {}
     prefix_key = prefix.casefold() if os.name == "nt" else prefix
     for row in conn.execute(sql, params):
-        rel = row["relative_path"].replace("\\\\", "/")
+        rel = row["relative_path"].replace("\\", "/")
         rel_key = rel.casefold() if os.name == "nt" else rel
         if prefix:
             marker = prefix_key + "/"
