@@ -7,11 +7,12 @@ router = APIRouter(prefix="/api", tags=["images"])
 
 @router.get("/images")
 def list_images(volume_id: str | None = None, status: str | None = None,
-                q: str | None = None, order: str = "name", direction: str = "asc",
+                q: str | None = None, prefix: str | None = None,
+                order: str = "name", direction: str = "asc",
                 page: int = 1, page_size: int = Query(60, le=200),
                 cat=Depends(get_catalog)):
-    return cat.list_images(volume_id=volume_id, status=status, q=q, order=order,
-                           direction=direction, page=page, page_size=page_size)
+    return cat.list_images(volume_id=volume_id, status=status, q=q, prefix=prefix,
+                           order=order, direction=direction, page=page, page_size=page_size)
 
 @router.get("/images/folders")
 def list_image_folders(volume_id: str, prefix: str | None = None, cat=Depends(get_catalog)):
