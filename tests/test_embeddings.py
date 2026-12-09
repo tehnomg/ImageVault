@@ -48,7 +48,7 @@ def test_text_embedding_uses_search_query_prefix_and_normalizes(monkeypatch, tmp
     install_fake_client(monkeypatch, captured, FakeResponse(raw))
 
     vector = EmbeddingClient(cfg).embed_query("  red car  ")
-    assert captured["url"] == "http://127.0.0.1:1234/v1/embeddings"
+    assert captured["url"] == "http://127.0.0.1:8791/v1/embeddings"
     assert captured["payload"] == {
         "model": "embeddinggemma-2",
         "input": "task: search result | query: red car",
@@ -89,8 +89,46 @@ def test_embedding_client_rejects_non_loopback_and_wrong_dimensions(tmp_path, mo
     with pytest.raises(ValueError, match="local loopback"):
         EmbeddingClient(cfg)
 
-    cfg.embedding_api_base = "http://127.0.0.1:1234"
+    cfg.embedding_api_base = "http://127.0.0.1:8791"
     captured = {}
     install_fake_client(monkeypatch, captured, FakeResponse([1.0, 2.0]))
     with pytest.raises(EmbeddingProtocolError, match="dimension mismatch"):
         EmbeddingClient(cfg).embed_query("test")
+
+
+
+def test_image_embedding_accepts_bytes_without_temporary_file(monkeypatch, tmp_path):
+    source = tmp_path / "source.png"
+    Image.new("RGB", (12, 8), "white").save(source)
+    raw = source.read_bytes()
+    captured = {}
+    install_fake_client(
+        monkeypatch, captured, FakeResponse([1.0] + [0.0] * 767)
+    )
+
+    vector = EmbeddingClient(Config(data_dir=tmp_path / "data")).embed_image_bytes(raw)
+    assert vector.shape == (768,)
+    assert captured["payload"]["input"][0]["content"][0]["type"] == "image_url"
+    assert captured["payload"]["input"][0]["content"][0]["image_url"]["url"].startswith(
+        "data:image/png;base64,"
+    )
+
+
+def test_image_embedding_bytes_rejects_empty_payload(tmp_path):
+    with pytest.raises(ValueError, match="non-empty bytes"):
+        EmbeddingClient(Config(data_dir=tmp_path / "data")).embed_image_bytes(b"")
+
+
+def test_image_embedding_rejects_excessive_dimensions_before_decode(monkeypatch, tmp_path):
+    class OversizedImage:
+        size = (10_000, 6_000)
+        is_animated = False
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr("core.embeddings.Image.open", lambda source: OversizedImage())
+    client = EmbeddingClient(Config(data_dir=tmp_path / "data"))
+    with pytest.raises(ValueError, match="pixel safety limit"):
+        client.embed_image_bytes(b"fake-image")

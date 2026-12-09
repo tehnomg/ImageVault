@@ -404,7 +404,7 @@ function renderSearchResults(items, mode) {
     const image = `<img loading="lazy" src="/api/images/${id}/thumbnail" alt="" onerror="this.hidden=true">`;
     const name = esc(item.filename);
     const path = esc(item.relative_path);
-    const detail = mode === "semantic"
+    const detail = mode === "semantic" || mode === "image"
       ? `<span class="semantic-score">Сходство: ${Number(item.score).toFixed(4)}</span>`
       : `<span class="ocr-preview">${esc((item.text_content || "").slice(0, 360))}</span>
          <span class="muted">OCR: ${esc(item.engine || "?")} · ${esc(item.language || "?")} · confidence: ${item.confidence ?? "—"}</span>`;
@@ -489,6 +489,52 @@ async function runSemanticSearch() {
     if (requestId === SEMANTIC.requestId) button.disabled = false;
   }
 }
+
+async function showImageSearchResults(data, label) {
+  setSearchExport("image", label, $("#semantic-limit").value, data);
+  const warning = data.verification_window_exhausted ? " · выдача ограничена окном проверки" : "";
+  $("#semantic-status").textContent = `Поиск по изображению · результатов: ${data.items?.length || 0}${warning}`;
+  $("#semantic-results").hidden = false;
+  $("#grid").hidden = true;
+  document.querySelector(".pager").hidden = true;
+  renderSearchResults(data.items || [], "image");
+}
+
+async function runUploadedImageSearch() {
+  const file = $("#image-query-file").files[0];
+  if (!file) {
+    $("#semantic-status").textContent = "Сначала выберите файл изображения";
+    return;
+  }
+  const button = $("#image-query-search");
+  const requestId = ++SEMANTIC.requestId;
+  button.disabled = true;
+  $("#search-export").disabled = true;
+  $("#semantic-status").textContent = "Создаю вектор изображения и ищу похожие…";
+  $("#semantic-results").hidden = false;
+  $("#semantic-results").innerHTML = '<div class="muted semantic-empty">Обработка изображения…</div>';
+  $("#grid").hidden = true;
+  document.querySelector(".pager").hidden = true;
+  try {
+    const limit = $("#semantic-limit").value;
+    const params = new URLSearchParams({ limit });
+    const data = await api("/api/semantic/by-image?" + params, {
+      method: "POST",
+      headers: { "Content-Type": file.type || "application/octet-stream" },
+      body: file
+    });
+    if (requestId !== SEMANTIC.requestId) return;
+    await showImageSearchResults(data, file.name);
+  } catch (e) {
+    if (requestId !== SEMANTIC.requestId) return;
+    $("#semantic-status").textContent = "Ошибка поиска по изображению";
+    $("#semantic-results").innerHTML = `<div class="err semantic-empty">${esc(e.message)}</div>`;
+  } finally {
+    if (requestId === SEMANTIC.requestId) button.disabled = false;
+  }
+}
+$("#image-query-search").onclick = runUploadedImageSearch;
+
 $("#semantic-search").onclick = runSemanticSearch;
 $("#semantic-q").addEventListener("keydown", e => {
   if (e.key === "Enter") runSemanticSearch();
@@ -612,6 +658,30 @@ async function vStep(d) {
     G.page--; await loadImages(); if (G.items.length) openViewer(G.items[G.items.length - 1], G.items.length - 1, G.items);
   }
 }
+
+$("#viewer-similar").onclick = async () => {
+  const current = V.items[V.idx];
+  if (!current?.id) return;
+  const button = $("#viewer-similar");
+  button.disabled = true;
+  try {
+    const limit = $("#semantic-limit").value;
+    const params = new URLSearchParams({ limit });
+    const data = await api(`/api/images/${encodeURIComponent(current.id)}/similar?` + params);
+    $("#viewer").hidden = true;
+    $("#semantic-results").hidden = false;
+    $("#grid").hidden = true;
+    document.querySelector(".pager").hidden = true;
+    const warning = data.verification_window_exhausted ? " · выдача ограничена окном проверки" : "";
+    $("#semantic-status").textContent = `Похожие на ${current.filename || "изображение"} · результатов: ${data.items?.length || 0}${warning}`;
+    setSearchExport("image", current.filename || current.id, limit, data);
+    renderSearchResults(data.items || [], "image");
+  } catch (e) {
+    alert(e.message);
+  } finally {
+    button.disabled = false;
+  }
+};
 $("#viewer-close").onclick = () => { $("#viewer").hidden = true; };
 $("#viewer-open-folder").onclick = async () => {
   const item = G.items[V.idx];
