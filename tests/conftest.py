@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 from app import create_app
 from config import Config
+from core.embeddings import EmbeddingClient, EmbeddingProtocolError
 from tests.make_test_data import build_sample_tree
 
 def make_cfg(data_dir: Path, **kw) -> Config:
@@ -18,7 +19,11 @@ def cfg(tmp_path):
     return make_cfg(tmp_path / "data")
 
 @pytest.fixture
-def client(cfg):
+def client(cfg, monkeypatch):
+    def no_embedding_server(self, path):
+        raise EmbeddingProtocolError("embedding server intentionally unavailable in tests")
+
+    monkeypatch.setattr(EmbeddingClient, "embed_image", no_embedding_server)
     with TestClient(create_app(cfg)) as c:
         yield c
 

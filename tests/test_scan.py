@@ -20,7 +20,8 @@ def test_incremental_no_rework(client, sample):
     mtime = thumb.stat().st_mtime_ns
     rescan(client, vid)
     jobs_after = db.conn().execute("SELECT COUNT(*) n FROM jobs").fetchone()["n"]
-    assert jobs_after == jobs_before + 1
+    # One scan job plus one automatic embedding job for images not yet indexed.
+    assert jobs_after == jobs_before + 2
     assert thumb.stat().st_mtime_ns == mtime
 
 def test_change_invalidates(client, sample):

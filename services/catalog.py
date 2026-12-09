@@ -1,7 +1,9 @@
 from __future__ import annotations
-import logging
+import logging, uuid
 from pathlib import Path
-from core import image_loader, scanner, volume_manager as vm
+
+from PIL import Image
+from core import image_loader, scanner, volume_manager as vm, fingerprints, duplicate_finder, duplicate_confirmation, ocr, embeddings
 from core.errors import ServiceError
 from core.paths import safe_join, path_key
 from database import repository as repo
@@ -268,6 +270,1012 @@ class CatalogService:
         ctx.checkpoint()
         return {"thumbnail": str(dst)}
 
+
+    def request_fingerprint_root(self, root_id) -> str:
+        conn = self.db.conn()
+        root = repo.get_root(conn, root_id)
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        volume = repo.get_volume(conn, root["volume_id"])
+        if not volume or volume["status"] != "online":
+            raise ServiceError("offline", "volume is offline")
+        active = conn.execute(
+            "SELECT 1 FROM jobs WHERE kind='fingerprint_root' "
+            "AND status IN ('pending','running') "
+            "AND json_extract(payload_json,'$.root_id')=? LIMIT 1",
+            (root_id,),
+        ).fetchone()
+        if active:
+            raise ServiceError("conflict", "fingerprinting already queued or running")
+        return repo.create_job(
+            conn, "fingerprint_root", {"root_id": root_id}, priority=5
+        )
+
+    def run_fingerprint_root(self, payload, ctx):
+        conn = self.db.conn()
+        root = repo.get_root(conn, payload["root_id"])
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        volume = repo.get_volume(conn, root["volume_id"])
+        if not volume or volume["status"] != "online":
+            raise ServiceError("offline", "volume went offline")
+
+        prefix = path_key(root["relative_path"].strip("/"))
+        rows = conn.execute(
+            "SELECT id, relative_path FROM images "
+            "WHERE volume_id=? AND scan_status='ok' ORDER BY relative_path",
+            (volume["id"],),
+        ).fetchall()
+        targets = [
+            row for row in rows
+            if not prefix or path_key(row["relative_path"]) == prefix
+            or path_key(row["relative_path"]).startswith(prefix + "/")
+        ]
+        stats = {"total": len(targets), "computed": 0, "unchanged": 0, "failed": 0}
+        for index, row in enumerate(targets, 1):
+            ctx.checkpoint()
+            iid = row["id"]
+            try:
+                source = self.image_file(iid)
+                current_sha = fingerprints.sha256_file(source)
+                cached = conn.execute(
+                    "SELECT sha256, algo_version FROM fingerprints WHERE image_id=?", (iid,)
+                ).fetchone()
+                if (
+                    cached
+                    and cached["sha256"] == current_sha
+                    and cached["algo_version"] == fingerprints.ALGORITHM_VERSION
+                ):
+                    # A previous similarity lookup may have marked this
+                    # embedding stale while the source volume was temporarily
+                    # unavailable. Restore only vectors proven to match the
+                    # current source bytes and the active embedding profile.
+                    stale_vector = conn.execute(
+                        "SELECT 1 FROM image_embeddings WHERE image_id=? AND stale=1 "
+                        "AND source_sha256=? AND model_id=? AND model_revision=? "
+                        "AND vector_dim=? AND preprocess_version=? AND prompt_version=? "
+                        "LIMIT 1",
+                        (iid, current_sha, self.cfg.embedding_model_id,
+                         self.cfg.embedding_model_revision,
+                         int(self.cfg.embedding_dimension),
+                         embeddings.IMAGE_PREPROCESS_VERSION,
+                         embeddings.IMAGE_PROMPT_VERSION),
+                    ).fetchone()
+                    if stale_vector and fingerprints.verify_source_hash(source, current_sha):
+                        with self.db.tx() as tx:
+                            tx.execute(
+                                "UPDATE image_embeddings SET stale=0 "
+                                "WHERE image_id=? AND source_sha256=? AND model_id=? "
+                                "AND model_revision=? AND vector_dim=? AND stale=1 "
+                                "AND preprocess_version=? AND prompt_version=?",
+                                (iid, current_sha, self.cfg.embedding_model_id,
+                                 self.cfg.embedding_model_revision,
+                                 int(self.cfg.embedding_dimension),
+                                 embeddings.IMAGE_PREPROCESS_VERSION,
+                                 embeddings.IMAGE_PROMPT_VERSION),
+                            )
+                    stats["unchanged"] += 1
+                else:
+                    result = fingerprints.compute_fingerprint(source)
+                    if not fingerprints.verify_source_hash(source, result.sha256):
+                        raise fingerprints.SourceChangedError(
+                            f"source changed before fingerprint commit: {source}"
+                        )
+                    with self.db.tx() as tx:
+                        if cached and cached["sha256"] != result.sha256:
+                            repo.mark_analyses_stale(tx, iid)
+                            tx.execute(
+                                "DELETE FROM duplicate_members WHERE image_id=?", (iid,)
+                            )
+                            tx.execute(
+                                "DELETE FROM duplicate_groups WHERE id NOT IN "
+                                "(SELECT group_id FROM duplicate_members "
+                                "GROUP BY group_id HAVING COUNT(*) >= 2)"
+                            )
+                        fingerprints.store_fingerprint(tx, iid, result)
+                    stats["computed"] += 1
+            except Exception as exc:
+                stats["failed"] += 1
+                log.warning("fingerprint failed for image %s: %s", iid, exc)
+            ctx.progress(
+                index / max(1, len(targets)),
+                f"Отпечатки: {index}/{len(targets)}; "
+                f"новых/обновлённых {stats['computed']}; ошибок {stats['failed']}",
+            )
+        return stats
+
+    def request_duplicate_confirmation_root(self, root_id: str) -> str:
+        conn = self.db.conn()
+        root = repo.get_root(conn, root_id)
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        volume = repo.get_volume(conn, root["volume_id"])
+        if not volume or volume["status"] != "online":
+            raise ServiceError("offline", "volume is offline")
+        active = conn.execute(
+            "SELECT 1 FROM jobs WHERE kind='confirm_duplicates_root' "
+            "AND status IN ('pending','running') "
+            "AND json_extract(payload_json,'$.root_id')=? LIMIT 1", (root_id,)
+        ).fetchone()
+        if active:
+            raise ServiceError("conflict", "duplicate confirmation already queued or running")
+        return repo.create_job(conn, "confirm_duplicates_root", {"root_id": root_id}, priority=4)
+
+    def run_duplicate_confirmation_root(self, payload, ctx):
+        conn = self.db.conn()
+        root = repo.get_root(conn, payload["root_id"])
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        volume = repo.get_volume(conn, root["volume_id"])
+        if not volume or volume["status"] != "online":
+            raise ServiceError("offline", "volume is offline")
+        prefix = path_key(root["relative_path"].strip("/"))
+        rows = conn.execute(
+            "SELECT id, relative_path FROM images WHERE volume_id=? AND scan_status='ok'",
+            (volume["id"],),
+        ).fetchall()
+        root_ids = {
+            row["id"] for row in rows
+            if not prefix or path_key(row["relative_path"]) == prefix
+            or path_key(row["relative_path"]).startswith(prefix + "/")
+        }
+        if not root_ids:
+            return {"images_in_root": 0, "indexed_images": 0, "unfingerprinted_images": 0,
+                    "candidates": 0, "candidates_truncated": False,
+                    "confirmed": 0, "rejected": 0, "uncertain": 0,
+                    "unchanged": 0, "stale": 0, "failed": 0}
+        # Join by volume and filter the selected root in Python. Building one
+        # SQL IN clause from every image ID hits SQLite's variable limit on
+        # large roots (and needlessly constructs a huge query string).
+        indexed_rows = conn.execute(
+            "SELECT f.image_id, f.sha256, f.pixel_width, f.pixel_height, "
+            "f.pixel_mode, f.phash, f.dhash FROM fingerprints f "
+            "JOIN images i ON i.id=f.image_id "
+            "WHERE i.volume_id=? AND i.scan_status='ok' ORDER BY f.image_id",
+            (volume["id"],),
+        ).fetchall()
+        root_fingerprints = [
+            dict(row) for row in indexed_rows if row["image_id"] in root_ids
+        ]
+        candidate_pairs = duplicate_finder.visual_candidate_pairs(
+            root_fingerprints, max_aspect_ratio_delta=0.15, max_pairs=2001
+        )
+        candidates_truncated = len(candidate_pairs) > 2000
+        root_hashes = {row["image_id"]: row["sha256"] for row in root_fingerprints}
+        pairs = [p for p in candidate_pairs[:2000]
+                 if root_hashes.get(p.left_id) != root_hashes.get(p.right_id)]
+        stats = {"images_in_root": len(root_ids), "indexed_images": len(root_fingerprints),
+                 "unfingerprinted_images": len(root_ids) - len(root_fingerprints),
+                 "candidates": len(pairs), "candidates_truncated": candidates_truncated,
+                 "confirmed": 0, "rejected": 0, "uncertain": 0,
+                 "unchanged": 0, "stale": 0, "failed": 0}
+        for index, pair in enumerate(pairs, 1):
+            ctx.checkpoint()
+            left_id, right_id = pair.left_id, pair.right_id
+            left_fp = conn.execute("SELECT sha256 FROM fingerprints WHERE image_id=?",
+                                   (left_id,)).fetchone()
+            right_fp = conn.execute("SELECT sha256 FROM fingerprints WHERE image_id=?",
+                                    (right_id,)).fetchone()
+            if not left_fp or not right_fp:
+                stats["stale"] += 1
+                continue
+            left_sha, right_sha = left_fp["sha256"], right_fp["sha256"]
+            cached = conn.execute(
+                "SELECT outcome FROM duplicate_confirmations WHERE left_image_id=? "
+                "AND right_image_id=? AND stale=0 AND algorithm_version=? "
+                "AND left_sha256=? AND right_sha256=?",
+                (left_id, right_id, duplicate_confirmation.CONFIRMATION_VERSION,
+                 left_sha, right_sha),
+            ).fetchone()
+            if cached:
+                stats["unchanged"] += 1
+                stats[cached["outcome"]] += 1
+                continue
+            try:
+                left_path, right_path = self.image_file(left_id), self.image_file(right_id)
+                stale_ids = []
+                if not fingerprints.verify_source_hash(left_path, left_sha):
+                    stale_ids.append(left_id)
+                if not fingerprints.verify_source_hash(right_path, right_sha):
+                    stale_ids.append(right_id)
+                if stale_ids:
+                    stats["stale"] += 1
+                    with self.db.tx() as tx:
+                        for stale_id in stale_ids:
+                            repo.mark_analyses_stale(tx, stale_id)
+                            repo.delete_fingerprints(tx, stale_id)
+                            tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (stale_id,))
+                        tx.execute(
+                            "DELETE FROM duplicate_groups WHERE id NOT IN "
+                            "(SELECT group_id FROM duplicate_members "
+                            "GROUP BY group_id HAVING COUNT(*) >= 2)"
+                        )
+                    continue
+                result = duplicate_confirmation.confirm_visual_duplicate(left_path, right_path)
+                changed_ids = []
+                if not fingerprints.verify_source_hash(left_path, left_sha):
+                    changed_ids.append(left_id)
+                if not fingerprints.verify_source_hash(right_path, right_sha):
+                    changed_ids.append(right_id)
+                if changed_ids:
+                    stats["stale"] += 1
+                    with self.db.tx() as tx:
+                        for changed_id in changed_ids:
+                            repo.mark_analyses_stale(tx, changed_id)
+                            repo.delete_fingerprints(tx, changed_id)
+                            tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (changed_id,))
+                        tx.execute(
+                            "DELETE FROM duplicate_groups WHERE id NOT IN "
+                            "(SELECT group_id FROM duplicate_members "
+                            "GROUP BY group_id HAVING COUNT(*) >= 2)"
+                        )
+                    continue
+                outcome = ("confirmed" if result.confirmed else
+                           "uncertain" if result.overlap_fraction is None else "rejected")
+                with self.db.tx() as tx:
+                    tx.execute(
+                        "INSERT INTO duplicate_confirmations "
+                        "(id,left_image_id,right_image_id,left_sha256,right_sha256,outcome,"
+                        "method,confidence,overlap_fraction,inliers,good_matches,reason,"
+                        "algorithm_version,stale,checked_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?) "
+                        "ON CONFLICT(left_image_id,right_image_id) DO UPDATE SET "
+                        "left_sha256=excluded.left_sha256,right_sha256=excluded.right_sha256,"
+                        "outcome=excluded.outcome,method=excluded.method,"
+                        "confidence=excluded.confidence,overlap_fraction=excluded.overlap_fraction,"
+                        "inliers=excluded.inliers,good_matches=excluded.good_matches,"
+                        "reason=excluded.reason,algorithm_version=excluded.algorithm_version,"
+                        "stale=0,checked_at=excluded.checked_at",
+                        (uuid.uuid4().hex, left_id, right_id, left_sha, right_sha, outcome,
+                         result.method, result.confidence, result.overlap_fraction,
+                         result.inliers, result.good_matches, result.reason,
+                         result.version, utcnow()),
+                    )
+                stats[outcome] += 1
+            except Exception as exc:
+                stats["failed"] += 1
+                log.warning("duplicate confirmation failed for %s/%s: %s",
+                            left_id, right_id, exc)
+            ctx.progress(index / max(1, len(pairs)),
+                         f"Проверка дубликатов: {index}/{len(pairs)}; "
+                         f"подтверждено {stats['confirmed']}; ошибок {stats['failed']}")
+        return stats
+
+    def request_ocr_images(self, image_ids: list[str]) -> str:
+        ids = list(dict.fromkeys(str(i) for i in image_ids if i))
+        if not ids:
+            raise ServiceError("bad_request", "select at least one image for OCR")
+        if len(ids) > 500:
+            raise ServiceError("bad_request", "OCR selection is limited to 500 images per job")
+        try:
+            ocr.tesseract_info(self.cfg.tesseract_cmd, self.cfg.ocr_languages)
+        except ocr.OCRUnavailableError as exc:
+            raise ServiceError("unavailable", str(exc)) from exc
+        except ValueError as exc:
+            raise ServiceError("bad_request", str(exc)) from exc
+        for iid in ids:
+            row = repo.get_image(self.db.conn(), iid)
+            if not row:
+                raise ServiceError("not_found", f"image not found: {iid}")
+            if row["volume_status"] != "online":
+                raise ServiceError("offline", f"image volume is offline: {iid}")
+            if row["scan_status"] != "ok":
+                raise ServiceError("bad_request", f"image is not readable in catalog: {iid}")
+        return repo.create_job(
+            self.db.conn(), "ocr_images",
+            {"image_ids": ids, "languages": self.cfg.ocr_languages}, priority=6,
+        )
+
+    def request_ocr_root(self, root_id: str) -> str:
+        conn = self.db.conn()
+        root = repo.get_root(conn, root_id)
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        volume = repo.get_volume(conn, root["volume_id"])
+        if not volume or volume["status"] != "online":
+            raise ServiceError("offline", "volume is offline")
+        active = conn.execute(
+            "SELECT 1 FROM jobs WHERE kind='ocr_root' "
+            "AND status IN ('pending','running') "
+            "AND json_extract(payload_json,'$.root_id')=? LIMIT 1", (root_id,)
+        ).fetchone()
+        if active:
+            raise ServiceError("conflict", "OCR already queued or running for this root")
+        try:
+            ocr.tesseract_info(self.cfg.tesseract_cmd, self.cfg.ocr_languages)
+        except ocr.OCRUnavailableError as exc:
+            raise ServiceError("unavailable", str(exc)) from exc
+        except ValueError as exc:
+            raise ServiceError("bad_request", str(exc)) from exc
+        return repo.create_job(
+            conn, "ocr_root", {"root_id": root_id, "languages": self.cfg.ocr_languages},
+            priority=6,
+        )
+
+    def run_ocr_images(self, payload, ctx):
+        conn = self.db.conn()
+        languages = payload.get("languages") or self.cfg.ocr_languages
+        info = ocr.tesseract_info(self.cfg.tesseract_cmd, languages)
+        if "root_id" in payload:
+            root = repo.get_root(conn, payload["root_id"])
+            if not root:
+                raise ServiceError("not_found", "root not found")
+            volume = repo.get_volume(conn, root["volume_id"])
+            if not volume or volume["status"] != "online":
+                raise ServiceError("offline", "volume went offline")
+            prefix = path_key(root["relative_path"].strip("/"))
+            rows = conn.execute(
+                "SELECT id, relative_path FROM images "
+                "WHERE volume_id=? AND scan_status='ok' ORDER BY relative_path",
+                (volume["id"],),
+            ).fetchall()
+            image_ids = [
+                row["id"] for row in rows
+                if not prefix or path_key(row["relative_path"]) == prefix
+                or path_key(row["relative_path"]).startswith(prefix + "/")
+            ]
+        else:
+            image_ids = list(dict.fromkeys(payload.get("image_ids") or []))
+
+        stats = {"total": len(image_ids), "processed": 0, "unchanged": 0,
+                 "stale": 0, "failed": 0, "characters": 0}
+        for index, iid in enumerate(image_ids, 1):
+            ctx.checkpoint()
+            try:
+                row = repo.get_image(conn, iid)
+                if not row or row["volume_status"] != "online" or row["scan_status"] != "ok":
+                    stats["failed"] += 1
+                    continue
+                source = self.image_file(iid)
+                source_sha = fingerprints.sha256_file(source)
+                cached = conn.execute(
+                    "SELECT 1 FROM image_ocr WHERE image_id=? AND engine='tesseract' "
+                    "AND engine_version=? AND language=? AND source_sha256=? "
+                    "AND stale=0 AND status='completed' LIMIT 1",
+                    (iid, info["version"], languages, source_sha),
+                ).fetchone()
+                if cached:
+                    stats["unchanged"] += 1
+                    continue
+
+                try:
+                    result = ocr.recognize_image(
+                        source, executable=info["executable"], languages=languages,
+                        timeout_seconds=self.cfg.ocr_timeout_seconds,
+                    )
+                except Exception as exc:
+                    if not fingerprints.verify_source_hash(source, source_sha):
+                        with self.db.tx() as tx:
+                            repo.mark_analyses_stale(tx, iid)
+                            repo.delete_fingerprints(tx, iid)
+                            tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (iid,))
+                            tx.execute(
+                                "DELETE FROM duplicate_groups WHERE id NOT IN "
+                                "(SELECT group_id FROM duplicate_members "
+                                "GROUP BY group_id HAVING COUNT(*) >= 2)"
+                            )
+                        stats["stale"] += 1
+                    else:
+                        with self.db.tx() as tx:
+                            tx.execute(
+                                "DELETE FROM image_ocr WHERE image_id=? AND engine='tesseract' "
+                                "AND engine_version=? AND language=?",
+                                (iid, info["version"], languages),
+                            )
+                            tx.execute(
+                                "INSERT INTO image_ocr "
+                                "(id,image_id,engine,engine_version,language,text_content,"
+                                "confidence,source_sha256,status,error,stale) "
+                                "VALUES (?,?,?,?,?,'',NULL,?,'failed',?,0)",
+                                (uuid.uuid4().hex, iid, "tesseract", info["version"],
+                                 languages, source_sha, f"{type(exc).__name__}: {exc}"[:2000]),
+                            )
+                        stats["failed"] += 1
+                    log.warning("OCR failed for image %s: %s", iid, exc)
+                    continue
+
+                if not fingerprints.verify_source_hash(source, source_sha):
+                    with self.db.tx() as tx:
+                        repo.mark_analyses_stale(tx, iid)
+                        repo.delete_fingerprints(tx, iid)
+                        tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (iid,))
+                        tx.execute(
+                            "DELETE FROM duplicate_groups WHERE id NOT IN "
+                            "(SELECT group_id FROM duplicate_members "
+                            "GROUP BY group_id HAVING COUNT(*) >= 2)"
+                        )
+                    stats["stale"] += 1
+                    continue
+
+                with self.db.tx() as tx:
+                    tx.execute(
+                        "DELETE FROM image_ocr WHERE image_id=? AND engine='tesseract' "
+                        "AND engine_version=? AND language=?",
+                        (iid, info["version"], languages),
+                    )
+                    tx.execute(
+                        "INSERT INTO image_ocr "
+                        "(id,image_id,engine,engine_version,language,text_content,"
+                        "confidence,source_sha256,status,error,stale) "
+                        "VALUES (?,?,?,?,?,?,?,?, 'completed',NULL,0)",
+                        (uuid.uuid4().hex, iid, "tesseract", info["version"],
+                         languages, result.text, result.confidence, source_sha),
+                    )
+                stats["processed"] += 1
+                stats["characters"] += len(result.text)
+            except Exception as exc:
+                stats["failed"] += 1
+                log.warning("OCR processing failed for image %s: %s", iid, exc)
+            finally:
+                ctx.progress(
+                    index / max(1, len(image_ids)),
+                    f"OCR: {index}/{len(image_ids)}; готово {stats['processed']}; "
+                    f"без изменений {stats['unchanged']}; ошибок {stats['failed']}",
+                )
+        return stats
+
+    def search_ocr(self, query: str, limit: int = 100):
+        import re
+        tokens = re.findall(r"[\w]+", query or "", flags=re.UNICODE)
+        if not tokens:
+            return {"total": 0, "items": []}
+        match = " AND ".join('"' + token.replace('"', '""') + '"' for token in tokens[:12])
+        rows = self.db.conn().execute(
+            "SELECT o.id AS ocr_id,o.image_id,o.text_content,o.confidence,o.engine,"
+            "o.engine_version,o.language,o.source_sha256,i.filename,i.relative_path,"
+            "v.status AS volume_status FROM image_ocr_fts f "
+            "JOIN image_ocr o ON o.id=f.ocr_id "
+            "JOIN images i ON i.id=o.image_id "
+            "JOIN volumes v ON v.id=i.volume_id "
+            "WHERE image_ocr_fts MATCH ? AND o.status='completed' AND o.stale=0 "
+            "ORDER BY rank LIMIT ?",
+            (match, min(200, max(1, int(limit)))),
+        ).fetchall()
+        items, stale_ids = [], set()
+        for row in rows:
+            item = dict(row)
+            if row["volume_status"] == "online":
+                try:
+                    source = self.image_file(row["image_id"])
+                    if not fingerprints.verify_source_hash(source, row["source_sha256"] or ""):
+                        stale_ids.add(row["image_id"])
+                        continue
+                    item["source_verified"] = True
+                except (OSError, ServiceError):
+                    continue
+            else:
+                item["source_verified"] = False
+            item.pop("source_sha256", None)
+            item.pop("volume_status", None)
+            items.append(item)
+        if stale_ids:
+            with self.db.tx() as tx:
+                for iid in sorted(stale_ids):
+                    repo.mark_analyses_stale(tx, iid)
+                    repo.delete_fingerprints(tx, iid)
+                    tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (iid,))
+                tx.execute(
+                    "DELETE FROM duplicate_groups WHERE id NOT IN "
+                    "(SELECT group_id FROM duplicate_members "
+                    "GROUP BY group_id HAVING COUNT(*) >= 2)"
+                )
+        return {"total": len(items), "items": items}
+
+    def export_ocr_text(self, image_ids: list[str]) -> str:
+        ids = list(dict.fromkeys(str(i) for i in image_ids if i))[:500]
+        if not ids:
+            raise ServiceError("bad_request", "select at least one image for OCR export")
+        conn = self.db.conn()
+        blocks, stale_ids = [], set()
+        for iid in ids:
+            row = repo.get_image(conn, iid)
+            if not row:
+                continue
+            result = conn.execute(
+                "SELECT engine,engine_version,language,text_content,source_sha256 "
+                "FROM image_ocr WHERE image_id=? AND status='completed' AND stale=0 "
+                "ORDER BY created_at DESC LIMIT 1", (iid,)
+            ).fetchone()
+            if not result:
+                continue
+            verified = False
+            if row["volume_status"] == "online":
+                try:
+                    source = self.image_file(iid)
+                    if not fingerprints.verify_source_hash(source, result["source_sha256"] or ""):
+                        stale_ids.add(iid)
+                        continue
+                    verified = True
+                except (OSError, ServiceError):
+                    continue
+            marker = "verified" if verified else "offline-cache-unverified"
+            blocks.append(
+                f"===== {row['filename']} =====\n"
+                f"Path: {row['relative_path']}\n"
+                f"OCR: {result['engine']} {result['engine_version'] or ''} "
+                f"[{result['language'] or 'unspecified'}; {marker}]\n\n"
+                f"{result['text_content']}\n"
+            )
+        if stale_ids:
+            with self.db.tx() as tx:
+                for iid in sorted(stale_ids):
+                    repo.mark_analyses_stale(tx, iid)
+                    repo.delete_fingerprints(tx, iid)
+                    tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (iid,))
+                tx.execute(
+                    "DELETE FROM duplicate_groups WHERE id NOT IN "
+                    "(SELECT group_id FROM duplicate_members "
+                    "GROUP BY group_id HAVING COUNT(*) >= 2)"
+                )
+        return "\n".join(blocks)
+
+    def request_embedding_images(self, image_ids: list[str]) -> str:
+        ids = list(dict.fromkeys(str(i) for i in image_ids if i))
+        if not ids:
+            raise ServiceError("bad_request", "select at least one image for embeddings")
+        if len(ids) > 500:
+            raise ServiceError("bad_request", "embedding selection is limited to 500 images per job")
+        for iid in ids:
+            row = repo.get_image(self.db.conn(), iid)
+            if not row:
+                raise ServiceError("not_found", f"image not found: {iid}")
+            if row["volume_status"] != "online":
+                raise ServiceError("offline", f"image volume is offline: {iid}")
+            if row["scan_status"] != "ok":
+                raise ServiceError("bad_request", f"image is not readable in catalog: {iid}")
+        return repo.create_job(
+            self.db.conn(), "embedding_images", {"image_ids": ids}, priority=5,
+        )
+
+    def request_embedding_root(self, root_id: str) -> str:
+        conn = self.db.conn()
+        root = repo.get_root(conn, root_id)
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        volume = repo.get_volume(conn, root["volume_id"])
+        if not volume or volume["status"] != "online":
+            raise ServiceError("offline", "volume is offline")
+        active = conn.execute(
+            "SELECT 1 FROM jobs WHERE kind='embedding_root' "
+            "AND status IN ('pending','running') "
+            "AND json_extract(payload_json,'$.root_id')=? LIMIT 1", (root_id,)
+        ).fetchone()
+        if active:
+            raise ServiceError("conflict", "embeddings already queued or running for this root")
+        return repo.create_job(
+            conn, "embedding_root", {"root_id": root_id}, priority=5,
+        )
+
+    def run_embedding_images(self, payload, ctx):
+        import numpy as np
+
+        conn = self.db.conn()
+        client = embeddings.EmbeddingClient(self.cfg)
+        if "root_id" in payload:
+            root = repo.get_root(conn, payload["root_id"])
+            if not root:
+                raise ServiceError("not_found", "root not found")
+            volume = repo.get_volume(conn, root["volume_id"])
+            if not volume or volume["status"] != "online":
+                raise ServiceError("offline", "volume went offline")
+            prefix = path_key(root["relative_path"].strip("/"))
+            rows = conn.execute(
+                "SELECT id, relative_path FROM images "
+                "WHERE volume_id=? AND scan_status='ok' ORDER BY relative_path",
+                (volume["id"],),
+            ).fetchall()
+            image_ids = [
+                row["id"] for row in rows
+                if not prefix or path_key(row["relative_path"]) == prefix
+                or path_key(row["relative_path"]).startswith(prefix + "/")
+            ]
+        else:
+            image_ids = list(dict.fromkeys(payload.get("image_ids") or []))
+
+        model_id = self.cfg.embedding_model_id
+        revision = self.cfg.embedding_model_revision
+        dimension = int(self.cfg.embedding_dimension)
+        stats = {"total": len(image_ids), "processed": 0, "unchanged": 0,
+                 "stale": 0, "failed": 0}
+        for index, iid in enumerate(image_ids, 1):
+            ctx.checkpoint()
+            try:
+                row = repo.get_image(conn, iid)
+                if not row or row["volume_status"] != "online" or row["scan_status"] != "ok":
+                    stats["failed"] += 1
+                    continue
+                source = self.image_file(iid)
+                source_sha = fingerprints.sha256_file(source)
+                cached = conn.execute(
+                    "SELECT 1 FROM image_embeddings WHERE image_id=? AND model_id=? "
+                    "AND model_revision=? AND vector_dim=? AND preprocess_version=? "
+                    "AND prompt_version=? AND source_sha256=? AND stale=0 LIMIT 1",
+                    (iid, model_id, revision, dimension,
+                     embeddings.IMAGE_PREPROCESS_VERSION,
+                     embeddings.IMAGE_PROMPT_VERSION, source_sha),
+                ).fetchone()
+                if cached:
+                    stats["unchanged"] += 1
+                    continue
+
+                try:
+                    vector = client.embed_image(source)
+                except embeddings.EmbeddingProtocolError as exc:
+                    # A server/protocol failure affects every image; fail the job
+                    # immediately instead of repeating a long timeout per file.
+                    raise ServiceError("unavailable", str(exc)) from exc
+                except Exception as exc:
+                    stats["failed"] += 1
+                    log.warning("Embedding failed for image %s: %s", iid, exc)
+                    continue
+
+                if not fingerprints.verify_source_hash(source, source_sha):
+                    with self.db.tx() as tx:
+                        repo.mark_analyses_stale(tx, iid)
+                        repo.delete_fingerprints(tx, iid)
+                        tx.execute("DELETE FROM duplicate_members WHERE image_id=?", (iid,))
+                        tx.execute(
+                            "DELETE FROM duplicate_groups WHERE id NOT IN "
+                            "(SELECT group_id FROM duplicate_members "
+                            "GROUP BY group_id HAVING COUNT(*) >= 2)"
+                        )
+                    stats["stale"] += 1
+                    continue
+
+                vector_data = np.asarray(vector, dtype="<f4").tobytes(order="C")
+                with self.db.tx() as tx:
+                    tx.execute(
+                        "INSERT INTO image_embeddings "
+                        "(id,image_id,model_id,model_revision,backend,vector_dim,"
+                        "vector_dtype,vector_data,normalized,preprocess_version,"
+                        "prompt_version,source_sha256,stale) "
+                        "VALUES (?,?,?,?,?,?, 'float32', ?,1,?,?,?,0) "
+                        "ON CONFLICT(image_id,model_id,model_revision,"
+                        "preprocess_version,prompt_version) DO UPDATE SET "
+                        "backend=excluded.backend,vector_dim=excluded.vector_dim,"
+                        "vector_dtype=excluded.vector_dtype,vector_data=excluded.vector_data,"
+                        "normalized=1,source_sha256=excluded.source_sha256,"
+                        "stale=0,created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+                        (uuid.uuid4().hex, iid, model_id, revision,
+                         self.cfg.embedding_backend, dimension, vector_data,
+                         embeddings.IMAGE_PREPROCESS_VERSION,
+                         embeddings.IMAGE_PROMPT_VERSION, source_sha),
+                    )
+                stats["processed"] += 1
+            except ServiceError as exc:
+                if exc.code == "unavailable":
+                    raise
+                stats["failed"] += 1
+                log.warning("Embedding processing failed for image %s: %s", iid, exc)
+            except Exception as exc:
+                stats["failed"] += 1
+                log.warning("Embedding processing failed for image %s: %s", iid, exc)
+            finally:
+                ctx.progress(
+                    index / max(1, len(image_ids)),
+                    f"Эмбеддинги: {index}/{len(image_ids)}; готово {stats['processed']}; "
+                    f"без изменений {stats['unchanged']}; ошибок {stats['failed']}",
+                )
+        return stats
+
+    def search_semantic(self, query: str, limit: int = 100):
+        if not (query or "").strip():
+            raise ServiceError("bad_request", "semantic search query must not be empty")
+        try:
+            client = embeddings.EmbeddingClient(self.cfg)
+            query_vector = client.embed_query(query)
+        except (ValueError, embeddings.EmbeddingProtocolError) as exc:
+            raise ServiceError("unavailable", str(exc)) from exc
+
+        result = self._search_embedding_vector(query_vector, limit=limit)
+        result["query"] = query
+        return result
+
+    def _search_embedding_vector(self, query_vector, limit=24, exclude_image_id=None):
+        import numpy as np
+
+        limit = min(200, max(1, int(limit)))
+        query_vector = np.asarray(query_vector, dtype=np.float32)
+        if query_vector.ndim != 1 or query_vector.size != int(self.cfg.embedding_dimension):
+            raise ServiceError("bad_request", "image embedding has an unexpected dimension")
+        if not np.isfinite(query_vector).all():
+            raise ServiceError("bad_request", "image embedding contains non-finite values")
+        query_norm = float(np.linalg.norm(query_vector))
+        if not np.isfinite(query_norm) or query_norm <= 1e-12:
+            raise ServiceError("bad_request", "image embedding has an invalid norm")
+        query_vector = query_vector / query_norm
+
+        # Stream vector batches from SQLite. Original files are checked only
+        # for the best candidates, never during the full-catalog ranking pass.
+        cursor = self.db.conn().execute(
+            "SELECT e.image_id,e.vector_data,e.vector_dtype,e.source_sha256,"
+            "i.filename,i.relative_path,v.anchor,v.status AS volume_status "
+            "FROM image_embeddings e JOIN images i ON i.id=e.image_id "
+            "JOIN volumes v ON v.id=i.volume_id "
+            "WHERE e.model_id=? AND e.model_revision=? AND e.vector_dim=? "
+            "AND e.preprocess_version=? AND e.prompt_version=? AND e.stale=0 "
+            "AND i.scan_status='ok' ORDER BY e.image_id",
+            (self.cfg.embedding_model_id, self.cfg.embedding_model_revision,
+             int(self.cfg.embedding_dimension), embeddings.IMAGE_PREPROCESS_VERSION,
+             embeddings.IMAGE_PROMPT_VERSION),
+        )
+        dimension = query_vector.size
+        candidate_count = 0
+        keep = min(800, max(limit, limit * 4))
+        best_scores = np.empty(0, dtype=np.float32)
+        best_rows = []
+        stale_ids = set()
+
+        while True:
+            batch = cursor.fetchmany(2048)
+            if not batch:
+                break
+            vectors, records = [], []
+            for row in batch:
+                if row["image_id"] == exclude_image_id:
+                    continue
+                if row["vector_dtype"] == "float32":
+                    dtype = "<f4"
+                elif row["vector_dtype"] == "float16":
+                    dtype = "<f2"
+                else:
+                    log.warning("Ignoring unsupported embedding dtype for image %s", row["image_id"])
+                    continue
+                try:
+                    vector = np.frombuffer(row["vector_data"], dtype=dtype)
+                    if vector.size != dimension:
+                        continue
+                    # Promote float16 before any reduction: its accumulator is
+                    # not precise enough for a 768-dimensional L2 norm.
+                    vectors.append(vector.astype(np.float32, copy=False))
+                    records.append(row)
+                except (TypeError, ValueError):
+                    log.warning("Ignoring invalid embedding row for image %s", row["image_id"])
+            if not vectors:
+                continue
+
+            matrix = np.vstack(vectors)
+            norms = np.linalg.norm(matrix, axis=1)
+            valid = np.isfinite(matrix).all(axis=1) & np.isfinite(norms) & (norms > 1e-12)
+            if not valid.all():
+                log.warning("Ignoring %d invalid embedding vector(s)", int((~valid).sum()))
+                matrix = matrix[valid]
+                norms = norms[valid]
+                records = [row for row, keep_row in zip(records, valid) if keep_row]
+            if not records:
+                continue
+            matrix /= norms[:, None]
+            scores = matrix @ query_vector
+            candidate_count += len(records)
+            take = min(keep, len(scores))
+            batch_ids = np.asarray([row["image_id"] for row in records])
+            indices = np.lexsort((batch_ids, -scores))[:take]
+            merged_scores = np.concatenate((best_scores, scores[indices]))
+            merged_rows = best_rows + [records[int(index)] for index in indices]
+            take = min(keep, len(merged_scores))
+            merged_ids = np.asarray([row["image_id"] for row in merged_rows])
+            chosen = np.lexsort((merged_ids, -merged_scores))[:take]
+            best_scores = merged_scores[chosen]
+            best_rows = [merged_rows[int(index)] for index in chosen]
+
+        best_ids = np.asarray([row["image_id"] for row in best_rows])
+        order = np.lexsort((best_ids, -best_scores))
+        items = []
+        sources_checked = 0
+        for index in order:
+            row = best_rows[int(index)]
+            verified = False
+            if row["volume_status"] == "online":
+                sources_checked += 1
+                try:
+                    source = safe_join(Path(row["anchor"]), row["relative_path"])
+                    if not source.is_file():
+                        # An unavailable source is not evidence that its bytes
+                        # changed. Skip it for this request, but preserve all
+                        # content-derived data (OCR, confirmations, embeddings).
+                        continue
+                    if not fingerprints.verify_source_hash(source, row["source_sha256"]):
+                        stale_ids.add(row["image_id"])
+                        continue
+                    verified = True
+                except (OSError, ServiceError):
+                    continue
+            items.append({
+                "image_id": row["image_id"], "filename": row["filename"],
+                "relative_path": row["relative_path"],
+                "score": float(best_scores[int(index)]),
+                "source_verified": verified,
+            })
+            if len(items) >= limit:
+                break
+
+        if stale_ids:
+            # Search is observational: invalidate derived analyses, but leave
+            # fingerprints and duplicate membership for the fingerprint job
+            # to reconcile. A file may be changing while it is being hashed.
+            with self.db.tx() as tx:
+                for iid in sorted(stale_ids):
+                    repo.mark_analyses_stale(tx, iid)
+
+        candidate_window = len(best_rows)
+        candidate_window_exhausted = (
+            len(items) < limit
+            and candidate_window == keep
+            and candidate_count > candidate_window
+        )
+        return {
+            "total": len(items),
+            "candidate_vectors": candidate_count,
+            "candidate_window": candidate_window,
+            "sources_checked": sources_checked,
+            "verification_window_exhausted": candidate_window_exhausted,
+            "items": items,
+        }
+
+    def search_similar_image(self, image_id: str, limit: int = 24):
+        import numpy as np
+
+        row = repo.get_image(self.db.conn(), image_id)
+        if not row:
+            raise ServiceError("not_found", "image not found")
+        if row["volume_status"] != "online" or row["scan_status"] != "ok":
+            raise ServiceError("offline", "source image is not currently accessible")
+        source = self.image_file(image_id)
+        source_sha = fingerprints.sha256_file(source)
+        cached = self.db.conn().execute(
+            "SELECT vector_data,vector_dtype,vector_dim,source_sha256 FROM image_embeddings "
+            "WHERE image_id=? AND model_id=? AND model_revision=? AND vector_dim=? "
+            "AND preprocess_version=? AND prompt_version=? AND stale=0 LIMIT 1",
+            (image_id, self.cfg.embedding_model_id, self.cfg.embedding_model_revision,
+             int(self.cfg.embedding_dimension), embeddings.IMAGE_PREPROCESS_VERSION,
+             embeddings.IMAGE_PROMPT_VERSION),
+        ).fetchone()
+        if not cached or cached["source_sha256"] != source_sha:
+            if cached:
+                with self.db.tx() as tx:
+                    repo.mark_analyses_stale(tx, image_id)
+            raise ServiceError(
+                "conflict",
+                "This image has no current embedding. Run its embedding job, then retry."
+            )
+        dtype = "<f4" if cached["vector_dtype"] == "float32" else "<f2"
+        vector = np.frombuffer(cached["vector_data"], dtype=dtype).astype(np.float32)
+        if vector.size != int(self.cfg.embedding_dimension) or not np.isfinite(vector).all():
+            raise ServiceError("conflict", "Stored image embedding is invalid; re-embed this image.")
+        result = self._search_embedding_vector(
+            vector, limit=limit, exclude_image_id=image_id
+        )
+        if not fingerprints.verify_source_hash(source, source_sha):
+            with self.db.tx() as tx:
+                repo.mark_analyses_stale(tx, image_id)
+            raise ServiceError("conflict", "Source image changed during similarity search; re-embed it.")
+        result["query_image_id"] = image_id
+        result["query_source"] = "catalog"
+        return result
+
+    def search_similar_image_bytes(self, image_data: bytes, limit: int = 24):
+        try:
+            client = embeddings.EmbeddingClient(self.cfg)
+            vector = client.embed_image_bytes(image_data)
+        except embeddings.EmbeddingProtocolError as exc:
+            raise ServiceError("unavailable", str(exc)) from exc
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise ServiceError("bad_request", f"Unsupported or invalid image: {exc}") from exc
+        result = self._search_embedding_vector(vector, limit=limit)
+        result["query_source"] = "upload"
+        return result
+
+    def embedding_status(self):
+        try:
+            client = embeddings.EmbeddingClient(self.cfg)
+            vector = client.embed_query("ImageVault local embedding connection test")
+            return {"available": True, "model": self.cfg.embedding_model_id,
+                    "revision": self.cfg.embedding_model_revision,
+                    "dimension": int(vector.size), "backend": self.cfg.embedding_backend}
+        except (ValueError, embeddings.EmbeddingProtocolError) as exc:
+            return {"available": False, "error": str(exc),
+                    "model": self.cfg.embedding_model_id,
+                    "revision": self.cfg.embedding_model_revision}
+
+    def duplicate_candidates(
+        self, phash_threshold=8, dhash_threshold=12, max_aspect_ratio_delta=0.15
+    ):
+        rows = self.db.conn().execute(
+            "SELECT f.image_id, f.sha256, f.pixel_hash, f.pixel_width, "
+            "f.pixel_height, f.pixel_mode, f.phash, f.dhash, f.algo_version, "
+            "i.relative_path, v.anchor AS volume_anchor "
+            "FROM fingerprints f JOIN images i ON i.id=f.image_id "
+            "JOIN volumes v ON v.id=i.volume_id "
+            "WHERE i.scan_status='ok' AND v.status='online' "
+            "ORDER BY f.image_id"
+        ).fetchall()
+        records = [dict(row) for row in rows]
+        exact = duplicate_finder.exact_duplicate_pairs(records, max_pairs=2001)
+        exact_truncated = len(exact) > 2000
+        visual = duplicate_finder.visual_candidate_pairs(
+            records,
+            phash_threshold=phash_threshold,
+            dhash_threshold=dhash_threshold,
+            max_aspect_ratio_delta=max_aspect_ratio_delta,
+            max_pairs=2001,
+        )
+        visual_truncated = len(visual) > 2000
+
+        # A cached fingerprint is not evidence that the file is still
+        # unchanged. Re-hash every image participating in a candidate before
+        # returning a hit. The probe is read-only: it resolves the path with
+        # safe_join instead of image_file(), which would otherwise write
+        # scan_status='missing' into the catalogue when the file vanished.
+        # A vanished file or a hash mismatch only marks the image stale in
+        # this response; the scan, fingerprint and confirmation jobs own the
+        # persistent cleanup.
+        by_id = {row["image_id"]: row for row in records}
+        freshness = {}
+        stale_ids = set()
+        for pair in [*exact, *visual]:
+            for iid in (pair.left_id, pair.right_id):
+                if iid in freshness:
+                    continue
+                try:
+                    source = safe_join(
+                        Path(by_id[iid]["volume_anchor"]), by_id[iid]["relative_path"]
+                    )
+                    fresh = source.is_file() and fingerprints.verify_source_hash(
+                        source, by_id[iid]["sha256"] or ""
+                    )
+                except (OSError, ServiceError):
+                    fresh = False
+                freshness[iid] = fresh
+                if not fresh:
+                    stale_ids.add(iid)
+
+        # GET is read-only. Stale fingerprints are excluded from this
+        # response, but they are removed only by the mutating operations that
+        # own them: the scan job, the fingerprint job and the duplicate
+        # confirmation job all mark analyses stale and drop the fingerprint
+        # and membership rows. Repeated reads therefore cannot race a
+        # background job or partially clean the catalogue.
+
+        exact = [
+            pair for pair in exact
+            if freshness.get(pair.left_id, False)
+            and freshness.get(pair.right_id, False)
+        ]
+        visual = [
+            pair for pair in visual
+            if freshness.get(pair.left_id, False)
+            and freshness.get(pair.right_id, False)
+        ]
+        fingerprint_by_id = {row["image_id"]: row for row in records}
+        visual_payload = []
+        for pair in visual[:2000]:
+            left_fp, right_fp = fingerprint_by_id[pair.left_id], fingerprint_by_id[pair.right_id]
+            confirmation = self.db.conn().execute(
+                "SELECT outcome,method,confidence,overlap_fraction,reason,checked_at "
+                "FROM duplicate_confirmations WHERE left_image_id=? AND right_image_id=? "
+                "AND stale=0 AND algorithm_version=? AND left_sha256=? AND right_sha256=?",
+                (pair.left_id, pair.right_id, duplicate_confirmation.CONFIRMATION_VERSION,
+                 left_fp["sha256"], right_fp["sha256"]),
+            ).fetchone()
+            visual_payload.append({
+                "left_id": pair.left_id, "right_id": pair.right_id,
+                "phash_distance": pair.phash_distance,
+                "dhash_distance": pair.dhash_distance,
+                "aspect_ratio_delta": pair.aspect_ratio_delta,
+                "confirmed": bool(confirmation and confirmation["outcome"] == "confirmed"),
+                "confirmation": dict(confirmation) if confirmation else None,
+            })
+        return {
+            "indexed_images": len(records) - len(stale_ids),
+            "stale_images": sorted(stale_ids),
+            "exact_pairs": [
+                {"left_id": p.left_id, "right_id": p.right_id, "kind": p.kind}
+                for p in exact[:2000]
+            ],
+            "visual_candidates": visual_payload,
+            "exact_truncated": exact_truncated,
+            "visual_truncated": visual_truncated,
+        }
     def list_images(self, **kw): return repo.list_images(self.db.conn(), **kw)
 
     def get_image(self, iid):

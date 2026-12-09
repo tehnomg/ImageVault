@@ -6,4 +6,4 @@ class ServiceError(Exception):
         self.message = message
 
 HTTP_CODES = {"bad_request": 400, "forbidden": 403, "not_found": 404,
-              "offline": 409, "conflict": 409}
+              "offline": 409, "conflict": 409, "unavailable": 503}

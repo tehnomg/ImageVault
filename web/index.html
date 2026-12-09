@@ -26,6 +26,27 @@
   <div id="volumes-list"></div>
 </section>
 <section id="tab-gallery" hidden>
+  <div class="panel semantic-search">
+    <label for="semantic-q"><b>Семантический поиск</b></label>
+    <input id="semantic-q" type="search" placeholder="Например: недостроенное многоэтажное здание" size="42">
+    <select id="semantic-limit" aria-label="Количество результатов">
+      <option value="10">10 результатов</option>
+      <option value="20">20 результатов</option>
+      <option value="50">50 результатов</option>
+    </select>
+    <button id="semantic-search">Найти</button>
+    <label for="image-query-file">Поиск по изображению</label>
+    <input id="image-query-file" type="file" accept="image/*">
+    <button id="image-query-search" type="button">Найти похожие</button>
+    <button id="semantic-clear" type="button">Очистить</button>
+    <span class="search-separator"></span>
+    <label for="ocr-q"><b>Поиск по OCR</b></label>
+    <input id="ocr-q" type="search" placeholder="Текст на изображении…" size="28">
+    <button id="ocr-search">Искать текст</button>
+    <button id="search-export" type="button" disabled>Export JSON</button>
+    <span id="semantic-status" class="muted" aria-live="polite"></span>
+  </div>
+  <div id="semantic-results" hidden aria-live="polite"></div>
   <div class="panel controls">
     <select id="f-volume"><option value="">выберите носитель</option></select>
     <div class="mode-switch" aria-label="Режим просмотра">
@@ -72,7 +93,7 @@
 <div id="viewer" hidden>
   <div id="viewer-img-wrap"><img id="viewer-img" alt=""><div id="viewer-loading" class="viewer-message">Загрузка оригинала…</div><div id="viewer-error" class="viewer-message err" hidden></div></div>
   <aside id="viewer-info">
-    <div class="viewer-toolbar"><span id="viewer-counter" class="muted">— / —</span><button id="viewer-open-folder" type="button">Открыть папку</button><button id="viewer-close">Закрыть (Esc)</button></div>
+    <div class="viewer-toolbar"><span id="viewer-counter" class="muted">— / —</span><button id="viewer-similar" type="button">Найти похожие</button><button id="viewer-open-folder" type="button">Открыть папку</button><button id="viewer-close">Закрыть (Esc)</button></div>
     <div id="viewer-meta"></div>
   </aside>
   <button id="viewer-prev" class="vnav">‹</button>

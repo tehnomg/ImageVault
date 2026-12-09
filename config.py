@@ -17,6 +17,15 @@ class Config:
     skip_hidden: bool = True
     extra_exclude_dirs: list = field(default_factory=list)
     auth_token: str | None = None
+    tesseract_cmd: str | None = None
+    ocr_languages: str = "rus+eng"
+    ocr_timeout_seconds: int = 180
+    embedding_api_base: str = "http://127.0.0.1:8791"
+    embedding_model_id: str = "embeddinggemma-2"
+    embedding_model_revision: str = "embeddinggemma-2"
+    embedding_backend: str = "llama.cpp-b12864"
+    embedding_dimension: int = 768
+    embedding_timeout_seconds: int = 120
 
     @property
     def db_path(self) -> Path: return self.data_dir / "imagevault.db"
