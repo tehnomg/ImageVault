@@ -59,6 +59,9 @@ def test_candidate_search_rejects_stale_source_hashes(tmp_path):
     refreshed = service.duplicate_candidates()
     assert refreshed["visual_candidates"] == []
     assert ids[1] in refreshed["stale_images"]
+    # The GET candidate search only detects staleness: the stale fingerprint
+    # row survives the read and is cleaned up later by the scan, fingerprint
+    # or duplicate-confirmation job, never by the read itself.
     assert conn.execute(
         "SELECT COUNT(*) FROM fingerprints WHERE image_id=?", (ids[1],)
-    ).fetchone()[0] == 0
+    ).fetchone()[0] == 1

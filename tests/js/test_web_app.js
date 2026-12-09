@@ -1,0 +1,466 @@
+"use strict";
+// Headless regression checks for web/app.js (run: node tests/js/test_web_app.js).
+//
+// Covers the defects fixed on integration/search-stack:
+//  A. viewer counter/arrows follow the list the viewer was opened on
+//     (gallery pages vs search lists of different lengths), gallery
+//     cross-page paging preserved, search lists never page;
+//  B. «Открыть папку» resolves V.items[V.idx], falls back to the catalogue
+//     meta for simplified search payloads, picks the most specific
+//     registered root and reports a clear error when fields are missing;
+//  D. concurrent semantic / OCR / by-image searches keep independent state:
+//     stale responses never overwrite newer results and no button stays
+//     locked.
+
+const vm = require("vm");
+const fs = require("fs");
+const path = require("path");
+const assert = require("assert");
+
+const APP_PATH = path.join(__dirname, "..", "..", "web", "app.js");
+const source = fs.readFileSync(APP_PATH, "utf8");
+
+// ---------- DOM stubs ----------
+
+function makeEl(name) {
+  const target = {
+    __name: name,
+    id: "",
+    value: "",
+    checked: false,
+    textContent: "",
+    innerHTML: "",
+    hidden: false,
+    disabled: false,
+    files: [],
+    dataset: {},
+    style: {},
+    children: [],
+    classList: {
+      _set: new Set(),
+      add(c) { this._set.add(c); },
+      remove(c) { this._set.delete(c); },
+      toggle(c, force) {
+        const on = force === undefined ? !this._set.has(c) : !!force;
+        if (on) this._set.add(c); else this._set.delete(c);
+        return on;
+      },
+      contains(c) { return this._set.has(c); },
+    },
+    onclick: null, onsubmit: null, onchange: null, onkeydown: null,
+    onload: null, onerror: null,
+    addEventListener() {},
+    appendChild(child) { this.children.push(child); return child; },
+    removeChild(child) { return child; },
+    remove() {},
+    click() {},
+    setAttribute() {}, removeAttribute() {}, focus() {}, scrollIntoView() {},
+    querySelector(sel) { return elFor(name + " " + sel); },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return new Proxy(target, {
+    get(t, p) {
+      if (p in t) return t[p];
+      if (typeof p === "symbol") return undefined;
+      t[p] = makeEl(name + "." + String(p));
+      return t[p];
+    },
+    set(t, p, v) { t[p] = v; return true; },
+  });
+}
+
+const elements = new Map();
+function elFor(sel) {
+  if (!elements.has(sel)) elements.set(sel, makeEl(sel));
+  return elements.get(sel);
+}
+const $ = elFor;
+
+const documentStub = {
+  querySelector: sel => elFor(sel),
+  querySelectorAll: () => [],
+  createElement: tag => makeEl("created:" + tag),
+  addEventListener() {},
+  body: makeEl("body"),
+};
+
+const defaultResponses = url =>
+  String(url).startsWith("/api/auth/status")
+    ? { auth_required: false, authenticated: true }
+    : { items: [], total: 0 };
+
+const context = vm.createContext({
+  document: documentStub,
+  window: { addEventListener() {} },
+  fetch: async url => ({
+    ok: true, status: 200, statusText: "OK",
+    json: async () => defaultResponses(url),
+  }),
+  setInterval: () => 0,
+  clearInterval: () => {},
+  alert: () => {},
+  console,
+  URLSearchParams,
+  Intl,
+  Blob: class Blob {},
+  URL: { createObjectURL: () => "blob:stub", revokeObjectURL() {} },
+});
+
+vm.runInContext(source, context, { filename: "web/app.js" });
+
+const run = code => vm.runInContext(code, context);
+const tick = () => new Promise(resolve => setImmediate(resolve));
+process.on("unhandledRejection", err =>
+  console.error("UNHANDLED REJECTION:", (err && err.stack) || err));
+
+// ---------- checks ----------
+
+async function main() {
+  // Let the bootstrap (auth status + loadVolumes) settle.
+  await tick(); await tick(); await tick();
+
+  const V = run("V");
+  const G = run("G");
+  const realLoadImages = context.loadImages;
+
+  // ---------- A. viewer navigation follows the opened list ----------
+
+  const galleryItems = Array.from({ length: 10 }, (_, i) => ({
+    id: "g" + i, filename: "g" + i + ".png",
+    relative_path: "gallery/g" + i + ".png", volume_id: "v1",
+    scan_status: "ok", volume_status: "online",
+  }));
+  G.items = galleryItems; G.total = 100; G.pageSize = 10; G.page = 3;
+  V.items = galleryItems; V.gallery = true;
+
+  V.idx = 4;
+  context.updateViewerNav();
+  assert.strictEqual($("#viewer-counter").textContent, "25 / 100",
+    "gallery counter uses the absolute position across pages");
+  assert.strictEqual($("#viewer-prev").disabled, false);
+  assert.strictEqual($("#viewer-next").disabled, false);
+
+  V.idx = 0;
+  context.updateViewerNav();
+  assert.strictEqual($("#viewer-counter").textContent, "21 / 100");
+  assert.strictEqual($("#viewer-prev").disabled, false,
+    "prev enabled mid-gallery");
+
+  G.page = 1; V.idx = 0;
+  context.updateViewerNav();
+  assert.strictEqual($("#viewer-counter").textContent, "1 / 100");
+  assert.strictEqual($("#viewer-prev").disabled, true,
+    "prev disabled at the first position of the gallery");
+
+  G.page = 10; V.idx = 9;
+  context.updateViewerNav();
+  assert.strictEqual($("#viewer-counter").textContent, "100 / 100");
+  assert.strictEqual($("#viewer-next").disabled, true,
+    "next disabled at the last position of the gallery");
+
+  // Search list of 3: the counter must use the list length, not G.total.
+  const search3 = [{ id: "s0" }, { id: "s1" }, { id: "s2" }];
+  V.items = search3; V.gallery = false; V.idx = 0;
+  context.updateViewerNav();
+  assert.strictEqual($("#viewer-counter").textContent, "1 / 3");
+  assert.strictEqual($("#viewer-prev").disabled, true);
+  assert.strictEqual($("#viewer-next").disabled, false);
+  V.idx = 2;
+  context.updateViewerNav();
+  assert.strictEqual($("#viewer-counter").textContent, "3 / 3");
+  assert.strictEqual($("#viewer-next").disabled, true);
+
+  // Single-item and empty search lists.
+  V.items = [{ id: "s0" }]; V.idx = 0;
+  context.updateViewerNav();
+  assert.strictEqual($("#viewer-counter").textContent, "1 / 1");
+  assert.strictEqual($("#viewer-prev").disabled, true);
+  assert.strictEqual($("#viewer-next").disabled, true);
+
+  V.items = [];
+  context.updateViewerNav();
+  assert.strictEqual($("#viewer-counter").textContent, "0 / 0");
+  assert.strictEqual($("#viewer-prev").disabled, true);
+  assert.strictEqual($("#viewer-next").disabled, true);
+  console.log("ok - viewer counter and arrows follow the opened list");
+
+  // ---------- B1. openViewer marks the list kind, backfills locations ----------
+
+  context.api = async p => {
+    if (String(p).startsWith("/api/images/")) {
+      return { id: "s0", filename: "pic.png", volume_id: "v2", relative_path: "other/deep/pic.png" };
+    }
+    return { items: [], total: 0 };
+  };
+
+  V.items = galleryItems;
+  await context.openViewer(galleryItems[2], 2, galleryItems);
+  assert.strictEqual(V.gallery, true, "gallery list stays marked as gallery");
+  assert.strictEqual(V.idx, 2);
+
+  const searchItem = { id: "s0", filename: "pic.png", scan_status: "ok", volume_status: "online" };
+  V.items = [searchItem];
+  await context.openViewer(searchItem, 0, V.items);
+  assert.strictEqual(V.gallery, false, "search list is marked as search");
+  assert.strictEqual(V.items[0].volume_id, "v2", "volume_id recovered from meta");
+  assert.strictEqual(V.items[0].relative_path, "other/deep/pic.png",
+    "relative_path recovered from meta");
+  console.log("ok - openViewer marks list kind and backfills location fields");
+
+  // ---------- C. gallery paging preserved, search lists never page ----------
+
+  G.items = galleryItems; G.total = 25; G.pageSize = 10; G.page = 1;
+  V.items = galleryItems; V.gallery = true; V.idx = 9;
+  const page2Items = Array.from({ length: 10 }, (_, i) => ({ id: "p2-" + i, filename: "p2-" + i }));
+  context.loadImages = async () => { G.items = page2Items; };
+  await context.vStep(1);
+  assert.strictEqual(G.page, 2, "gallery steps onto the next page");
+  assert.strictEqual(V.idx, 0);
+  assert.strictEqual(V.gallery, true);
+
+  V.idx = 0;
+  await context.vStep(-1);
+  assert.strictEqual(G.page, 1, "gallery steps back onto the previous page");
+  assert.strictEqual(V.idx, 9, "backwards paging lands on the last item");
+
+  // Search lists stop at their own boundaries.
+  V.items = search3; V.gallery = false; V.idx = 2; G.page = 1; G.total = 100;
+  await context.vStep(1);
+  assert.strictEqual(V.idx, 2, "search list does not page past its end");
+  assert.strictEqual(G.page, 1);
+  V.idx = 0;
+  await context.vStep(-1);
+  assert.strictEqual(V.idx, 0, "search list does not page before its start");
+  assert.strictEqual(G.page, 1);
+  context.loadImages = realLoadImages;
+  console.log("ok - gallery pages across boundaries, search lists do not");
+
+  // ---------- D. concurrent searches keep independent state ----------
+
+  let pending = [];
+  context.api = (p) => new Promise((resolve, reject) => {
+    pending.push({ path: String(p), resolve, reject });
+  });
+
+  // D1. OCR and semantic interleaved: the later semantic answer wins even
+  // though OCR resolves first; the stale OCR render must not replace it.
+  pending = [];
+  $("#ocr-q").value = "invoice";
+  $("#semantic-q").value = "cat";
+  $("#semantic-limit").value = "10";
+
+  const pOcr = context.runOCRSearch();
+  const pSem = context.runSemanticSearch();
+  await tick();
+  assert.strictEqual(pending.length, 2);
+  assert.strictEqual($("#ocr-search").disabled, true);
+  assert.strictEqual($("#semantic-search").disabled, true);
+  assert.strictEqual($("#search-export").disabled, true);
+
+  const semReq = pending.find(x => x.path.startsWith("/api/semantic/search"));
+  semReq.resolve({
+    items: [{ image_id: "a1", filename: "a1.png", relative_path: "a/a1.png", score: 0.91, source_verified: true }],
+    total: 1,
+  });
+  await pSem;
+  assert.match($("#semantic-status").textContent, /Семантический поиск · результатов: 1/);
+  assert.strictEqual($("#semantic-search").disabled, false,
+    "finished search unlocks its own button");
+  assert.strictEqual($("#ocr-search").disabled, true,
+    "still-running OCR keeps its button locked");
+
+  const ocrReq = pending.find(x => x.path.startsWith("/api/ocr/search"));
+  ocrReq.resolve({
+    items: [{ image_id: "o1", filename: "o1.png", relative_path: "o/o1.png", text_content: "invoice", engine: "tesseract", language: "rus", confidence: 0.8, source_verified: true }],
+    total: 1,
+  });
+  await pOcr;
+  assert.match($("#semantic-status").textContent, /Семантический поиск · результатов: 1/,
+    "stale-by-arrival OCR response must not overwrite the newer result");
+  assert.strictEqual($("#ocr-search").disabled, false,
+    "OCR button unlocks when its request settles");
+  assert.strictEqual($("#image-query-search").disabled, false);
+  console.log("ok - stale search response is discarded, buttons unlock");
+
+  // D2. Two runs of the same search: the newest answer wins, the stale one
+  // neither renders nor leaves the button locked.
+  pending = [];
+  $("#semantic-q").value = "old";
+  const p1 = context.runSemanticSearch();
+  $("#semantic-q").value = "new";
+  const p2 = context.runSemanticSearch();
+  await tick();
+  assert.strictEqual(pending.length, 2);
+
+  pending[0].resolve({
+    items: [
+      { image_id: "x1", filename: "x1.png", relative_path: "x/x1.png", score: 0.5, source_verified: true },
+      { image_id: "x2", filename: "x2.png", relative_path: "x/x2.png", score: 0.4, source_verified: true },
+    ],
+    total: 2,
+  });
+  await p1;
+  assert.strictEqual($("#semantic-status").textContent, "Ищу по изображениям…",
+    "stale run of the same search must not render");
+
+  pending[1].resolve({
+    items: [{ image_id: "y1", filename: "y1.png", relative_path: "y/y1.png", score: 0.7, source_verified: true }],
+    total: 1,
+  });
+  await p2;
+  assert.strictEqual($("#semantic-status").textContent, "Семантический поиск · результатов: 1",
+    "newest run renders and reports its own count");
+  assert.strictEqual($("#semantic-search").disabled, false);
+  console.log("ok - two runs of the same search keep the newest result");
+
+  // D3. Clearing the search cancels an in-flight request.
+  pending = [];
+  $("#semantic-q").value = "cancel-me";
+  const p3 = context.runSemanticSearch();
+  $("#semantic-clear").onclick();
+  pending[0].resolve({
+    items: [{ image_id: "z1", filename: "z1.png", relative_path: "z/z1.png", score: 0.6, source_verified: true }],
+    total: 1,
+  });
+  await p3;
+  assert.strictEqual($("#semantic-status").textContent, "",
+    "response arriving after clear must not render");
+  assert.strictEqual($("#semantic-search").disabled, false);
+  assert.strictEqual($("#ocr-search").disabled, false);
+  console.log("ok - clear cancels an in-flight search");
+
+  // D4. By-image search and OCR search interleaved.
+  pending = [];
+  $("#image-query-file").files = [{ name: "q.png", type: "image/png" }];
+  $("#ocr-q").value = "abc";
+  const pImg = context.runUploadedImageSearch();
+  const pOcr2 = context.runOCRSearch();
+  await tick();
+  assert.strictEqual(pending.length, 2);
+
+  const ocrReq2 = pending.find(x => x.path.startsWith("/api/ocr/search"));
+  ocrReq2.resolve({ items: [], total: 0 });
+  await pOcr2;
+  assert.strictEqual($("#semantic-status").textContent, "Поиск по OCR · результатов: 0");
+  assert.strictEqual($("#ocr-search").disabled, false);
+  assert.strictEqual($("#image-query-search").disabled, true);
+
+  const imgReq = pending.find(x => x.path.startsWith("/api/semantic/by-image"));
+  imgReq.resolve({ items: [], total: 0 });
+  await pImg;
+  assert.strictEqual($("#semantic-status").textContent, "Поиск по OCR · результатов: 0",
+    "late by-image response must not overwrite the newer OCR result");
+  assert.strictEqual($("#image-query-search").disabled, false);
+  console.log("ok - by-image and OCR searches stay independent");
+
+  // ---------- E. «Открыть папку» uses the viewer's own item ----------
+
+  const apiCalls = [];
+  const metaById = {};
+  context.api = async p => {
+    const url = String(p);
+    apiCalls.push(url);
+    if (url.startsWith("/api/images/folders")) return { items: [] };
+    if (url.startsWith("/api/volumes/v1/roots")) {
+      return { items: [{ id: "r1", relative_path: "collection" }] };
+    }
+    if (url.startsWith("/api/volumes/v2/roots")) {
+      return { items: [{ id: "r3", relative_path: "other" }, { id: "r4", relative_path: "" }] };
+    }
+    if (url.startsWith("/api/volumes/v7/roots")) {
+      return { items: [{ id: "r7", relative_path: "seven" }] };
+    }
+    if (url.startsWith("/api/images/")) return metaById[url] || { id: "unknown" };
+    return { items: [], total: 0 };
+  };
+
+  // E1. Simplified search payload: location recovered via meta, the most
+  // specific root wins, the gallery item at the same index is a decoy.
+  apiCalls.length = 0;
+  G.items = [{
+    id: "g0", filename: "g0.png", volume_id: "v1",
+    relative_path: "collection/g0.png", scan_status: "ok", volume_status: "online",
+  }];
+  V.items = [{ id: "s0", filename: "pic.png", scan_status: "ok", volume_status: "online" }];
+  V.idx = 0; V.gallery = false;
+  metaById["/api/images/s0"] = { id: "s0", filename: "pic.png", volume_id: "v2", relative_path: "other/deep/pic.png" };
+  $("#f-volume").value = "v1";
+  await $("#viewer-open-folder").onclick();
+  assert.strictEqual($("#f-volume").value, "v2", "opens the volume of the viewer item");
+  assert.strictEqual($("#f-root").value, "r3", "most specific registered root wins");
+  assert.strictEqual(G.rootId, "r3");
+  assert.strictEqual(G.prefix, "other/deep");
+  assert.strictEqual($("#status-line").textContent, "Открыта папка изображения: /other/deep");
+  assert.ok(apiCalls.includes("/api/images/s0"), "meta fallback used for simplified payload");
+  assert.ok(!apiCalls.some(p => p.includes("g0")), "G.items decoy never consulted");
+
+  // E2. No registered root matches: clear message, gallery state untouched.
+  apiCalls.length = 0;
+  $("#f-volume").value = "keep";
+  V.items = [{ id: "s1", filename: "x.png", volume_id: "v1", relative_path: "other/x.png", scan_status: "ok", volume_status: "online" }];
+  V.idx = 0;
+  await $("#viewer-open-folder").onclick();
+  assert.strictEqual($("#status-line").textContent,
+    "Не удалось определить папку каталога для этого изображения. Режим галереи не изменён.");
+  assert.strictEqual($("#f-volume").value, "keep");
+
+  // E3. Missing location data: clear, actionable error.
+  metaById["/api/images/ghost"] = { id: "ghost", filename: "ghost.png" };
+  V.items = [{ id: "ghost", filename: "ghost.png", scan_status: "ok", volume_status: "online" }];
+  V.idx = 0;
+  await $("#viewer-open-folder").onclick();
+  assert.strictEqual($("#status-line").textContent,
+    "Не удалось открыть папку: У изображения «ghost.png» не указан носитель. Обновите каталог и повторите.");
+
+  // E4. Full gallery item: no meta round-trip, correct root and prefix.
+  apiCalls.length = 0;
+  const gal = [{
+    id: "g9", filename: "g9.png", volume_id: "v1",
+    relative_path: "collection/sub/g9.png", scan_status: "ok", volume_status: "online",
+  }];
+  V.items = gal; V.idx = 0; V.gallery = true;
+  await $("#viewer-open-folder").onclick();
+  assert.strictEqual($("#f-volume").value, "v1");
+  assert.strictEqual($("#f-root").value, "r1");
+  assert.strictEqual(G.prefix, "collection/sub");
+  assert.strictEqual($("#status-line").textContent, "Открыта папка изображения: /collection/sub");
+  assert.ok(!apiCalls.some(p => p.startsWith("/api/images/g9")),
+    "no meta round-trip when the item already carries location fields");
+  console.log("ok - open-folder uses the viewer item, meta fallback and clear errors");
+
+  // ---------- F. search card -> viewer -> open folder chain ----------
+
+  metaById["/api/images/a9"] = {
+    id: "a9", filename: "a9.png", volume_id: "v7", relative_path: "seven/deep/a9.png",
+  };
+  const card = makeEl("card");
+  card.dataset = { imageId: encodeURIComponent("a9") };
+  const box = $("#semantic-results");
+  box.querySelectorAll = sel => (sel === ".semantic-open" ? [card] : []);
+  context.renderSearchResults(
+    [{ image_id: "a9", filename: "a9.png", relative_path: "seven/deep/a9.png", score: 0.5, source_verified: true }],
+    "semantic",
+  );
+  card.onclick();
+  await tick(); await tick(); await tick();
+  assert.strictEqual(V.gallery, false);
+  assert.strictEqual(V.items.length, 1);
+  assert.strictEqual(V.items[0].relative_path, "seven/deep/a9.png",
+    "viewer item built from a search card keeps its relative path");
+  assert.strictEqual(V.items[0].volume_id, "v7",
+    "viewer item recovers the volume from the catalogue meta");
+
+  await $("#viewer-open-folder").onclick();
+  assert.strictEqual($("#f-volume").value, "v7");
+  assert.strictEqual(G.prefix, "seven/deep");
+  assert.strictEqual($("#status-line").textContent, "Открыта папка изображения: /seven/deep");
+  console.log("ok - search card opens the viewer, open-folder resolves the right root");
+
+  console.log("ALL WEB APP CHECKS PASSED");
+}
+
+main().catch(err => {
+  console.error((err && err.stack) || err);
+  process.exit(1);
+});

@@ -391,7 +391,10 @@ $("#f-q").addEventListener("keydown", e => {
   if (e.key === "Enter") { e.preventDefault(); $("#f-apply").click(); }
 });
 
-const SEMANTIC = { requestId: 0, lastExport: null, mode: "semantic" };
+// Each search type keeps its own latest-request token for its button state,
+// while `seq` marks the latest started search of any type so a stale response
+// from one type can never overwrite the newer results of another.
+const SEMANTIC = { seq: 0, ids: { semantic: 0, image: 0, ocr: 0 }, lastExport: null, mode: "semantic" };
 
 function renderSearchResults(items, mode) {
   const box = $("#semantic-results");
@@ -416,13 +419,16 @@ function renderSearchResults(items, mode) {
   box.querySelectorAll(".semantic-open").forEach(card => {
     card.onclick = () => {
       const index = items.findIndex(x => x.image_id === decodeURIComponent(card.dataset.imageId));
-      if (index >= 0) openViewer({
-        id: items[index].image_id, filename: items[index].filename,
-        scan_status: "ok", volume_status: "online"
-      }, index, items.map(x => ({
-        id: x.image_id, filename: x.filename, scan_status: "ok",
+      if (index < 0) return;
+      // The viewer item must be the very object stored in the list, so the
+      // meta backfill in openViewer (guard: V.items[V.idx] === it) applies.
+      const list = items.map(x => ({
+        id: x.image_id, filename: x.filename,
+        relative_path: x.relative_path || "",
+        volume_id: x.volume_id || null, scan_status: "ok",
         volume_status: x.source_verified ? "online" : "offline"
-      })));
+      }));
+      openViewer(list[index], index, list);
     };
   });
 }
@@ -464,7 +470,8 @@ async function runSemanticSearch() {
     $("#semantic-status").textContent = "Введите поисковый запрос";
     return;
   }
-  const requestId = ++SEMANTIC.requestId;
+  const requestId = ++SEMANTIC.ids.semantic;
+  const seq = ++SEMANTIC.seq;
   const button = $("#semantic-search");
   button.disabled = true;
   $("#search-export").disabled = true;
@@ -477,16 +484,16 @@ async function runSemanticSearch() {
     const limit = $("#semantic-limit").value;
     const params = new URLSearchParams({ q: query, limit });
     const data = await api("/api/semantic/search?" + params);
-    if (requestId !== SEMANTIC.requestId) return;
+    if (seq !== SEMANTIC.seq) return;
     setSearchExport("semantic", query, limit, data);
     $("#semantic-status").textContent = `Семантический поиск · результатов: ${data.items?.length || 0}`;
     renderSearchResults(data.items || [], "semantic");
   } catch (e) {
-    if (requestId !== SEMANTIC.requestId) return;
+    if (seq !== SEMANTIC.seq) return;
     $("#semantic-status").textContent = "Ошибка семантического поиска";
     $("#semantic-results").innerHTML = `<div class="err semantic-empty">${esc(e.message)}</div>`;
   } finally {
-    if (requestId === SEMANTIC.requestId) button.disabled = false;
+    if (requestId === SEMANTIC.ids.semantic) button.disabled = false;
   }
 }
 
@@ -507,7 +514,8 @@ async function runUploadedImageSearch() {
     return;
   }
   const button = $("#image-query-search");
-  const requestId = ++SEMANTIC.requestId;
+  const requestId = ++SEMANTIC.ids.image;
+  const seq = ++SEMANTIC.seq;
   button.disabled = true;
   $("#search-export").disabled = true;
   $("#semantic-status").textContent = "Создаю вектор изображения и ищу похожие…";
@@ -523,14 +531,14 @@ async function runUploadedImageSearch() {
       headers: { "Content-Type": file.type || "application/octet-stream" },
       body: file
     });
-    if (requestId !== SEMANTIC.requestId) return;
+    if (seq !== SEMANTIC.seq) return;
     await showImageSearchResults(data, file.name);
   } catch (e) {
-    if (requestId !== SEMANTIC.requestId) return;
+    if (seq !== SEMANTIC.seq) return;
     $("#semantic-status").textContent = "Ошибка поиска по изображению";
     $("#semantic-results").innerHTML = `<div class="err semantic-empty">${esc(e.message)}</div>`;
   } finally {
-    if (requestId === SEMANTIC.requestId) button.disabled = false;
+    if (requestId === SEMANTIC.ids.image) button.disabled = false;
   }
 }
 $("#image-query-search").onclick = runUploadedImageSearch;
@@ -546,7 +554,8 @@ async function runOCRSearch() {
     $("#semantic-status").textContent = "Введите текст для OCR-поиска";
     return;
   }
-  const requestId = ++SEMANTIC.requestId;
+  const requestId = ++SEMANTIC.ids.ocr;
+  const seq = ++SEMANTIC.seq;
   const button = $("#ocr-search");
   button.disabled = true;
   $("#search-export").disabled = true;
@@ -559,16 +568,16 @@ async function runOCRSearch() {
     const limit = $("#semantic-limit").value;
     const params = new URLSearchParams({ q: query, limit });
     const data = await api("/api/ocr/search?" + params);
-    if (requestId !== SEMANTIC.requestId) return;
+    if (seq !== SEMANTIC.seq) return;
     setSearchExport("ocr", query, limit, data);
     $("#semantic-status").textContent = `Поиск по OCR · результатов: ${data.items?.length || 0}`;
     renderSearchResults(data.items || [], "ocr");
   } catch (e) {
-    if (requestId !== SEMANTIC.requestId) return;
+    if (seq !== SEMANTIC.seq) return;
     $("#semantic-status").textContent = "Ошибка OCR-поиска";
     $("#semantic-results").innerHTML = `<div class="err semantic-empty">${esc(e.message)}</div>`;
   } finally {
-    if (requestId === SEMANTIC.requestId) button.disabled = false;
+    if (requestId === SEMANTIC.ids.ocr) button.disabled = false;
   }
 }
 $("#ocr-search").onclick = runOCRSearch;
@@ -577,7 +586,7 @@ $("#ocr-q").addEventListener("keydown", e => {
 });
 
 $("#semantic-clear").onclick = () => {
-  SEMANTIC.requestId++;
+  SEMANTIC.seq++;
   SEMANTIC.lastExport = null;
   $("#semantic-q").value = "";
   $("#ocr-q").value = "";
@@ -593,18 +602,23 @@ $("#semantic-clear").onclick = () => {
 $("#pg-prev").onclick = () => { if (G.page > 1) { G.page--; loadImages(); } };
 $("#pg-next").onclick = () => { if (G.page * G.pageSize < G.total) { G.page++; loadImages(); } };
 
-const V = { idx: 0, items: G.items, scale: 1, tx: 0, ty: 0, drag: null };
+const V = { idx: 0, items: G.items, gallery: true, scale: 1, tx: 0, ty: 0, drag: null };
 function vTransform() {
   $("#viewer-img").style.transform = "translate(" + V.tx + "px," + V.ty + "px) scale(" + V.scale + ")";
 }
 function updateViewerNav() {
-  const absolute = (G.page - 1) * G.pageSize + V.idx;
-  $("#viewer-counter").textContent = G.total ? (absolute + 1) + " / " + G.total : "0 / 0";
+  // The counter and the arrows describe the list the viewer was opened on:
+  // the gallery uses its absolute position across pages, search results use
+  // their own length (G.total says nothing about a search list).
+  const absolute = V.gallery ? (G.page - 1) * G.pageSize + V.idx : V.idx;
+  const total = V.gallery ? G.total : V.items.length;
+  $("#viewer-counter").textContent = total ? (absolute + 1) + " / " + total : "0 / 0";
   $("#viewer-prev").disabled = absolute <= 0;
-  $("#viewer-next").disabled = absolute >= G.total - 1;
+  $("#viewer-next").disabled = absolute >= total - 1;
 }
 async function openViewer(it, i, items = G.items) {
   V.items = items;
+  V.gallery = items === G.items;
   V.idx = i; V.scale = 1; V.tx = V.ty = 0;
   if (!it) return;
   $("#viewer").hidden = false;
@@ -632,6 +646,13 @@ async function openViewer(it, i, items = G.items) {
   vTransform(); updateViewerNav();
   try {
     const meta = await api("/api/images/" + it.id);
+    // Search results arrive as simplified payloads. Recover the location
+    // fields the catalogue knows about so «Открыть папку» works from search.
+    const current = V.items[V.idx];
+    if (current === it) {
+      if (!current.volume_id && meta.volume_id) current.volume_id = meta.volume_id;
+      if (!current.relative_path && meta.relative_path) current.relative_path = meta.relative_path;
+    }
     let exif = {};
     try { exif = JSON.parse(meta.exif_json || "{}"); } catch {}
     const dimensions = meta.width != null && meta.height != null ? meta.width + "×" + meta.height : "размер неизвестен";
@@ -651,7 +672,7 @@ async function vStep(d) {
   const n = V.idx + d;
   if (n >= 0 && n < V.items.length) { openViewer(V.items[n], n, V.items); return; }
   // Cross-page stepping only applies to the gallery list, not to search results.
-  if (V.items !== G.items) return;
+  if (!V.gallery) return;
   if (d > 0 && G.page * G.pageSize < G.total) {
     G.page++; await loadImages(); if (G.items.length) openViewer(G.items[0], 0, G.items);
   } else if (d < 0 && G.page > 1) {
@@ -664,10 +685,12 @@ $("#viewer-similar").onclick = async () => {
   if (!current?.id) return;
   const button = $("#viewer-similar");
   button.disabled = true;
+  const seq = ++SEMANTIC.seq;
   try {
     const limit = $("#semantic-limit").value;
     const params = new URLSearchParams({ limit });
     const data = await api(`/api/images/${encodeURIComponent(current.id)}/similar?` + params);
+    if (seq !== SEMANTIC.seq) return;
     $("#viewer").hidden = true;
     $("#semantic-results").hidden = false;
     $("#grid").hidden = true;
@@ -684,14 +707,28 @@ $("#viewer-similar").onclick = async () => {
 };
 $("#viewer-close").onclick = () => { $("#viewer").hidden = true; };
 $("#viewer-open-folder").onclick = async () => {
-  const item = G.items[V.idx];
+  // The viewer displays V.items; for search results that list is not the
+  // gallery list, so indexing into G.items would open the wrong folder.
+  const item = V.items[V.idx];
   if (!item) return;
   try {
-    const volumeId = item.volume_id;
-    if (!volumeId) throw new Error("У изображения не указан носитель.");
+    let volumeId = item.volume_id || null;
+    let rel = (item.relative_path || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if ((!volumeId || !rel) && item.id) {
+      // Simplified search payloads may lack location fields; the catalogue
+      // record for the same image always has them.
+      const meta = await api("/api/images/" + encodeURIComponent(item.id));
+      if (!volumeId) volumeId = meta.volume_id || null;
+      if (!rel) rel = (meta.relative_path || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    }
+    if (!volumeId) {
+      throw new Error(`У изображения «${item.filename || item.id}» не указан носитель. Обновите каталог и повторите.`);
+    }
+    if (!rel) {
+      throw new Error(`У изображения «${item.filename || item.id}» нет пути в каталоге. Обновите каталог и повторите.`);
+    }
 
     const { items: roots } = await api("/api/volumes/" + volumeId + "/roots");
-    const rel = (item.relative_path || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
     const candidates = roots.filter(root => {
       const base = (root.relative_path || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
       const path = rel.toLowerCase(), rootPath = base.toLowerCase();

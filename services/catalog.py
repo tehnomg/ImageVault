@@ -1220,19 +1220,12 @@ class CatalogService:
                 if not fresh:
                     stale_ids.add(iid)
 
-        if stale_ids:
-            with self.db.tx() as tx:
-                for iid in sorted(stale_ids):
-                    repo.mark_analyses_stale(tx, iid)
-                    repo.delete_fingerprints(tx, iid)
-                    tx.execute(
-                        "DELETE FROM duplicate_members WHERE image_id=?", (iid,)
-                    )
-                tx.execute(
-                    "DELETE FROM duplicate_groups WHERE id NOT IN "
-                    "(SELECT group_id FROM duplicate_members "
-                    "GROUP BY group_id HAVING COUNT(*) >= 2)"
-                )
+        # GET is read-only. Stale fingerprints are excluded from this
+        # response, but they are removed only by the mutating operations that
+        # own them: the scan job, the fingerprint job and the duplicate
+        # confirmation job all mark analyses stale and drop the fingerprint
+        # and membership rows. Repeated reads therefore cannot race a
+        # background job or partially clean the catalogue.
 
         exact = [
             pair for pair in exact
