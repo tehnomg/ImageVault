@@ -167,7 +167,11 @@ def test_nested_root_rejected_case_insensitively(client, sample):
 
 
 
-def test_list_roots_passes_volume_id_to_repository(client, monkeypatch):
+def test_list_roots_passes_volume_id_to_repository(client, monkeypatch, tmp_path):
+    client.app.state.db.conn().execute(
+        "INSERT INTO volumes (id, anchor, status) VALUES (?, ?, ?)",
+        ("volume-123", str(tmp_path), "online"),
+    )
     captured = {}
 
     def fake_list_roots(conn, vid=None):
@@ -177,3 +181,35 @@ def test_list_roots_passes_volume_id_to_repository(client, monkeypatch):
     monkeypatch.setattr("services.catalog.repo.list_roots", fake_list_roots)
     assert client.app.state.catalog.list_roots("volume-123") == []
     assert captured["vid"] == "volume-123"
+
+
+def test_add_roots_batch_registers_siblings(client, sample):
+    (sample / "Photos").mkdir()
+    (sample / "Videos").mkdir()
+    vid, parent = _volume_base_rel(client, sample)
+    result = client.app.state.catalog.add_roots(
+        vid, [f"{parent}/Photos".strip("/"), f"{parent}/Videos".strip("/")]
+    )
+    assert len(result["added"]) == 2
+    assert result["skipped"] == []
+
+
+def test_add_roots_batch_rejects_overlap_without_partial_insert(client, sample):
+    (sample / "Photos" / "Nested").mkdir(parents=True)
+    vid, parent = _volume_base_rel(client, sample)
+    with pytest.raises(Exception):
+        client.app.state.catalog.add_roots(
+            vid, [f"{parent}/Photos".strip("/"), f"{parent}/Photos/Nested".strip("/")]
+        )
+    assert client.app.state.catalog.list_roots(vid) == []
+
+
+def test_add_roots_batch_skips_exact_existing_root(client, sample):
+    (sample / "Photos").mkdir()
+    vid, parent = _volume_base_rel(client, sample)
+    rel = f"{parent}/Photos".strip("/")
+    first = client.app.state.catalog.add_roots(vid, [rel])
+    second = client.app.state.catalog.add_roots(vid, [rel])
+    assert len(first["added"]) == 1
+    assert second["added"] == []
+    assert len(second["skipped"]) == 1

@@ -52,24 +52,57 @@ async function api(path, opts = {}) {
 }
 const status = m => { $("#status-line").textContent = m; };
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fmtDate = value => {
+  if (!value) return "—";
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? String(value) :
+    new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeStyle: "short" }).format(d);
+};
+const jobKind = kind => ({ scan_root: "Сканирование папки", thumbnail: "Создание миниатюры" }[kind] || kind || "Задание");
+const jobStatus = value => ({ pending: "в очереди", running: "выполняется", completed: "готово", failed: "ошибка", cancelled: "отменено" }[value] || value || "—");
+const jobDetails = job => {
+  let payload = {}, result = {};
+  try { payload = JSON.parse(job.payload_json || "{}"); } catch {}
+  try { result = JSON.parse(job.result_json || "{}"); } catch {}
+  const parts = [];
+  if (payload.root_id) parts.push("папка " + String(payload.root_id).slice(0, 8));
+  if (payload.image_id) parts.push("изображение " + String(payload.image_id).slice(0, 8));
+  if (result && typeof result === "object" && Object.keys(result).length)
+    parts.push(Object.entries(result).map(([k, v]) => k + ": " + (typeof v === "object" ? JSON.stringify(v) : v)).join(" · "));
+  return parts.join(" · ") || job.progress_msg || "";
+};
 
 let activeTab = "volumes";
-document.querySelectorAll("nav button[data-tab]").forEach(b => b.onclick = () => {
+const activeScans = new Map();
+document.querySelectorAll("nav button[data-tab]").forEach(b => b.onclick = async () => {
   activeTab = b.dataset.tab;
   document.querySelectorAll("nav button[data-tab]").forEach(x => x.classList.toggle("active", x === b));
   document.querySelectorAll("section").forEach(s => s.hidden = s.id !== "tab-" + activeTab);
-  if (activeTab === "volumes") loadVolumes();
-  if (activeTab === "gallery") { loadFolders().then(loadImages).catch(e => alert(e.message)); }
-  if (activeTab === "jobs") loadJobs();
+  try {
+    if (activeTab === "volumes") await loadVolumes();
+    if (activeTab === "gallery") {
+      await loadRoots();
+      if (G.viewMode === "folders") await loadFolders();
+      await loadImages();
+    }
+    if (activeTab === "jobs") await loadJobs();
+  } catch (e) { status(e.message); }
 });
 
 async function loadVolumes() {
   const { items } = await api("/api/volumes");
   const sel = $("#f-volume");
-  sel.innerHTML = '<option value="">все диски</option>' +
-    items.map(v => `<option value="${v.id}">${esc(v.label || v.anchor)}</option>`).join("");
+  const previousVolume = G.volumeId || sel.value;
+  sel.innerHTML = '<option value="">выберите носитель</option>' +
+    items.map(v => `<option value="${v.id}">${esc(v.label || v.anchor)}${v.status === "offline" ? " · оффлайн" : ""}</option>`).join("");
+  sel.value = items.some(v => v.id === previousVolume) ? previousVolume : "";
+  G.volumeId = sel.value;
   const box = $("#volumes-list");
   box.innerHTML = "";
+  if (!items.length) {
+    box.innerHTML = '<div class="empty-state">Носители ещё не зарегистрированы. Укажите путь к диску или каталогу выше и нажмите «Зарегистрировать».</div>';
+    return;
+  }
   for (const v of items) {
     const roots = (await api(`/api/volumes/${v.id}/roots`)).items;
     const card = document.createElement("div");
@@ -78,18 +111,33 @@ async function loadVolumes() {
       <b>${esc(v.label || "(без метки)")}</b>
       <span class="badge ${v.status}">${v.status}</span>
       <span class="muted">${esc(v.anchor || "")} · ${esc(v.fs_type || "?")} · ${esc(v.media_type || "?")}
-        · serial ${esc(v.fs_serial || "?")} · marker ${v.marker_uuid ? "yes" : "no"}
-        · last scan ${esc(v.last_scan_at || "никогда")}</span>
+        · серийный номер ${esc(v.fs_serial || "?")} · маркер ${v.marker_uuid ? "yes" : "no"}
+        · последнее сканирование ${esc(fmtDate(v.last_scan_at))}</span>
       ${v.identity_warning ? `<div class="warn">⚠ ${esc(v.identity_warning)}</div>` : ""}
       <div class="root-row">
-        <input placeholder="подкаталог (пусто = весь диск)" data-vid="${v.id}" class="root-input">
-        <button data-act="addroot" data-vid="${v.id}">+ root</button>
-        <button data-act="rebind" data-vid="${v.id}">Rebind…</button>
+        <button data-act="addroot" data-vid="${v.id}">Добавить папки…</button>
+        <button data-act="addroot-full" data-vid="${v.id}">Весь носитель</button>
+        <button data-act="rebind" data-vid="${v.id}">Перепривязать…</button>
       </div>
-      ${roots.map(r => `<div class="root-row">
-        <code>/${esc(r.relative_path)}</code>
-        <span class="muted">scan: ${esc(r.last_scan_at || "никогда")}</span>
-        <button data-act="scan" data-rid="${r.id}">Scan</button></div>`).join("")}`;
+      <div class="hint">${roots.length ? "ImageVault индексирует добавленные папки. Нажмите «Добавить папки…», чтобы подключить ещё, или «Сканировать», чтобы добавить изображения в каталог." : "Следующий шаг: нажмите «Добавить папки…» и выберите одну или несколько соседних папок либо добавьте весь носитель."}</div>
+      ${roots.map(r => {
+        const scan = activeScans.get(r.id);
+        const failed = r.last_scan_status === "failed";
+        const pending = !r.last_scan_at && !failed && v.status === "online" && r.availability === "available";
+        const state = r.availability === "offline"
+          ? '<span class="badge offline">Оффлайн</span>'
+          : r.availability === "missing"
+            ? '<span class="badge missing">Не найдена</span>'
+            : failed ? '<span class="badge failed" title="' + esc(r.last_scan_error || "") + '">Ошибка сканирования</span>'
+              : (!r.last_scan_at ? '<span class="badge pending">Не сканировалась</span>' : "");
+        return '<div class="root-row ' + (pending ? "root-pending" : (failed ? "root-error" : "")) + '">' +
+          '<code class="root-path">/' + esc(r.relative_path || "(весь носитель)") + '</code>' +
+          state +
+          '<span class="muted">последнее сканирование: ' + esc(fmtDate(r.last_scan_at)) + '</span>' +
+          (scan ? '<span class="badge running">Сканирование…</span>' : "") +
+          '<button data-act="scan" data-rid="' + r.id + '" ' + (scan || r.availability !== "available" ? "disabled" : "") + '>' + (scan ? "Выполняется" : "Сканировать") + '</button>' +
+          '<button data-act="remove-root" data-rid="' + r.id + '" ' + (scan ? "disabled" : "") + '>Убрать из каталога</button></div>';
+      }).join("")}`;
     box.appendChild(card);
   }
 }
@@ -104,12 +152,34 @@ $("#volumes-list").onclick = async e => {
   const b = e.target.closest("button"); if (!b) return;
   try {
     if (b.dataset.act === "addroot") {
-      const inp = document.querySelector(`.root-input[data-vid="${b.dataset.vid}"]`);
-      await api(`/api/volumes/${b.dataset.vid}/roots`, { method: "POST", json: { relative_path: inp.value.trim() } });
-      loadVolumes();
+      const result = await api(`/api/volumes/${b.dataset.vid}/roots/pick`, { method: "POST" });
+      if (result.cancelled) return;
+      const count = (result.added || []).length;
+      const skipped = (result.skipped || []).length;
+      status("Добавлено папок: " + count + (skipped ? "; уже были подключены: " + skipped : ""));
+      await loadVolumes();
+    } else if (b.dataset.act === "addroot-full") {
+      await api(`/api/volumes/${b.dataset.vid}/roots`, { method: "POST", json: { relative_path: "" } });
+      status("Весь носитель добавлен в каталог");
+      await loadVolumes();
     } else if (b.dataset.act === "scan") {
-      const { job_id } = await api(`/api/roots/${b.dataset.rid}/scan`, { method: "POST" });
-      status("scan job: " + job_id.slice(0, 8));
+      const rootId = b.dataset.rid;
+      const { job_id } = await api(`/api/roots/${rootId}/scan`, { method: "POST" });
+      activeScans.set(rootId, job_id);
+      status("Сканирование запущено…");
+      await loadVolumes();
+      watchScan(rootId, job_id).catch(err => status("Не удалось отследить сканирование: " + err.message));
+    } else if (b.dataset.act === "remove-root") {
+      const rootId = b.dataset.rid;
+      const preview = await api(`/api/volumes/roots/${rootId}/cleanup-preview`);
+      const label = preview.relative_path ? "/" + preview.relative_path : "весь носитель";
+      const message = `Убрать папку ${label} из каталога?\nИзображений: ${preview.image_count}.\nЗаписи изображений и миниатюры будут удалены из каталога. Оригинальные файлы и сама папка на диске останутся нетронутыми.`;
+      if (!confirm(message)) return;
+      const result = await api(`/api/volumes/roots/${rootId}`, { method: "DELETE" });
+      if (G.rootId === rootId) { G.rootId = ""; G.rootPath = ""; G.prefix = ""; }
+      status(`Убрано из каталога: ${result.deleted_images} изображений; миниатюр удалено: ${result.deleted_thumbnails}.`);
+      await loadVolumes();
+      if (activeTab === "gallery") { await loadRoots(); await loadFolders(); await loadImages(); }
     } else if (b.dataset.act === "rebind") {
       const p = prompt("Новый путь к этому носителю:");
       if (p) { await api(`/api/volumes/${b.dataset.vid}/rebind`, { method: "POST", json: { path: p } }); loadVolumes(); }
@@ -117,33 +187,114 @@ $("#volumes-list").onclick = async e => {
   } catch (err) { alert(err.message); }
 };
 
-const G = { page: 1, pageSize: 60, total: 0, items: [], selection: new Set(), prefix: "" };
+const G = { page: 1, pageSize: 60, total: 0, items: [], selection: new Set(), prefix: "", rootId: "", rootPath: "", volumeId: "", viewMode: "all" };
+function renderBreadcrumbs() {
+  const box = $("#f-breadcrumb");
+  box.innerHTML = "";
+  const addCrumb = (label, prefix) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "crumb"; b.textContent = label;
+    b.dataset.prefix = prefix; box.appendChild(b);
+  };
+  addCrumb("Все папки", G.rootPath);
+  const suffix = G.prefix === G.rootPath ? "" :
+    G.prefix.slice(G.rootPath.length).replace(/^\/+/, "");
+  let prefix = G.rootPath;
+  for (const part of (suffix ? suffix.split("/").filter(Boolean) : [])) {
+    prefix = prefix ? prefix + "/" + part : part;
+    const sep = document.createElement("span");
+    sep.className = "muted"; sep.textContent = "/"; box.appendChild(sep);
+    addCrumb(part, prefix);
+  }
+}
+async function loadRoots() {
+  const volumeId = $("#f-volume").value;
+  const select = $("#f-root");
+  if (!volumeId) {
+    select.innerHTML = '<option value="">сначала выберите носитель</option>';
+    select.disabled = true;
+    G.rootId = ""; G.rootPath = ""; G.prefix = "";
+    return;
+  }
+  const { items } = await api("/api/volumes/" + volumeId + "/roots");
+  const previousRoot = G.rootId;
+  select.innerHTML = '<option value="">выберите папку каталога…</option>' +
+    items.map(root => '<option value="' + esc(root.id) + '">' +
+      esc((root.relative_path ? "/" + root.relative_path : "/ (весь носитель)") +
+        (root.availability === "offline" ? " · оффлайн" : root.availability === "missing" ? " · не найдена" : "")) + '</option>').join("");
+  select.disabled = items.length === 0;
+  const selected = items.find(root => root.id === previousRoot) || (items.length === 1 ? items[0] : null);
+  if (selected) {
+    select.value = selected.id;
+    G.rootId = selected.id;
+    G.rootPath = selected.relative_path || "";
+    if (!G.prefix || (G.rootPath && !(G.prefix === G.rootPath || G.prefix.startsWith(G.rootPath + "/")))) G.prefix = G.rootPath;
+  } else {
+    select.value = "";
+    G.rootId = ""; G.rootPath = ""; G.prefix = "";
+  }
+}
+
 async function loadFolders() {
   const volumeId = $("#f-volume").value;
   const select = $("#f-folder");
   const up = $("#f-up");
+  const help = $("#f-folder-help");
+  renderBreadcrumbs();
   if (!volumeId) {
     select.disabled = true;
-    select.innerHTML = '<option value="">сначала выберите диск</option>';
-    $("#f-folder-label").textContent = "/";
+    select.innerHTML = '<option value="">сначала выберите носитель</option>';
+    help.textContent = "Сначала выберите носитель, затем папку каталога.";
     up.disabled = true;
     return;
   }
-  const p = new URLSearchParams({ volume_id: volumeId });
+  if (!G.rootId) {
+    select.disabled = true;
+    select.innerHTML = '<option value="">сначала выберите папку каталога</option>';
+    help.textContent = "Папки одного носителя просматриваются отдельно. Выберите папку каталога.";
+    up.disabled = true;
+    return;
+  }
+  const p = new URLSearchParams({ volume_id: volumeId, root_id: G.rootId });
   if (G.prefix) p.set("prefix", G.prefix);
   const { items } = await api("/api/images/folders?" + p);
-  select.innerHTML = '<option value="">папки…</option>' +
-    items.map(folder => `<option value="${esc(folder.path)}">${esc(folder.name)}</option>`).join("");
+  const labels = { missing: " · не найдена", offline: " · оффлайн", empty: " · все прежние изображения отсутствуют" };
+  select.innerHTML = '<option value="">Открыть вложенную папку…</option>' +
+    items.map(folder => '<option value="' + esc(folder.path) + '">' +
+      esc(folder.name + (labels[folder.availability] || "")) + '</option>').join("");
   select.disabled = items.length === 0;
-  $("#f-folder-label").textContent = G.prefix ? "/" + esc(G.prefix) : "/";
-  up.disabled = !G.prefix;
+  help.textContent = items.length
+    ? "Старые папки остаются в каталоге, даже если их уже нет на диске."
+    : "Вложенных папок с проиндексированными изображениями нет.";
+  up.disabled = G.prefix === G.rootPath;
 }
+$("#f-root").onchange = async () => {
+  const volumeId = $("#f-volume").value;
+  const roots = volumeId ? (await api("/api/volumes/" + volumeId + "/roots")).items : [];
+  const root = roots.find(item => item.id === $("#f-root").value);
+  G.rootId = root ? root.id : "";
+  G.rootPath = root ? (root.relative_path || "") : "";
+  G.prefix = G.rootPath;
+  G.page = 1;
+  try { await loadFolders(); await loadImages(); } catch (err) { alert(err.message); }
+};
+$("#f-breadcrumb").onclick = async e => {
+  const b = e.target.closest("button[data-prefix]");
+  if (!b) return;
+  const target = b.dataset.prefix;
+  if (target !== G.rootPath && G.rootPath && !target.startsWith(G.rootPath + "/")) return;
+  G.prefix = target; G.page = 1;
+  try { await loadFolders(); await loadImages(); } catch (err) { alert(err.message); }
+};
 
 $("#f-volume").onchange = async () => {
-  G.prefix = "";
+  G.volumeId = $("#f-volume").value;
+  G.rootId = ""; G.rootPath = ""; G.prefix = "";
   G.page = 1;
-  try { await loadFolders(); await loadImages(); }
-  catch (e) { alert(e.message); }
+  try {
+    if (G.viewMode === "folders") { await loadRoots(); await loadFolders(); }
+    await loadImages();
+  } catch (e) { alert(e.message); }
 };
 $("#f-folder").onchange = async () => {
   const value = $("#f-folder").value;
@@ -154,83 +305,228 @@ $("#f-folder").onchange = async () => {
   catch (e) { alert(e.message); }
 };
 $("#f-up").onclick = async () => {
-  if (!G.prefix) return;
-  G.prefix = G.prefix.includes("/") ? G.prefix.slice(0, G.prefix.lastIndexOf("/")) : "";
+  if (!G.rootId || G.prefix === G.rootPath) return;
+  const suffix = G.prefix.slice(G.rootPath.length).replace(/^\/+/, "");
+  G.prefix = suffix.includes("/")
+    ? G.rootPath + (G.rootPath ? "/" : "") + suffix.slice(0, suffix.lastIndexOf("/"))
+    : G.rootPath;
   G.page = 1;
   try { await loadFolders(); await loadImages(); }
   catch (e) { alert(e.message); }
 };
 
 async function loadImages() {
+  const volumeId = $("#f-volume").value;
+  if (!volumeId) {
+    G.items = []; G.total = 0;
+    $("#grid").innerHTML = '<div class="empty-state">Сначала выберите носитель. В режиме «Все изображения» будут показаны все изображения этого носителя.</div>';
+    $("#pg-info").textContent = "—";
+    $("#pg-prev").disabled = true; $("#pg-next").disabled = true;
+    return;
+  }
+  if (G.viewMode === "folders" && !G.rootId) {
+    G.items = []; G.total = 0;
+    $("#grid").innerHTML = '<div class="empty-state">Выберите папку каталога для просмотра её содержимого.</div>';
+    $("#pg-info").textContent = "—";
+    $("#pg-prev").disabled = true; $("#pg-next").disabled = true;
+    return;
+  }
   const p = new URLSearchParams({ page: G.page, page_size: G.pageSize, order: $("#f-order").value });
-  if ($("#f-volume").value) p.set("volume_id", $("#f-volume").value);
-  if (G.prefix) p.set("prefix", G.prefix);
+  p.set("volume_id", volumeId);
+  if (G.viewMode === "folders" && G.prefix) p.set("prefix", G.prefix);
   if ($("#f-status").value) p.set("status", $("#f-status").value);
   if ($("#f-q").value.trim()) p.set("q", $("#f-q").value.trim());
   const data = await api("/api/images?" + p);
   G.items = data.items; G.total = data.total;
   const grid = $("#grid"); grid.innerHTML = "";
+  if (!G.items.length) {
+    const message = ($("#f-q").value.trim() || $("#f-status").value)
+      ? "Ничего не найдено. Измените запрос или фильтры."
+      : (G.viewMode === "folders" && G.prefix ? "В этой папке пока нет изображений." : "В каталоге пока нет изображений. Добавьте корни и выполните сканирование.");
+    grid.innerHTML = '<div class="empty-state">' + esc(message) + "</div>";
+  }
   for (let i = 0; i < G.items.length; i++) {
     const it = G.items[i];
     const cell = document.createElement("div");
     cell.className = "cell";
-    const thumb = it.scan_status === "ok"
-      ? `/api/images/${it.id}/thumbnail?v=${it.mtime_ns}` : "";
-    cell.innerHTML = `
-      ${thumb ? `<img loading="lazy" src="${thumb}" alt="">` : `<div style="aspect-ratio:1"></div>`}
-      <input type="checkbox" class="sel" ${G.selection.has(it.id) ? "checked" : ""}>
-      <span class="st badge ${it.scan_status}">${it.scan_status}${it.volume_status === "offline" ? " · offline" : ""}</span>
-      <div class="cap" title="${esc(it.relative_path)}">${esc(it.filename)}</div>`;
-    cell.querySelector(".sel").onclick = ev => {
-      ev.stopPropagation();
-      ev.target.checked ? G.selection.add(it.id) : G.selection.delete(it.id);
-      $("#sel-count").textContent = G.selection.size ? `выбрано: ${G.selection.size}` : "";
+    const thumb = `/api/images/${it.id}/thumbnail?v=${it.mtime_ns}`;
+    const parent = it.relative_path.includes("/")
+      ? it.relative_path.slice(0, it.relative_path.lastIndexOf("/")) : "";
+    const statusBadge = it.scan_status !== "ok" || it.volume_status === "offline"
+      ? '<span class="st badge ' + esc(it.scan_status) + '">' + esc(it.scan_status) + (it.volume_status === "offline" ? " · нет связи" : "") + "</span>"
+      : "";
+    cell.innerHTML = '<img loading="lazy" src="' + thumb + '" alt="">' +
+      statusBadge + '<div class="cap" title="' + esc(it.relative_path) + '"><span>' + esc(it.filename) +
+      "</span>" + (parent ? "<small>" + esc(parent) + "</small>" : "") + "</div>";
+    const preview = cell.querySelector("img");
+    preview.onerror = () => {
+      const placeholder = document.createElement("div");
+      placeholder.className = "thumb-placeholder";
+      preview.replaceWith(placeholder);
     };
     cell.onclick = () => openViewer(i);
     grid.appendChild(cell);
   }
   const pages = Math.max(1, Math.ceil(G.total / G.pageSize));
   $("#pg-info").textContent = `${G.page} / ${pages} · всего ${G.total}`;
+  $("#pg-prev").disabled = G.page <= 1;
+  $("#pg-next").disabled = G.page >= pages;
 }
-$("#f-apply").onclick = async () => { G.page = 1; try { await loadFolders(); await loadImages(); } catch (e) { alert(e.message); } };
+$("#f-apply").onclick = async () => { G.page = 1; try { if (G.viewMode === "folders") await loadFolders(); await loadImages(); } catch (e) { alert(e.message); } };
+$("#f-view-all").onclick = async () => {
+  G.viewMode = "all";
+  $("#f-view-all").classList.add("active"); $("#f-view-folders").classList.remove("active");
+  $("#folder-controls").hidden = true;
+  G.page = 1;
+  try { await loadImages(); } catch (e) { status(e.message); }
+};
+$("#f-view-folders").onclick = async () => {
+  G.viewMode = "folders";
+  $("#f-view-folders").classList.add("active"); $("#f-view-all").classList.remove("active");
+  $("#folder-controls").hidden = false;
+  G.page = 1;
+  try { await loadRoots(); await loadFolders(); await loadImages(); } catch (e) { status(e.message); }
+};
+$("#f-q").addEventListener("keydown", e => {
+  if (e.key === "Enter") { e.preventDefault(); $("#f-apply").click(); }
+});
 $("#pg-prev").onclick = () => { if (G.page > 1) { G.page--; loadImages(); } };
 $("#pg-next").onclick = () => { if (G.page * G.pageSize < G.total) { G.page++; loadImages(); } };
 
 const V = { idx: 0, scale: 1, tx: 0, ty: 0, drag: null };
 function vTransform() {
-  $("#viewer-img").style.transform = `translate(${V.tx}px,${V.ty}px) scale(${V.scale})`;
+  $("#viewer-img").style.transform = "translate(" + V.tx + "px," + V.ty + "px) scale(" + V.scale + ")";
+}
+function updateViewerNav() {
+  const absolute = (G.page - 1) * G.pageSize + V.idx;
+  $("#viewer-counter").textContent = G.total ? (absolute + 1) + " / " + G.total : "0 / 0";
+  $("#viewer-prev").disabled = absolute <= 0;
+  $("#viewer-next").disabled = absolute >= G.total - 1;
 }
 async function openViewer(i) {
   V.idx = i; V.scale = 1; V.tx = V.ty = 0;
   const it = G.items[i];
+  if (!it) return;
   $("#viewer").hidden = false;
+  $("#viewer-loading").hidden = false;
+  $("#viewer-loading").textContent = "Загрузка оригинала…";
+  $("#viewer-error").hidden = true;
+  $("#viewer-meta").textContent = "Загрузка метаданных…";
   const img = $("#viewer-img");
-  img.src = it.scan_status === "ok" && it.volume_status === "online"
-    ? `/api/images/${it.id}/original` : "";
-  vTransform();
-  const meta = await api(`/api/images/${it.id}`);
-  let exif = {};
-  try { exif = JSON.parse(meta.exif_json || "{}"); } catch {}
-  $("#viewer-meta").innerHTML = `
-    <h3>${esc(meta.filename)}</h3>
-    <p class="muted">${esc(meta.volume_label || "")} (${meta.volume_status})<br>/${esc(meta.relative_path)}</p>
-    <p>${meta.width}×${meta.height} · ${esc(meta.format)} · ${esc(meta.mode)}<br>
-    ${(meta.file_size / 1024).toFixed(1)} KB · orientation ${meta.orientation}<br>
-    created: ${esc(meta.created_at_fs || "?")}</p>
-    <h4>EXIF</h4><pre>${esc(JSON.stringify(exif, null, 2))}</pre>`;
+  img.onload = () => { img.hidden = false; $("#viewer-loading").hidden = true; $("#viewer-error").hidden = true; };
+  img.hidden = false;
+  img.onerror = () => {
+    img.hidden = true;
+    $("#viewer-loading").hidden = true; $("#viewer-error").hidden = false;
+    $("#viewer-error").textContent = it.volume_status === "offline"
+      ? "Носитель недоступен. Подключите его и обновите каталог."
+      : (it.scan_status === "missing" ? "Файл отсутствует на диске." : "Предпросмотр недоступен: файл повреждён или не поддерживается браузером.");
+  };
+  img.removeAttribute("src");
+  if (it.volume_status === "online" && it.scan_status !== "missing") img.src = "/api/images/" + it.id + "/original";
+  else {
+    $("#viewer-loading").hidden = true; $("#viewer-error").hidden = false;
+    $("#viewer-error").textContent = it.volume_status === "offline"
+      ? "Носитель недоступен. Подключите его и обновите каталог." : "Файл отсутствует на диске.";
+  }
+  vTransform(); updateViewerNav();
+  try {
+    const meta = await api("/api/images/" + it.id);
+    let exif = {};
+    try { exif = JSON.parse(meta.exif_json || "{}"); } catch {}
+    const dimensions = meta.width != null && meta.height != null ? meta.width + "×" + meta.height : "размер неизвестен";
+    const fileSize = meta.file_size != null && Number.isFinite(Number(meta.file_size)) ? (Number(meta.file_size) / 1024).toFixed(1) + " KB" : "размер файла неизвестен";
+    const technical = [dimensions, meta.format, meta.mode].filter(Boolean).join(" · ");
+    $("#viewer-meta").innerHTML =
+      "<h3>" + esc(meta.filename || it.filename) + "</h3>" +
+      '<p class="muted">' + esc(meta.volume_label || "") + " (" + esc(meta.volume_status || it.volume_status) + ")<br>/" + esc(meta.relative_path || it.relative_path) + "</p>" +
+      "<p>" + esc(technical || "Технические данные недоступны") + "<br>" +
+      esc(fileSize) + " · ориентация " + esc(meta.orientation ?? "—") + "<br>дата файла: " + esc(fmtDate(meta.created_at_fs)) + "</p>" +
+      "<h4>EXIF</h4><pre>" + esc(JSON.stringify(exif, null, 2)) + "</pre>";
+  } catch (err) {
+    $("#viewer-meta").innerHTML = '<p class="err">Не удалось загрузить метаданные: ' + esc(err.message) + "</p>";
+  }
 }
-function vStep(d) {
+async function vStep(d) {
   const n = V.idx + d;
-  if (n >= 0 && n < G.items.length) openViewer(n);
+  if (n >= 0 && n < G.items.length) { await openViewer(n); return; }
+  if (d > 0 && G.page * G.pageSize < G.total) {
+    G.page++; await loadImages(); if (G.items.length) await openViewer(0);
+  } else if (d < 0 && G.page > 1) {
+    G.page--; await loadImages(); if (G.items.length) await openViewer(G.items.length - 1);
+  }
 }
 $("#viewer-close").onclick = () => { $("#viewer").hidden = true; };
-$("#viewer-prev").onclick = () => vStep(-1);
-$("#viewer-next").onclick = () => vStep(1);
+$("#viewer-open-folder").onclick = async () => {
+  const item = G.items[V.idx];
+  if (!item) return;
+  try {
+    const volumeId = item.volume_id;
+    if (!volumeId) throw new Error("У изображения не указан носитель.");
+
+    const { items: roots } = await api("/api/volumes/" + volumeId + "/roots");
+    const rel = (item.relative_path || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    const candidates = roots.filter(root => {
+      const base = (root.relative_path || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+      const path = rel.toLowerCase(), rootPath = base.toLowerCase();
+      return !rootPath || path === rootPath || path.startsWith(rootPath + "/");
+    }).sort((a, b) => (b.relative_path || "").length - (a.relative_path || "").length);
+
+    const root = candidates[0];
+    if (!root) {
+      status("Не удалось определить папку каталога для этого изображения. Режим галереи не изменён.");
+      return;
+    }
+
+    // Set the volume, root and parent path together. Do not rely on the previous
+    // dropdown state or on loadRoots() to infer which root should be selected.
+    $("#f-volume").value = volumeId;
+    G.volumeId = volumeId;
+    G.rootId = root.id;
+    G.rootPath = (root.relative_path || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    const slash = rel.lastIndexOf("/");
+    const parent = slash >= 0 ? rel.slice(0, slash) : "";
+    const base = G.rootPath;
+    G.prefix = (!base || parent.toLowerCase() === base.toLowerCase() ||
+      parent.toLowerCase().startsWith(base.toLowerCase() + "/")) ? parent : base;
+    G.page = 1;
+
+    const rootSelect = $("#f-root");
+    rootSelect.innerHTML = '<option value="">выберите папку каталога…</option>' +
+      roots.map(entry => '<option value="' + esc(entry.id) + '">' +
+        esc(entry.relative_path ? "/" + entry.relative_path : "/ (весь носитель)") + '</option>').join("");
+    rootSelect.disabled = roots.length === 0;
+    rootSelect.value = root.id;
+    if (rootSelect.value !== root.id) throw new Error("Не удалось выбрать папку каталога в списке.");
+
+    G.viewMode = "folders";
+    $("#f-view-folders").classList.add("active");
+    $("#f-view-all").classList.remove("active");
+    $("#folder-controls").hidden = false;
+
+    if (activeTab !== "gallery") {
+      activeTab = "gallery";
+      document.querySelectorAll('nav button[data-tab]').forEach(button =>
+        button.classList.toggle("active", button.dataset.tab === "gallery"));
+      document.querySelectorAll("section").forEach(section =>
+        section.hidden = section.id !== "tab-gallery");
+    }
+    $("#viewer").hidden = true;
+    await loadFolders();
+    await loadImages();
+    status("Открыта папка изображения: /" + G.prefix);
+  } catch (err) {
+    status("Не удалось открыть папку: " + err.message);
+  }
+};
+const safeVStep = d => vStep(d).catch(err => status("Не удалось перейти к изображению: " + err.message));
+$("#viewer-prev").onclick = () => safeVStep(-1);
+$("#viewer-next").onclick = () => safeVStep(1);
 document.addEventListener("keydown", e => {
   if ($("#viewer").hidden) return;
   if (e.key === "Escape") $("#viewer").hidden = true;
-  if (e.key === "ArrowLeft") vStep(-1);
-  if (e.key === "ArrowRight") vStep(1);
+  if (e.key === "ArrowLeft") { e.preventDefault(); safeVStep(-1); }
+  if (e.key === "ArrowRight") { e.preventDefault(); safeVStep(1); }
 });
 $("#viewer-img-wrap").addEventListener("wheel", e => {
   e.preventDefault();
@@ -241,20 +537,56 @@ $("#viewer-img-wrap").addEventListener("mousedown", e => { V.drag = { x: e.clien
 window.addEventListener("mousemove", e => { if (V.drag) { V.tx = e.clientX - V.drag.x; V.ty = e.clientY - V.drag.y; vTransform(); } });
 window.addEventListener("mouseup", () => { V.drag = null; });
 
+async function watchScan(rootId, jobId) {
+  while (activeScans.get(rootId) === jobId) {
+    await new Promise(resolve => setTimeout(resolve, 900));
+    const job = await api("/api/jobs/" + jobId);
+    if (job.status === "pending" || job.status === "running") {
+      status("Сканирование: " + (job.progress_msg || "подготовка…"));
+      if (activeTab === "volumes") await loadVolumes();
+      continue;
+    }
+    activeScans.delete(rootId);
+    await loadVolumes();
+    if (activeTab === "gallery") {
+      if (G.viewMode === "folders") await loadFolders();
+      await loadImages();
+    }
+    if (job.status === "completed") {
+      let result = {};
+      try { result = JSON.parse(job.result_json || "{}"); } catch {}
+      status("Сканирование завершено: " + (result.files ?? 0) + " файлов, новых " + (result.new ?? 0) + ", изменено " + (result.changed ?? 0) + ". Миниатюры создаются в фоне.");
+    } else {
+      status("Сканирование " + jobStatus(job.status) + (job.error ? ": " + job.error : ""));
+    }
+    return;
+  }
+}
+
 async function loadJobs() {
   const { items, paused } = await api("/api/jobs?limit=100");
-  $("#queue-state").textContent = paused ? "очередь на паузе" : "очередь работает";
+  $("#queue-state").textContent = paused ? "Очередь приостановлена" : "Очередь работает";
+  const filter = $("#jobs-filter").value;
+  const visible = items.filter(j => {
+    if (filter === "active") return ["pending", "running"].includes(j.status);
+    if (filter === "done") return ["completed", "cancelled"].includes(j.status);
+    if (filter === "failed") return j.status === "failed";
+    return true;
+  });
   const tb = $("#jobs-table tbody");
-  tb.innerHTML = items.map(j => `<tr>
-    <td>${esc(j.kind)}</td><td><span class="badge ${esc(j.status)}">${j.status}</span></td>
-    <td><progress max="1" value="${j.progress ?? 0}"></progress></td>
-    <td class="muted">${esc(j.error || j.progress_msg || "")}</td>
-    <td class="muted">${esc(j.created_at)}</td>
-    <td>${["pending", "running"].includes(j.status) ? `<button data-jid="${j.id}">Cancel</button>` : ""}</td>
-  </tr>`).join("");
+  tb.innerHTML = visible.map(j => {
+    const cancel = ["pending", "running"].includes(j.status) ? '<button data-jid="' + j.id + '">Отменить</button>' : "";
+    const progress = ["pending", "running"].includes(j.status) ? '<progress max="1" value="' + (j.progress ?? 0) + '"></progress>' : "—";
+    return "<tr><td>" + esc(jobKind(j.kind)) + '<small class="job-detail">' + esc(jobDetails(j)) + "</small></td>" +
+      '<td><span class="badge ' + esc(j.status) + '">' + esc(jobStatus(j.status)) + "</span></td>" +
+      "<td>" + progress + '</td><td class="muted">' + esc(j.error || j.progress_msg || "") + "</td>" +
+      '<td class="muted">' + esc(fmtDate(j.created_at)) + "</td><td>" + cancel + "</td></tr>";
+  }).join("");
+  if (!visible.length) tb.innerHTML = '<tr><td colspan="6" class="empty-cell">Нет заданий в этой категории.</td></tr>';
   const active = items.filter(j => ["pending", "running"].includes(j.status)).length;
-  $("#jobs-badge").textContent = active ? `(${active})` : "";
+  $("#jobs-badge").textContent = active ? "(" + active + ")" : "";
 }
+$("#jobs-filter").onchange = () => loadJobs().catch(e => status(e.message));
 $("#jobs-table").onclick = async e => {
   const b = e.target.closest("button"); if (!b) return;
   await api(`/api/jobs/${b.dataset.jid}/cancel`, { method: "POST" }); loadJobs();

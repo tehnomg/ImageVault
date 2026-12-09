@@ -2,9 +2,9 @@ name: ImageVault Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
   pull_request:
-    branches: [main]
+    branches: [main, "feat/**"]
 
 jobs:
   test:
@@ -28,6 +28,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+
+      - name: Check browser JavaScript syntax
+        run: node --check web/app.js
 
       - name: Run tests
         run: python -m pytest tests -q
