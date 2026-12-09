@@ -15,8 +15,9 @@ def list_images(volume_id: str | None = None, status: str | None = None,
                            order=order, direction=direction, page=page, page_size=page_size)
 
 @router.get("/images/folders")
-def list_image_folders(volume_id: str, prefix: str | None = None, cat=Depends(get_catalog)):
-    return {"items": cat.list_image_folders(volume_id, prefix)}
+def list_image_folders(volume_id: str, prefix: str | None = None,
+                       root_id: str | None = None, cat=Depends(get_catalog)):
+    return {"items": cat.list_image_folders(volume_id, prefix, root_id)}
 
 
 @router.get("/images/{iid}")

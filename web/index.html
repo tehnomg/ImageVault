@@ -8,12 +8,12 @@
 <body>
 <nav>
   <span class="logo">ImageVault</span>
-  <button data-tab="volumes" class="active">Volumes</button>
-  <button data-tab="gallery">Gallery</button>
-  <button data-tab="jobs">Jobs <span id="jobs-badge"></span></button>
+  <button data-tab="volumes" class="active">Носители</button>
+  <button data-tab="gallery">Галерея</button>
+  <button data-tab="jobs">Задания <span id="jobs-badge"></span></button>
   <span class="spacer"></span>
   <span id="status-line"></span>
-  <button id="logout" hidden>Logout</button>
+  <button id="logout" hidden>Выйти</button>
 </nav>
 <section id="tab-volumes">
   <div class="panel">
@@ -21,16 +21,24 @@
     <input id="vol-path" placeholder="E:\ или E:\Images\References" size="50">
     <label><input type="checkbox" id="vol-marker"> записать маркер в корень диска
       (рекомендуется для сменных)</label>
-    <button id="vol-register">Register</button>
+    <button id="vol-register">Зарегистрировать</button>
   </div>
   <div id="volumes-list"></div>
 </section>
 <section id="tab-gallery" hidden>
   <div class="panel controls">
-    <select id="f-volume"><option value="">все диски</option></select>
-    <button id="f-up" type="button" title="На уровень выше" disabled>↑</button>
-    <span id="f-folder-label" class="muted">/</span>
-    <select id="f-folder" disabled><option value="">выберите диск</option></select>
+    <select id="f-volume"><option value="">выберите носитель</option></select>
+    <div class="mode-switch" aria-label="Режим просмотра">
+      <button id="f-view-all" class="active" type="button">Все изображения</button>
+      <button id="f-view-folders" type="button">По папкам</button>
+    </div>
+    <div id="folder-controls" hidden>
+      <select id="f-root" disabled><option value="">сначала выберите носитель</option></select>
+      <button id="f-up" type="button" title="На уровень выше" disabled>↑</button>
+      <div id="f-breadcrumb" class="breadcrumb" aria-label="Путь к текущей папке"></div>
+      <select id="f-folder" disabled><option value="">сначала выберите носитель</option></select>
+      <span id="f-folder-help" class="muted">Выберите папку каталога и переходите по вложенным папкам.</span>
+    </div>
     <select id="f-status">
       <option value="">все статусы</option>
       <option value="ok">ok</option><option value="corrupt">corrupt</option>
@@ -42,7 +50,6 @@
       <option value="size">по размеру</option>
     </select>
     <button id="f-apply">Применить</button>
-    <span id="sel-count"></span>
   </div>
   <div id="grid"></div>
   <div class="pager">
@@ -53,18 +60,19 @@
   <div class="panel">
     <button id="jobs-pause">Пауза очереди</button>
     <button id="jobs-resume">Продолжить</button>
+    <select id="jobs-filter" aria-label="Фильтр заданий"><option value="all">Все задания</option><option value="active">Активные</option><option value="done">Завершённые</option><option value="failed">С ошибками</option></select>
     <span id="queue-state"></span>
   </div>
   <table id="jobs-table">
-    <thead><tr><th>kind</th><th>status</th><th>progress</th><th>message / error</th>
-    <th>created</th><th></th></tr></thead>
+    <thead><tr><th>Задание</th><th>Состояние</th><th>Прогресс</th><th>Сообщение / ошибка</th>
+    <th>Создано</th><th></th></tr></thead>
     <tbody></tbody>
   </table>
 </section>
 <div id="viewer" hidden>
-  <div id="viewer-img-wrap"><img id="viewer-img" alt=""></div>
+  <div id="viewer-img-wrap"><img id="viewer-img" alt=""><div id="viewer-loading" class="viewer-message">Загрузка оригинала…</div><div id="viewer-error" class="viewer-message err" hidden></div></div>
   <aside id="viewer-info">
-    <button id="viewer-close">✕ (Esc)</button>
+    <div class="viewer-toolbar"><span id="viewer-counter" class="muted">— / —</span><button id="viewer-open-folder" type="button">Открыть папку</button><button id="viewer-close">Закрыть (Esc)</button></div>
     <div id="viewer-meta"></div>
   </aside>
   <button id="viewer-prev" class="vnav">‹</button>

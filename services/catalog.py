@@ -62,7 +62,159 @@ class CatalogService:
         rid = repo.insert_root(conn, vid, rel)
         return repo.get_root(conn, rid)
 
-    def list_roots(self, vid): return repo.list_roots(self.db.conn(), vid)
+    def add_roots(self, vid, relative_paths: list[str]):
+        """Register a sibling set atomically with respect to overlap validation."""
+        conn = self.db.conn()
+        volume = repo.get_volume(conn, vid)
+        if not volume:
+            raise ServiceError("not_found", "volume not found")
+        if not isinstance(relative_paths, list) or not relative_paths:
+            raise ServiceError("bad_request", "select at least one folder")
+
+        normalized = []
+        seen = set()
+        for raw in relative_paths:
+            if not isinstance(raw, str):
+                raise ServiceError("bad_request", "invalid folder path")
+            raw = raw.replace("\\\\", "/").replace("\\", "/")
+            p = safe_join(Path(volume["anchor"]), raw)
+            if not p.is_dir():
+                raise ServiceError("bad_request", f"not a directory: {raw}")
+            rel = "/".join(part for part in raw.split("/") if part not in ("", "."))
+            key = path_key(rel)
+            if key not in seen:
+                normalized.append((rel, key))
+                seen.add(key)
+
+        roots = repo.list_roots(conn, vid)
+        existing = [(r, path_key(r["relative_path"])) for r in roots]
+        # Validate the entire batch before inserting anything.
+        for i, (rel, key) in enumerate(normalized):
+            for root, root_key in existing:
+                if root_key == key:
+                    continue
+                if _root_paths_overlap(root["relative_path"], rel):
+                    raise ServiceError(
+                        "conflict",
+                        f"folder overlaps an existing registered root: {root['relative_path'] or '.'}",
+                    )
+            for other_rel, other_key in normalized[:i]:
+                if _root_paths_overlap(other_rel, rel):
+                    raise ServiceError("conflict", "selected folders overlap each other")
+        added = []
+        skipped = []
+        with self.db.tx() as tx:
+            for rel, key in normalized:
+                match = next((r for r in roots if path_key(r["relative_path"]) == key), None)
+                if match:
+                    skipped.append(match)
+                else:
+                    rid = repo.insert_root(tx, vid, rel)
+                    added.append(repo.get_root(tx, rid))
+        return {"added": added, "skipped": skipped}
+
+    def list_roots(self, vid):
+        conn = self.db.conn()
+        volume = repo.get_volume(conn, vid)
+        if not volume:
+            raise ServiceError("not_found", "volume not found")
+        roots = repo.list_roots(conn, vid)
+        for root in roots:
+            latest_scan = repo.latest_scan_job(conn, root["id"])
+            root["last_scan_status"] = latest_scan["status"] if latest_scan else None
+            root["last_scan_error"] = latest_scan["error"] if latest_scan else None
+            if volume["status"] != "online":
+                root["availability"] = "offline"
+            else:
+                try:
+                    root["availability"] = (
+                        "available" if safe_join(Path(volume["anchor"]), root["relative_path"]).is_dir()
+                        else "missing"
+                    )
+                except Exception:
+                    root["availability"] = "missing"
+        return roots
+
+    def list_image_folders(self, volume_id, prefix=None, root_id=None):
+        conn = self.db.conn()
+        volume = repo.get_volume(conn, volume_id)
+        if not volume:
+            raise ServiceError("not_found", "volume not found")
+        root = repo.get_root(conn, root_id) if root_id else None
+        if root and root["volume_id"] != volume_id:
+            raise ServiceError("bad_request", "root does not belong to this volume")
+        folders = repo.list_image_folders(conn, volume_id, prefix)
+        for folder in folders:
+            if volume["status"] != "online":
+                folder["availability"] = "offline"
+                continue
+            try:
+                exists = safe_join(Path(volume["anchor"]), folder["path"]).is_dir()
+            except Exception:
+                exists = False
+            if not exists:
+                folder["availability"] = "missing"
+            elif root and root["last_scan_at"] and folder["present_count"] == 0:
+                folder["availability"] = "empty"
+            else:
+                folder["availability"] = "available"
+        return folders
+
+    def cleanup_preview(self, root_id):
+        conn = self.db.conn()
+        root = repo.get_root(conn, root_id)
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        volume = repo.get_volume(conn, root["volume_id"])
+        if not volume:
+            raise ServiceError("not_found", "volume not found")
+        relative_path = "/".join(
+            part for part in (root["relative_path"] or "").replace("\\", "/").split("/")
+            if part not in ("", ".")
+        )
+        count = len(repo.image_ids_under_path(conn, root["volume_id"], relative_path))
+        return {
+            "root_id": root_id,
+            "volume_id": root["volume_id"],
+            "relative_path": relative_path,
+            "image_count": count,
+            "originals_untouched": True,
+        }
+
+    def remove_root(self, root_id):
+        preview = self.cleanup_preview(root_id)
+        thumb_ids = []
+        with self.db.tx() as tx:
+            root = repo.get_root(tx, root_id)
+            if not root:
+                raise ServiceError("not_found", "root not found")
+            if repo.has_active_scan(tx, root_id):
+                raise ServiceError("conflict", "Нельзя убирать папку из каталога во время сканирования. Дождитесь окончания задания.")
+            thumb_ids = repo.image_ids_under_path(tx, root["volume_id"], preview["relative_path"])
+            deleted = repo.delete_images(tx, thumb_ids)
+            tx.execute("DELETE FROM roots WHERE id=?", (root_id,))
+
+        thumb_errors = 0
+        removed_thumbnails = 0
+        for iid in thumb_ids:
+            thumb = image_loader.thumb_path(self.cfg, iid)
+            try:
+                if thumb.exists():
+                    thumb.unlink()
+                    removed_thumbnails += 1
+                try:
+                    thumb.parent.rmdir()  # Remove an empty hash bucket only.
+                except OSError:
+                    pass
+            except OSError:
+                thumb_errors += 1
+                log.exception("could not remove thumbnail for deleted catalog image %s", iid)
+        return {
+            **preview,
+            "deleted_images": deleted,
+            "deleted_thumbnails": removed_thumbnails,
+            "thumbnail_cleanup_errors": thumb_errors,
+        }
 
     def request_scan(self, root_id) -> str:
         conn = self.db.conn()
@@ -72,9 +224,14 @@ class CatalogService:
         v = repo.get_volume(conn, root["volume_id"])
         if not v or v["status"] != "online":
             raise ServiceError("offline", "volume is offline")
-        if repo.has_active_scan(conn, root_id):
-            raise ServiceError("conflict", "scan already queued or running for this root")
-        return repo.create_job(conn, "scan_root", {"root_id": root_id}, priority=10)
+        with self.db.tx() as tx:
+            # Serialize scan enqueue with catalog cleanup so a scan cannot start
+            # against a root while it is being removed.
+            if not repo.get_root(tx, root_id):
+                raise ServiceError("not_found", "root not found")
+            if repo.has_active_scan(tx, root_id):
+                raise ServiceError("conflict", "scan already queued or running for this root")
+            return repo.create_job(tx, "scan_root", {"root_id": root_id}, priority=10)
 
     def run_scan(self, payload, ctx):
         conn = self.db.conn()
@@ -102,12 +259,16 @@ class CatalogService:
             repo.update_image(self.db.conn(), iid, scan_status="corrupt")
             log.warning("thumbnail failed for %s: %s", iid, e)
             return {"skipped": "corrupt"}
+        # A catalog cleanup may have removed the image while this worker was
+        # decoding it. Never leave a thumbnail for a row that no longer exists.
+        if not repo.get_image(self.db.conn(), iid):
+            dst.unlink(missing_ok=True)
+            ctx.checkpoint()
+            return {"skipped": "removed"}
+        ctx.checkpoint()
         return {"thumbnail": str(dst)}
 
     def list_images(self, **kw): return repo.list_images(self.db.conn(), **kw)
-
-    def list_image_folders(self, volume_id, prefix=None):
-        return repo.list_image_folders(self.db.conn(), volume_id, prefix)
 
     def get_image(self, iid):
         row = repo.get_image(self.db.conn(), iid)

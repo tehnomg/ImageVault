@@ -108,18 +108,13 @@ def list_images(conn, volume_id=None, status=None, q=None, prefix=None,
     return {"total": total, "page": page, "page_size": page_size, "items": rows}
 
 def list_image_folders(conn, volume_id, prefix=None):
-    """List indexed child folders for one volume; empty/unindexed folders are omitted."""
+    """List indexed child folders, including paths whose originals are now missing."""
     prefix = (prefix or "").replace("\\", "/").strip("/")
-    sql = "SELECT relative_path FROM images WHERE volume_id=? AND scan_status!='missing'"
-    params = [volume_id]
-    if prefix:
-        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        sql += " AND relative_path LIKE ? ESCAPE '\\'"
-        params.append(escaped + "/%")
-
-    folders = {}
     prefix_key = prefix.casefold() if os.name == "nt" else prefix
-    for row in conn.execute(sql, params):
+    folders = {}
+    for row in conn.execute(
+        "SELECT relative_path, scan_status FROM images WHERE volume_id=?", (volume_id,)
+    ):
         rel = row["relative_path"].replace("\\", "/")
         rel_key = rel.casefold() if os.name == "nt" else rel
         if prefix:
@@ -135,8 +130,57 @@ def list_image_folders(conn, volume_id, prefix=None):
         name = parts[0]
         path = f"{prefix}/{name}" if prefix else name
         key = path.casefold() if os.name == "nt" else path
-        folders.setdefault(key, {"name": name, "path": path})
+        item = folders.setdefault(key, {
+            "name": name, "path": path, "indexed_count": 0, "present_count": 0,
+        })
+        item["indexed_count"] += 1
+        if row["scan_status"] != "missing":
+            item["present_count"] += 1
     return sorted(folders.values(), key=lambda item: (item["name"].casefold(), item["path"].casefold()))
+
+
+def image_ids_under_path(conn, volume_id, relative_path: str) -> list[str]:
+    """Return indexed image IDs at a path and below it; never touches source files."""
+    rel = (relative_path or "").replace("\\", "/").strip("/")
+    if not rel:
+        rows = conn.execute("SELECT id FROM images WHERE volume_id=?", (volume_id,))
+    else:
+        escaped = rel.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        rows = conn.execute(
+            f"SELECT id FROM images WHERE volume_id=? AND "
+            f"(relative_path{NOCASE}=? OR relative_path{NOCASE} LIKE ? ESCAPE '\\')",
+            (volume_id, rel, escaped + "/%"),
+        )
+    return [row["id"] for row in rows]
+
+
+def delete_images(conn, image_ids) -> int:
+    """Delete catalog rows and dependent records in caller-owned transaction."""
+    ids = list(image_ids)
+    deleted = 0
+    batch_size = 400
+    now = utcnow()
+    for offset in range(0, len(ids), batch_size):
+        batch = ids[offset:offset + batch_size]
+        marks = ",".join("?" for _ in batch)
+        conn.execute(f"DELETE FROM images_fts WHERE image_id IN ({marks})", batch)
+        # Queued thumbnails must not run after catalog removal. A running worker
+        # gets a cancellation request and performs a post-write existence check.
+        conn.execute(
+            f"UPDATE jobs SET status='cancelled', finished_at=?, heartbeat_at=? "
+            f"WHERE kind='thumbnail' AND status='pending' "
+            f"AND json_extract(payload_json,'$.image_id') IN ({marks})",
+            (now, now, *batch),
+        )
+        conn.execute(
+            f"UPDATE jobs SET cancel_requested=1 "
+            f"WHERE kind='thumbnail' AND status='running' "
+            f"AND json_extract(payload_json,'$.image_id') IN ({marks})",
+            batch,
+        )
+        cur = conn.execute(f"DELETE FROM images WHERE id IN ({marks})", batch)
+        deleted += cur.rowcount
+    return deleted
 
 
 def delete_fingerprints(conn, iid):
@@ -182,6 +226,13 @@ def finish_job(conn, jid, status, error=None, result=None):
     conn.execute("UPDATE jobs SET status=?, error=?, result_json=?, finished_at=?, heartbeat_at=? "
                  "WHERE id=?", (status, error, json.dumps(result) if result is not None else None,
                                 utcnow(), utcnow(), jid))
+
+def latest_scan_job(conn, root_id):
+    return _row(conn.execute(
+        "SELECT status, error, finished_at FROM jobs WHERE kind='scan_root' "
+        "AND json_extract(payload_json,'$.root_id')=? ORDER BY created_at DESC LIMIT 1",
+        (root_id,),
+    ).fetchone())
 
 def has_active_scan(conn, root_id) -> bool:
     r = conn.execute("SELECT 1 FROM jobs WHERE kind='scan_root' AND status IN ('pending','running') "
