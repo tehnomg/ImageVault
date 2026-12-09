@@ -1182,7 +1182,8 @@ class CatalogService:
     ):
         rows = self.db.conn().execute(
             "SELECT f.image_id, f.sha256, f.pixel_hash, f.pixel_width, "
-            "f.pixel_height, f.pixel_mode, f.phash, f.dhash, f.algo_version "
+            "f.pixel_height, f.pixel_mode, f.phash, f.dhash, f.algo_version, "
+            "i.relative_path, v.anchor AS volume_anchor "
             "FROM fingerprints f JOIN images i ON i.id=f.image_id "
             "JOIN volumes v ON v.id=i.volume_id "
             "WHERE i.scan_status='ok' AND v.status='online' "
@@ -1200,8 +1201,14 @@ class CatalogService:
         )
         visual_truncated = len(visual) > 2000
 
-        # A cached fingerprint is not evidence that the file is still unchanged.
-        # Re-hash every image participating in a candidate before returning a hit.
+        # A cached fingerprint is not evidence that the file is still
+        # unchanged. Re-hash every image participating in a candidate before
+        # returning a hit. The probe is read-only: it resolves the path with
+        # safe_join instead of image_file(), which would otherwise write
+        # scan_status='missing' into the catalogue when the file vanished.
+        # A vanished file or a hash mismatch only marks the image stale in
+        # this response; the scan, fingerprint and confirmation jobs own the
+        # persistent cleanup.
         by_id = {row["image_id"]: row for row in records}
         freshness = {}
         stale_ids = set()
@@ -1210,8 +1217,10 @@ class CatalogService:
                 if iid in freshness:
                     continue
                 try:
-                    source = self.image_file(iid)
-                    fresh = fingerprints.verify_source_hash(
+                    source = safe_join(
+                        Path(by_id[iid]["volume_anchor"]), by_id[iid]["relative_path"]
+                    )
+                    fresh = source.is_file() and fingerprints.verify_source_hash(
                         source, by_id[iid]["sha256"] or ""
                     )
                 except (OSError, ServiceError):
