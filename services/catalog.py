@@ -106,6 +106,9 @@ class CatalogService:
 
     def list_images(self, **kw): return repo.list_images(self.db.conn(), **kw)
 
+    def list_image_folders(self, volume_id, prefix=None):
+        return repo.list_image_folders(self.db.conn(), volume_id, prefix)
+
     def get_image(self, iid):
         row = repo.get_image(self.db.conn(), iid)
         if not row:

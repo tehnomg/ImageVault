@@ -107,6 +107,38 @@ def list_images(conn, volume_id=None, status=None, q=None, prefix=None,
         (*params, page_size, (page - 1) * page_size)))
     return {"total": total, "page": page, "page_size": page_size, "items": rows}
 
+def list_image_folders(conn, volume_id, prefix=None):
+    """List indexed child folders for one volume; empty/unindexed folders are omitted."""
+    prefix = (prefix or "").replace("\\", "/").strip("/")
+    sql = "SELECT relative_path FROM images WHERE volume_id=? AND scan_status!='missing'"
+    params = [volume_id]
+    if prefix:
+        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        sql += " AND relative_path LIKE ? ESCAPE '\\'"
+        params.append(escaped + "/%")
+
+    folders = {}
+    prefix_key = prefix.casefold() if os.name == "nt" else prefix
+    for row in conn.execute(sql, params):
+        rel = row["relative_path"].replace("\\", "/")
+        rel_key = rel.casefold() if os.name == "nt" else rel
+        if prefix:
+            marker = prefix_key + "/"
+            if not rel_key.startswith(marker):
+                continue
+            suffix = rel[len(prefix) + 1:]
+        else:
+            suffix = rel
+        parts = suffix.split("/")
+        if len(parts) < 2 or not parts[0]:
+            continue
+        name = parts[0]
+        path = f"{prefix}/{name}" if prefix else name
+        key = path.casefold() if os.name == "nt" else path
+        folders.setdefault(key, {"name": name, "path": path})
+    return sorted(folders.values(), key=lambda item: (item["name"].casefold(), item["path"].casefold()))
+
+
 def delete_fingerprints(conn, iid):
     conn.execute("DELETE FROM fingerprints WHERE image_id=?", (iid,))
 

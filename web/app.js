@@ -59,7 +59,7 @@ document.querySelectorAll("nav button[data-tab]").forEach(b => b.onclick = () =>
   document.querySelectorAll("nav button[data-tab]").forEach(x => x.classList.toggle("active", x === b));
   document.querySelectorAll("section").forEach(s => s.hidden = s.id !== "tab-" + activeTab);
   if (activeTab === "volumes") loadVolumes();
-  if (activeTab === "gallery") loadImages();
+  if (activeTab === "gallery") { loadFolders().then(loadImages).catch(e => alert(e.message)); }
   if (activeTab === "jobs") loadJobs();
 });
 
@@ -117,10 +117,54 @@ $("#volumes-list").onclick = async e => {
   } catch (err) { alert(err.message); }
 };
 
-const G = { page: 1, pageSize: 60, total: 0, items: [], selection: new Set() };
+const G = { page: 1, pageSize: 60, total: 0, items: [], selection: new Set(), prefix: "" };
+async function loadFolders() {
+  const volumeId = $("#f-volume").value;
+  const select = $("#f-folder");
+  const up = $("#f-up");
+  if (!volumeId) {
+    select.disabled = true;
+    select.innerHTML = '<option value="">сначала выберите диск</option>';
+    $("#f-folder-label").textContent = "/";
+    up.disabled = true;
+    return;
+  }
+  const p = new URLSearchParams({ volume_id: volumeId });
+  if (G.prefix) p.set("prefix", G.prefix);
+  const { items } = await api("/api/images/folders?" + p);
+  select.innerHTML = '<option value="">папки…</option>' +
+    items.map(folder => `<option value="${esc(folder.path)}">${esc(folder.name)}</option>`).join("");
+  select.disabled = items.length === 0;
+  $("#f-folder-label").textContent = G.prefix ? "/" + esc(G.prefix) : "/";
+  up.disabled = !G.prefix;
+}
+
+$("#f-volume").onchange = async () => {
+  G.prefix = "";
+  G.page = 1;
+  try { await loadFolders(); await loadImages(); }
+  catch (e) { alert(e.message); }
+};
+$("#f-folder").onchange = async () => {
+  const value = $("#f-folder").value;
+  if (!value) return;
+  G.prefix = value;
+  G.page = 1;
+  try { await loadFolders(); await loadImages(); }
+  catch (e) { alert(e.message); }
+};
+$("#f-up").onclick = async () => {
+  if (!G.prefix) return;
+  G.prefix = G.prefix.includes("/") ? G.prefix.slice(0, G.prefix.lastIndexOf("/")) : "";
+  G.page = 1;
+  try { await loadFolders(); await loadImages(); }
+  catch (e) { alert(e.message); }
+};
+
 async function loadImages() {
   const p = new URLSearchParams({ page: G.page, page_size: G.pageSize, order: $("#f-order").value });
   if ($("#f-volume").value) p.set("volume_id", $("#f-volume").value);
+  if (G.prefix) p.set("prefix", G.prefix);
   if ($("#f-status").value) p.set("status", $("#f-status").value);
   if ($("#f-q").value.trim()) p.set("q", $("#f-q").value.trim());
   const data = await api("/api/images?" + p);
@@ -148,7 +192,7 @@ async function loadImages() {
   const pages = Math.max(1, Math.ceil(G.total / G.pageSize));
   $("#pg-info").textContent = `${G.page} / ${pages} · всего ${G.total}`;
 }
-$("#f-apply").onclick = () => { G.page = 1; loadImages().catch(e => alert(e.message)); };
+$("#f-apply").onclick = async () => { G.page = 1; try { await loadFolders(); await loadImages(); } catch (e) { alert(e.message); } };
 $("#pg-prev").onclick = () => { if (G.page > 1) { G.page--; loadImages(); } };
 $("#pg-next").onclick = () => { if (G.page * G.pageSize < G.total) { G.page++; loadImages(); } };
 
