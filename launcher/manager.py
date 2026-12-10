@@ -92,6 +92,10 @@ class WorkerManager:
             return self._start_unlocked(library_id)
 
     def _start_unlocked(self, library_id: str) -> dict:
+        if self.process is not None and self.process.poll() is not None:
+            # Reconcile a worker that exited outside the normal stop path.
+            log.warning("Previously managed worker exited (pid=%s, code=%s)", self.process.pid, self.process.returncode)
+            self._clear_worker()
         if self.process is not None and self.process.poll() is None:
             if self.library and self.library["id"] == library_id:
                 status = self._worker_status(self.port) if self.port else None
@@ -108,6 +112,7 @@ class WorkerManager:
         # Read the existing config without creating or adopting a missing library.
         cfg = load_config(data_dir)
         self._token = cfg.auth_token
+        log.info("Starting library %s from %s (preferred port %s)", library_id, data_dir, cfg.port)
         preferred_port = cfg.port
         last_error = "worker did not become ready"
         for port in range(preferred_port, 65536):
@@ -150,6 +155,7 @@ class WorkerManager:
                         break
                     self.process, self.library, self.port = process, library, port
                     self.registry.mark_used(library_id)
+                    log.info("Worker started: library=%s pid=%s port=%s", library_id, process.pid, port)
                     return self.status()
                 time.sleep(0.2)
             else:
@@ -183,9 +189,11 @@ class WorkerManager:
         if process is None:
             return {"running": False}
         if process.poll() is not None:
+            log.info("Worker already exited: pid=%s code=%s", process.pid, process.returncode)
             self._clear_worker()
             return {"running": False}
 
+        log.info("Stopping worker: library=%s pid=%s", self.library.get("id") if self.library else None, process.pid)
         if self.port is not None:
             self._request(self.port, "/api/system/shutdown", method="POST")
         try:
@@ -205,6 +213,7 @@ class WorkerManager:
                         "Worker is still alive after terminate/kill; "
                         "the library remains unavailable for switching."
                     ) from exc
+        log.info("Worker stopped: pid=%s", process.pid)
         self._clear_worker()
         return {"running": False}
 
@@ -256,7 +265,10 @@ class _ManagerHandler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin:
             from urllib.parse import urlparse
-            if urlparse(origin).hostname not in ("127.0.0.1", "localhost", "::1"):
+            parsed = urlparse(origin)
+            if parsed.scheme not in ("http", "https") or parsed.hostname not in (
+                "127.0.0.1", "localhost", "::1"
+            ):
                 return False
         return True
 
