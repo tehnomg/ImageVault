@@ -1,10 +1,13 @@
 from __future__ import annotations
 import json, logging, os, threading
+from datetime import datetime, timezone
 from database import repository as repo
 
 log = logging.getLogger("imagevault.jobs")
 CLAIM_RETRY_INITIAL = 0.25
 CLAIM_RETRY_MAX = 5.0
+HEARTBEAT_STALE_SECONDS = 600
+WATCHDOG_INTERVAL_SECONDS = 30
 
 class JobCancelled(Exception):
     pass
@@ -26,7 +29,7 @@ class JobContext:
             raise JobCancelled()
 
 class JobManager:
-    """Персистентная очередь в SQLite. Захват — атомарный UPDATE...RETURNING."""
+    """Персистентная очередь SQLite; heartbeat watchdog только диагностирует зависания."""
     def __init__(self, db, workers: int = 2):
         if type(workers) is not int or not 1 <= workers <= 16:
             raise ValueError("workers must be an integer from 1 to 16")
@@ -35,12 +38,18 @@ class JobManager:
         self._handlers: dict = {}
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
+        self._watchdog_thread: threading.Thread | None = None
+        self._warned_stalled: set[str] = set()
 
     def register(self, kind: str, fn):
         self._handlers[kind] = fn
 
     def start(self):
         self.recover_stale()
+        self._watchdog_thread = threading.Thread(
+            target=self._watchdog_loop, name="iv-job-watchdog", daemon=True
+        )
+        self._watchdog_thread.start()
         for i in range(self.workers):
             t = threading.Thread(target=self._loop, args=(f"pid{os.getpid()}-t{i}",),
                                  name=f"iv-worker-{i}", daemon=True)
@@ -51,12 +60,57 @@ class JobManager:
         self._stop.set()
         for t in self._threads:
             t.join(timeout=5)
-        return all(not t.is_alive() for t in self._threads)
+        if self._watchdog_thread is not None:
+            self._watchdog_thread.join(timeout=5)
+        workers_stopped = all(not t.is_alive() for t in self._threads)
+        watchdog_stopped = (
+            self._watchdog_thread is None or not self._watchdog_thread.is_alive()
+        )
+        return workers_stopped and watchdog_stopped
 
     def recover_stale(self):
+        # Called only after DatabaseProcessLock ownership has been acquired.
         self.db.conn().execute(
             "UPDATE jobs SET status='pending', claimed_by=NULL, started_at=NULL "
             "WHERE status='running'")
+
+    def _check_stalled_jobs(self) -> None:
+        now = datetime.now(timezone.utc)
+        rows = self.db.conn().execute(
+            "SELECT id, kind, claimed_by, heartbeat_at, started_at "
+            "FROM jobs WHERE status='running'"
+        ).fetchall()
+        overdue: set[str] = set()
+        for row in rows:
+            stamp = row["heartbeat_at"] or row["started_at"]
+            if not stamp:
+                continue
+            try:
+                heartbeat = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                age = max(0.0, (now - heartbeat).total_seconds())
+            except (TypeError, ValueError):
+                log.warning("job %s (%s) has an invalid heartbeat timestamp", row["id"], row["kind"])
+                continue
+            if age < HEARTBEAT_STALE_SECONDS:
+                continue
+            jid = row["id"]
+            overdue.add(jid)
+            if jid not in self._warned_stalled:
+                log.warning(
+                    "job %s (%s, worker=%s) has no heartbeat for %.0fs; "
+                    "leaving it running because its handler may still be active",
+                    jid, row["kind"], row["claimed_by"], age,
+                )
+        # A fresh heartbeat clears the warning latch; a later stall can warn again.
+        self._warned_stalled.intersection_update(overdue)
+
+    def _watchdog_loop(self):
+        while not self._stop.is_set():
+            try:
+                self._check_stalled_jobs()
+            except Exception:
+                log.exception("job heartbeat watchdog failed; will retry")
+            self._stop.wait(WATCHDOG_INTERVAL_SECONDS)
 
     def create(self, kind, payload, priority=0) -> str:
         return repo.create_job(self.db.conn(), kind, payload, priority)
