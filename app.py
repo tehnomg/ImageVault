@@ -38,6 +38,7 @@ def setup_logging(cfg: Config):
 def create_app(cfg: Config | None = None) -> FastAPI:
     cfg = cfg or load_config()
     cfg.validate()
+    cfg.logs_dir.mkdir(parents=True, exist_ok=True)
     setup_logging(cfg)
     db = Database(cfg.db_path)
     jm = JobManager(db, workers=cfg.workers)
