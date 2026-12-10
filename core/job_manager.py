@@ -51,6 +51,7 @@ class JobManager:
         self._stop.set()
         for t in self._threads:
             t.join(timeout=5)
+        return all(not t.is_alive() for t in self._threads)
 
     def recover_stale(self):
         self.db.conn().execute(
