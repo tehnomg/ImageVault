@@ -52,6 +52,9 @@ def scan_root(db, cfg, volume: dict, root: dict, ctx) -> dict:
     walk_errors: list[str] = []
     # (relative path, skip reason). Reason decides whether an alias is allowed.
     skipped_dirs: list[tuple[str, str]] = []
+    # Silent service-directory exclusions still protect prior catalog rows from
+    # the missing-file pass, but never appear in skip statistics or logs.
+    silent_skipped_dirs: list[str] = []
     # Directories whose contents were fully enumerated in this pass.
     walked_dirs: set[str] = set()
     st0 = root_abs.stat()
@@ -114,6 +117,13 @@ def scan_root(db, cfg, volume: dict, root: dict, ctx) -> dict:
             if is_dir:
                 name = entry.name
                 rel_d = rel_of(entry.path)
+                # ImageVault thumbnail stores can live inside any library folder,
+                # on any volume, and are always named `thumbnails`. Ignore them
+                # silently: no skip stats/logs, but preserve existing rows from
+                # the missing-file pass in case this folder was indexed earlier.
+                if name.casefold() == "thumbnails":
+                    silent_skipped_dirs.append(rel_d)
+                    continue
                 # Same skip conditions as before; only the recorded reason differs.
                 # data_dir and exclusions outrank the dot-name so `.git`, `.cache`
                 # or a dot-named data dir can never be treated as a hidden rename.
@@ -158,7 +168,7 @@ def scan_root(db, cfg, volume: dict, root: dict, ctx) -> dict:
         log.warning("missing-check skipped: %d access errors under root %s",
                     len(walk_errors), root_abs)
     else:
-        exact_keys = []
+        exact_keys = [path_key(p) for p in silent_skipped_dirs]
         alias_keys = []
         for skipped, reason in skipped_dirs:
             # Exact skipped paths keep protecting their subtree for every reason.
