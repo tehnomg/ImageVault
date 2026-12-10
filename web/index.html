@@ -8,6 +8,14 @@
 <body>
 <nav>
   <span class="logo">ImageVault</span>
+  <div id="library-control" class="library-control" aria-label="Библиотека">
+    <span class="muted">Библиотека:</span>
+    <select id="library-select" aria-label="Активная библиотека" disabled>
+      <option value="">Менеджер не подключён</option>
+    </select>
+    <button id="library-create" type="button" disabled>Новая библиотека</button>
+    <span id="library-status" class="muted" aria-live="polite"></span>
+  </div>
   <button data-tab="volumes" class="active">Носители</button>
   <button data-tab="gallery">Галерея</button>
   <button data-tab="jobs">Задания <span id="jobs-badge"></span></button>
@@ -108,6 +116,21 @@
   <button id="viewer-prev" class="vnav">‹</button>
   <button id="viewer-next" class="vnav">›</button>
 </div>
+<dialog id="library-dialog" aria-labelledby="library-dialog-title">
+  <form id="library-form">
+    <h3 id="library-dialog-title">Создать библиотеку</h3>
+    <label for="library-name">Название</label>
+    <input id="library-name" required maxlength="80" autocomplete="off" placeholder="Например, Архив">
+    <label for="library-data-dir">Папка базы данных</label>
+    <input id="library-data-dir" required autocomplete="off" placeholder="Например, E:\ImageVault\Archive">
+    <p class="muted">Будет создана новая пустая библиотека. Существующие папки с данными не перезаписываются.</p>
+    <div class="dialog-actions">
+      <button id="library-cancel" type="button">Отмена</button>
+      <button id="library-confirm" type="submit">Создать и переключиться</button>
+    </div>
+    <div id="library-error" class="err" role="alert"></div>
+  </form>
+</dialog>
 <dialog id="action-dialog" aria-labelledby="action-dialog-title">
   <form id="action-dialog-form">
     <h3 id="action-dialog-title">Подтверждение</h3>

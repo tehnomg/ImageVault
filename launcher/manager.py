@@ -260,6 +260,10 @@ class _ManagerHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        origin = self.headers.get("Origin")
+        if origin and self._local_request():
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
         self.end_headers()
         self.wfile.write(body)
 
@@ -275,13 +279,44 @@ class _ManagerHandler(BaseHTTPRequestHandler):
                 "127.0.0.1", "localhost", "::1"
             ):
                 return False
+        # Origin-less clients (for example, curl) are allowed when Host is loopback.
         return True
+
+    def do_OPTIONS(self) -> None:
+        if not self._local_request():
+            self._send(403, {"error": "loopback_only"})
+            return
+        self.send_response(204)
+        origin = self.headers.get("Origin")
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_GET(self) -> None:
         if not self._local_request():
             self._send(403, {"error": "loopback_only"})
             return
-        if self.path == "/health":
+        if self.path == "/":
+            status = self.manager.status()
+            if status.get("running") and status.get("url"):
+                self.send_response(303)
+                self.send_header("Location", status["url"])
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            page = (PROJECT_ROOT / "web" / "manager.html").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(page)
+        elif self.path == "/health":
             self._send(200, {"ok": True})
         elif self.path == "/libraries":
             self._send(200, {"libraries": self.manager.registry.list_libraries()})
@@ -294,7 +329,7 @@ class _ManagerHandler(BaseHTTPRequestHandler):
         if not self._local_request():
             self._send(403, {"error": "loopback_only"})
             return
-        if self.path not in ("/start", "/switch", "/stop"):
+        if self.path not in ("/start", "/switch", "/stop", "/libraries"):
             self._send(404, {"error": "not_found"})
             return
         try:
@@ -306,6 +341,22 @@ class _ManagerHandler(BaseHTTPRequestHandler):
                 raise ManagerError("request body must be a JSON object")
             if self.path == "/stop":
                 result = self.manager.stop()
+            elif self.path == "/libraries":
+                name, data_dir = payload.get("name"), payload.get("data_dir")
+                if not isinstance(name, str) or not name.strip():
+                    raise ManagerError("library name is required")
+                if not isinstance(data_dir, str) or not data_dir.strip():
+                    raise ManagerError("library data_dir is required")
+                path = Path(data_dir).expanduser()
+                if not path.is_absolute():
+                    raise ManagerError("library data_dir must be an absolute path")
+                if path.exists() and (not path.is_dir() or any(path.iterdir())):
+                    raise ManagerError("new library directory must be empty")
+                result = self.manager.registry.create(name, path)
+                log.info(
+                    "Created library %s at %s (id=%s)",
+                    result["name"], result["data_dir"], result["id"],
+                )
             else:
                 library_id = payload.get("library_id")
                 if not isinstance(library_id, str) or not library_id.strip():

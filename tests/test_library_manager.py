@@ -2,6 +2,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -183,3 +185,128 @@ def test_manager_retries_when_port_is_claimed_after_availability_check(tmp_path,
     assert result["running"] is True
     assert result["port"] == 65535
     assert result["pid"] == 404
+
+
+
+def test_manager_http_api_allows_loopback_ui_and_creates_library(tmp_path):
+    import json
+    from http.server import ThreadingHTTPServer
+    from launcher.manager import _ManagerHandler
+
+    registry = LibraryRegistry(tmp_path / "settings")
+    manager = WorkerManager(registry)
+    handler = type("TestManagerHandler", (_ManagerHandler,), {"manager": manager})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    origin = "http://127.0.0.1:8765"
+    try:
+        preflight = urllib.request.Request(
+            base + "/libraries", method="OPTIONS",
+            headers={"Origin": origin, "Access-Control-Request-Method": "POST",
+                     "Access-Control-Request-Headers": "content-type"},
+        )
+        with urllib.request.urlopen(preflight, timeout=2) as response:
+            assert response.status == 204
+            assert response.headers["Access-Control-Allow-Origin"] == origin
+            assert "POST" in response.headers["Access-Control-Allow-Methods"]
+
+        data_dir = tmp_path / "created-library"
+        request = urllib.request.Request(
+            base + "/libraries",
+            data=json.dumps({"name": "Archive", "data_dir": str(data_dir)}).encode(),
+            headers={"Origin": origin, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=2) as response:
+            payload = json.loads(response.read())
+            assert response.headers["Access-Control-Allow-Origin"] == origin
+        assert payload["name"] == "Archive"
+        assert data_dir.is_dir()
+        assert registry.get(payload["id"])["data_dir"] == str(data_dir.resolve())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+
+def test_registry_create_validates_before_creating_directory(tmp_path):
+    registry = LibraryRegistry(tmp_path / "settings")
+    first_dir = tmp_path / "first"
+    first = registry.create("Archive", first_dir)
+    assert first_dir.is_dir()
+
+    invalid_name_dir = tmp_path / "invalid-name"
+    with pytest.raises(ValueError, match="name must not be empty"):
+        registry.create("   ", invalid_name_dir)
+    assert not invalid_name_dir.exists()
+
+    duplicate_name_dir = tmp_path / "duplicate-name"
+    with pytest.raises(ValueError, match="already registered"):
+        registry.create("archive", duplicate_name_dir)
+    assert not duplicate_name_dir.exists()
+    assert registry.get(first["id"]) is not None
+
+
+def test_manager_create_api_rejects_relative_and_nonempty_paths(tmp_path):
+    from http.server import ThreadingHTTPServer
+    from urllib.error import HTTPError
+    from launcher.manager import _ManagerHandler
+
+    registry = LibraryRegistry(tmp_path / "settings")
+    manager = WorkerManager(registry)
+    handler = type("TestManagerHandler", (_ManagerHandler,), {"manager": manager})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        cases = [
+            {"name": "Relative", "data_dir": "relative/library"},
+        ]
+        occupied = tmp_path / "occupied"
+        occupied.mkdir()
+        (occupied / "keep.txt").write_text("do not adopt", encoding="utf-8")
+        cases.append({"name": "Occupied", "data_dir": str(occupied)})
+
+        for payload in cases:
+            request = urllib.request.Request(
+                base + "/libraries",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(HTTPError) as error:
+                urllib.request.urlopen(request, timeout=2)
+            assert error.value.code == 409
+
+        assert not (tmp_path / "relative" / "library").exists()
+        assert (occupied / "keep.txt").read_text(encoding="utf-8") == "do not adopt"
+        assert registry.list_libraries() == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_manager_root_serves_recovery_ui_when_no_worker_is_active(tmp_path):
+    from http.server import ThreadingHTTPServer
+    from launcher.manager import _ManagerHandler
+
+    manager = WorkerManager(LibraryRegistry(tmp_path / "settings"))
+    handler = type("TestManagerHandler", (_ManagerHandler,), {"manager": manager})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/", timeout=2) as response:
+            page = response.read().decode("utf-8")
+            assert response.status == 200
+            assert "Выберите библиотеку" in page
+            assert "Создать и открыть" in page
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

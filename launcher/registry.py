@@ -155,16 +155,45 @@ class LibraryRegistry:
             return dict(item)
 
     def create(self, name: str, data_dir: Path) -> dict:
-        """Explicitly create an empty data directory; refuse to adopt existing DBs."""
+        """Atomically register a newly created empty directory."""
+        name = name.strip() if isinstance(name, str) else ""
+        if not name:
+            raise ValueError("library name must not be empty")
         path = Path(data_dir).expanduser()
         if not path.is_absolute():
             raise ValueError("library data directory must be an absolute path")
-        if path.exists() and (not path.is_dir() or any(path.iterdir())):
-            raise ValueError("new library directory must be empty")
-        path.mkdir(parents=True, exist_ok=True)
-        if (path / "imagevault.db").exists():
-            raise ValueError("refusing to overwrite an existing ImageVault database")
-        return self.register(name, path)
+        canonical = _canonical(path)
+        created_directory = False
+        with _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            if any(_canonical(Path(item["data_dir"])) == canonical for item in data["libraries"]):
+                raise ValueError("this data directory is already registered")
+            if any(item["name"].casefold() == name.casefold() for item in data["libraries"]):
+                raise ValueError("a library with this name is already registered")
+            if path.exists() and (not path.is_dir() or any(path.iterdir())):
+                raise ValueError("new library directory must be empty")
+            try:
+                if not path.exists():
+                    path.mkdir(parents=True, exist_ok=False)
+                    created_directory = True
+                item = {
+                    "id": uuid.uuid4().hex,
+                    "name": name,
+                    "data_dir": str(path.resolve()),
+                    "created_at": _utcnow(),
+                    "last_used": None,
+                }
+                data["libraries"].append(item)
+                self._write_unlocked(data)
+                return dict(item)
+            except Exception:
+                # Do not leave a newly-created orphan directory if registration fails.
+                if created_directory:
+                    try:
+                        path.rmdir()
+                    except OSError:
+                        pass
+                raise
 
     def mark_used(self, library_id: str) -> dict:
         with _file_lock(self.lock_path):

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ImageVault — выбор библиотеки</title>
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#121214;color:#d8d8dc;font:14px/1.5 "Segoe UI",system-ui,sans-serif}
+main{width:min(560px,calc(100vw - 32px));padding:24px;background:#1b1b1f;border:1px solid #34343e;border-radius:12px}
+h1{font-size:20px;margin:0 0 8px;color:#4da3ff}p{color:#a8a8b2}label{display:block;margin:14px 0 6px}
+input,select,button{width:100%;padding:10px;border:1px solid #3a3a44;border-radius:6px;background:#202027;color:#eee;font:inherit}
+button{cursor:pointer;background:#2a2a32;margin-top:12px}button.primary{background:#245d91;border-color:#4da3ff}
+.row{display:flex;gap:10px}.row>*{flex:1}.muted{color:#8a8a94;font-size:12px}#message{min-height:22px;color:#ffc266;margin-top:12px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>ImageVault</h1>
+<h2>Выберите библиотеку</h2>
+<p>Менеджер запущен, но ни одна библиотека сейчас не открыта. Выберите зарегистрированную библиотеку или создайте новую.</p>
+<form id="open-form">
+<label for="library-select">Зарегистрированные библиотеки</label>
+<select id="library-select"><option value="">Загрузка…</option></select>
+<button class="primary" type="submit">Открыть библиотеку</button>
+</form>
+<hr style="border:0;border-top:1px solid #34343e;margin:22px 0">
+<h2>Новая библиотека</h2>
+<form id="create-form">
+<label for="library-name">Название</label>
+<input id="library-name" required maxlength="80" placeholder="Например, Архив">
+<label for="library-dir">Абсолютный путь к новой папке</label>
+<input id="library-dir" required placeholder="Например, E:\ImageVault\Archive">
+<p class="muted">Папка должна быть пустой или ещё не существовать. Существующая база данных не перезаписывается.</p>
+<button type="submit">Создать и открыть</button>
+</form>
+<div id="message" role="status" aria-live="polite"></div>
+</main>
+<script>
+"use strict";
+const $=s=>document.querySelector(s);
+const message=t=>{$("#message").textContent=t};
+async function call(path,body){
+  const response=await fetch(path,{method:body?"POST":"GET",headers:body?{"Content-Type":"application/json"}:{},body:body?JSON.stringify(body):undefined});
+  let data={};try{data=await response.json()}catch{}
+  if(!response.ok)throw new Error(data.error||response.statusText||"Ошибка менеджера");
+  return data;
+}
+async function load(){
+  try{
+    const [list,state]=await Promise.all([call("/libraries"),call("/status")]);
+    const select=$("#library-select");
+    select.replaceChildren();
+    for(const item of list.libraries||[]){
+      const option=document.createElement("option");
+      option.value=item.id;option.textContent=item.name+(item.last_used?" · использовалась ранее":"");
+      select.append(option);
+    }
+    if(state.library)select.value=state.library.id;
+    if(!select.options.length){const option=document.createElement("option");option.value="";option.textContent="Пока нет библиотек";select.append(option)}
+    $("#open-form button").disabled=!(list.libraries||[]).length;
+  }catch(error){message(error.message)}
+}
+async function openLibrary(id){
+  if(!id)throw new Error("Сначала выберите библиотеку");
+  message("Запускаю библиотеку…");
+  const result=await call("/switch",{library_id:id});
+  if(!result.url)throw new Error("Менеджер не вернул адрес worker");
+  location.href=result.url;
+}
+$("#open-form").onsubmit=async event=>{
+  event.preventDefault();
+  try{await openLibrary($("#library-select").value)}catch(error){message(error.message)}
+};
+$("#create-form").onsubmit=async event=>{
+  event.preventDefault();
+  const button=$("#create-form button");button.disabled=true;
+  try{
+    message("Создаю библиотеку…");
+    const library=await call("/libraries",{name:$("#library-name").value.trim(),data_dir:$("#library-dir").value.trim()});
+    await openLibrary(library.id);
+  }catch(error){message(error.message);button.disabled=false}
+};
+load();
+</script>
+</body>
+</html>
