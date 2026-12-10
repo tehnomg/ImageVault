@@ -11,6 +11,36 @@ def test_scan_counts(client, sample):
         st[it["scan_status"]] = st.get(it["scan_status"], 0) + 1
     assert st.get("ok") == 11 and st.get("corrupt") == 1
 
+def test_thumbnails_directories_are_silently_ignored(client, sample):
+    from PIL import Image
+
+    thumbnails = sample / "separate-library" / "thumbnails"
+    thumbnails.mkdir(parents=True)
+    Image.new("RGB", (20, 20), "purple").save(thumbnails / "generated.webp")
+
+    vid, _ = register_and_scan(client, sample)
+    assert client.get("/api/images").json()["total"] == 12
+    assert not client.get(
+        "/api/images", params={"q": "generated.webp", "page_size": 20}
+    ).json()["items"]
+
+    # A thumbnail path catalogued by an older version must not be marked
+    # missing merely because the service directory is now silently ignored.
+    iid = uuid.uuid4().hex
+    client.app.state.db.conn().execute(
+        "INSERT INTO images "
+        "(id, volume_id, relative_path, filename, extension, scan_status) "
+        "VALUES (?,?,?,?,?,?)",
+        (iid, vid, "separate-library/thumbnails/old.webp",
+         "old.webp", ".webp", "ok"),
+    )
+    rescan(client, vid)
+    row = client.app.state.db.conn().execute(
+        "SELECT scan_status FROM images WHERE id=?", (iid,)
+    ).fetchone()
+    assert row["scan_status"] == "ok"
+
+
 def test_incremental_no_rework(client, sample):
     vid, _ = register_and_scan(client, sample)
     db = client.app.state.db
