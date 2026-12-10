@@ -62,6 +62,7 @@ def test_app_blocks_second_instance_for_same_database_and_releases_lock(tmp_path
     from config import Config
 
     cfg = Config(data_dir=tmp_path / "shared")
+    cfg.logs_dir.mkdir(parents=True, exist_ok=True)
     first = create_app(cfg)
     second = create_app(cfg)
     with TestClient(first):
@@ -79,8 +80,12 @@ def test_apps_with_separate_databases_can_run_together(tmp_path):
     from app import create_app
     from config import Config
 
-    first = create_app(Config(data_dir=tmp_path / "catalog-one"))
-    second = create_app(Config(data_dir=tmp_path / "catalog-two"))
+    first_cfg = Config(data_dir=tmp_path / "catalog-one")
+    second_cfg = Config(data_dir=tmp_path / "catalog-two")
+    first_cfg.logs_dir.mkdir(parents=True, exist_ok=True)
+    second_cfg.logs_dir.mkdir(parents=True, exist_ok=True)
+    first = create_app(first_cfg)
+    second = create_app(second_cfg)
     with TestClient(first):
         with TestClient(second):
             assert first.state.db.path != second.state.db.path
