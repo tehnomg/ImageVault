@@ -901,20 +901,70 @@ function updateViewerNav() {
   $("#viewer-prev").disabled = absolute <= 0;
   $("#viewer-next").disabled = absolute >= total - 1;
 }
+// Normalize catalogue metadata separately from DOM rendering. This is a
+// deliberately small seam for future viewer-specific metadata modules.
+function normalizeViewerMetadata(meta, item) {
+  let exif = {};
+  try {
+    const parsed = JSON.parse(meta.exif_json || "{}");
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) exif = parsed;
+  } catch {}
+  return {
+    filename: meta.filename || item.filename || "",
+    volumeLabel: meta.volume_label || "",
+    volumeStatus: meta.volume_status || item.volume_status || "",
+    relativePath: meta.relative_path || item.relative_path || "",
+    width: meta.width,
+    height: meta.height,
+    format: meta.format,
+    mode: meta.mode,
+    fileSize: meta.file_size,
+    orientation: meta.orientation,
+    createdAtFs: meta.created_at_fs,
+    exif,
+  };
+}
+
+function renderViewerMetadata(metadata) {
+  const dimensions = metadata.width != null && metadata.height != null
+    ? metadata.width + "×" + metadata.height : "размер неизвестен";
+  const fileSize = metadata.fileSize != null && Number.isFinite(Number(metadata.fileSize))
+    ? (Number(metadata.fileSize) / 1024).toFixed(1) + " KB" : "размер файла неизвестен";
+  const technical = [dimensions, metadata.format, metadata.mode].filter(Boolean).join(" · ");
+  $("#viewer-meta").innerHTML =
+    "<h3>" + esc(metadata.filename) + "</h3>" +
+    '<p class="muted">' + esc(metadata.volumeLabel) + " (" + esc(metadata.volumeStatus) + ")<br>/" + esc(metadata.relativePath) + "</p>" +
+    "<p>" + esc(technical || "Технические данные недоступны") + "<br>" +
+    esc(fileSize) + " · ориентация " + esc(metadata.orientation ?? "—") + "<br>дата файла: " + esc(fmtDate(metadata.createdAtFs)) + "</p>" +
+    "<h4>EXIF</h4><pre>" + esc(JSON.stringify(metadata.exif, null, 2)) + "</pre>";
+}
+
+let viewerRequestSeq = 0;
+function closeViewer() {
+  viewerRequestSeq++;
+  $("#viewer").hidden = true;
+}
+
 async function openViewer(it, i, items = G.items) {
   V.items = items;
   V.gallery = items === G.items;
   V.idx = i; V.scale = 1; V.tx = V.ty = 0;
   if (!it) return;
+  const requestSeq = ++viewerRequestSeq;
+  const isCurrentRequest = () => requestSeq === viewerRequestSeq && V.items[V.idx] === it;
   $("#viewer").hidden = false;
   $("#viewer-loading").hidden = false;
   $("#viewer-loading").textContent = "Загрузка оригинала…";
   $("#viewer-error").hidden = true;
   $("#viewer-meta").textContent = "Загрузка метаданных…";
   const img = $("#viewer-img");
-  img.onload = () => { img.hidden = false; $("#viewer-loading").hidden = true; $("#viewer-error").hidden = true; };
+  img.onload = () => {
+    if (!isCurrentRequest()) return;
+    img.hidden = false; $("#viewer-loading").hidden = true; $("#viewer-error").hidden = true;
+  };
   img.hidden = false;
   img.onerror = () => {
+    if (!isCurrentRequest()) return;
     img.hidden = true;
     $("#viewer-loading").hidden = true; $("#viewer-error").hidden = false;
     $("#viewer-error").textContent = it.volume_status === "offline"
@@ -930,26 +980,14 @@ async function openViewer(it, i, items = G.items) {
   }
   vTransform(); updateViewerNav();
   try {
-    const meta = await api("/api/images/" + it.id);
-    // Search results arrive as simplified payloads. Recover the location
-    // fields the catalogue knows about so «Открыть папку» works from search.
-    const current = V.items[V.idx];
-    if (current === it) {
-      if (!current.volume_id && meta.volume_id) current.volume_id = meta.volume_id;
-      if (!current.relative_path && meta.relative_path) current.relative_path = meta.relative_path;
-    }
-    let exif = {};
-    try { exif = JSON.parse(meta.exif_json || "{}"); } catch {}
-    const dimensions = meta.width != null && meta.height != null ? meta.width + "×" + meta.height : "размер неизвестен";
-    const fileSize = meta.file_size != null && Number.isFinite(Number(meta.file_size)) ? (Number(meta.file_size) / 1024).toFixed(1) + " KB" : "размер файла неизвестен";
-    const technical = [dimensions, meta.format, meta.mode].filter(Boolean).join(" · ");
-    $("#viewer-meta").innerHTML =
-      "<h3>" + esc(meta.filename || it.filename) + "</h3>" +
-      '<p class="muted">' + esc(meta.volume_label || "") + " (" + esc(meta.volume_status || it.volume_status) + ")<br>/" + esc(meta.relative_path || it.relative_path) + "</p>" +
-      "<p>" + esc(technical || "Технические данные недоступны") + "<br>" +
-      esc(fileSize) + " · ориентация " + esc(meta.orientation ?? "—") + "<br>дата файла: " + esc(fmtDate(meta.created_at_fs)) + "</p>" +
-      "<h4>EXIF</h4><pre>" + esc(JSON.stringify(exif, null, 2)) + "</pre>";
+    const rawMetadata = await api("/api/images/" + it.id);
+    if (!isCurrentRequest()) return;
+    // Search results can omit location fields; recover them from the catalogue.
+    if (!it.volume_id && rawMetadata.volume_id) it.volume_id = rawMetadata.volume_id;
+    if (!it.relative_path && rawMetadata.relative_path) it.relative_path = rawMetadata.relative_path;
+    renderViewerMetadata(normalizeViewerMetadata(rawMetadata, it));
   } catch (err) {
+    if (!isCurrentRequest()) return;
     $("#viewer-meta").innerHTML = '<p class="err">Не удалось загрузить метаданные: ' + esc(err.message) + "</p>";
   }
 }
@@ -990,7 +1028,7 @@ $("#viewer-similar").onclick = async () => {
     button.disabled = false;
   }
 };
-$("#viewer-close").onclick = () => { $("#viewer").hidden = true; };
+$("#viewer-close").onclick = closeViewer;
 $("#viewer-open-folder").onclick = async () => {
   // The viewer displays V.items; for search results that list is not the
   // gallery list, so indexing into G.items would open the wrong folder.
@@ -1072,7 +1110,7 @@ $("#viewer-prev").onclick = () => safeVStep(-1);
 $("#viewer-next").onclick = () => safeVStep(1);
 document.addEventListener("keydown", e => {
   if ($("#viewer").hidden) return;
-  if (e.key === "Escape") $("#viewer").hidden = true;
+  if (e.key === "Escape") closeViewer();
   if (e.key === "ArrowLeft") { e.preventDefault(); safeVStep(-1); }
   if (e.key === "ArrowRight") { e.preventDefault(); safeVStep(1); }
 });

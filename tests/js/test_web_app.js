@@ -124,6 +124,39 @@ async function main() {
   const G = run("G");
   const realLoadImages = context.loadImages;
 
+  // ---------- A0. metadata normalization and viewer request races ----------
+  const normalized = context.normalizeViewerMetadata({
+    filename: "new.png", width: 640, height: 480, format: "PNG",
+    file_size: 2048, exif_json: '{"camera":"test"}', volume_id: "v-new",
+    relative_path: "new/new.png",
+  }, { filename: "fallback.png" });
+  assert.strictEqual(normalized.filename, "new.png");
+  assert.strictEqual(normalized.exif.camera, "test");
+  const malformed = context.normalizeViewerMetadata({ exif_json: "{bad json" }, {});
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(malformed.exif)), {});
+
+  const raceItems = [
+    { id: "old", filename: "old.png", scan_status: "ok", volume_status: "online" },
+    { id: "new", filename: "new.png", scan_status: "ok", volume_status: "online" },
+  ];
+  V.items = raceItems;
+  let resolveOld, resolveNew;
+  context.api = url => new Promise(resolve => {
+    if (String(url).includes("/old")) resolveOld = resolve;
+    else resolveNew = resolve;
+  });
+  const oldOpen = context.openViewer(raceItems[0], 0, raceItems);
+  const newOpen = context.openViewer(raceItems[1], 1, raceItems);
+  resolveNew({ id: "new", filename: "new.png", width: 800, height: 600, exif_json: "{}" });
+  await newOpen;
+  assert.match($("#viewer-meta").innerHTML, /new\\.png/);
+  resolveOld({ id: "old", filename: "old.png", width: 10, height: 10, exif_json: "{}" });
+  await oldOpen;
+  assert.match($("#viewer-meta").innerHTML, /new\\.png/,
+    "late metadata from the previous item must not overwrite current metadata");
+  assert.doesNotMatch($("#viewer-meta").innerHTML, /old\\.png/);
+  console.log("ok - viewer normalizes metadata and discards stale responses");
+
   // ---------- A. viewer navigation follows the opened list ----------
 
   const galleryItems = Array.from({ length: 10 }, (_, i) => ({
