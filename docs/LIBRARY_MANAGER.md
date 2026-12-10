@@ -1,0 +1,55 @@
+# Library process manager
+
+The process manager is a separate, loopback-only supervisor. It owns at most one
+ImageVault worker and starts that worker with the selected registered library's
+existing `data_dir`.
+
+## Start the manager
+
+From the ImageVault project directory and its active Python environment:
+
+```powershell
+python -m launcher.manager
+```
+
+The manager listens on `http://127.0.0.1:8764`. It attempts to restore the
+registry's last-used library at startup. If that library's disk is unavailable
+or its worker cannot start, the manager remains available so another library
+can be selected.
+
+## Local manager API
+
+- `GET /health` — manager health.
+- `GET /libraries` — registered libraries.
+- `GET /status` — active worker, library, PID, port, and URL.
+- `POST /start` with `{"library_id":"..."}` — start a worker if none is active.
+- `POST /switch` with `{"library_id":"..."}` — stop the current worker, wait for
+  its process to exit, then start the selected library.
+- `POST /stop` — stop the current worker.
+
+The API binds only to loopback and rejects requests whose Host or Origin points
+outside loopback. It is intended for a local UI integration; it is not a LAN
+control endpoint.
+
+## Ownership and failure behavior
+
+The manager does not probe and release the database lock. The worker acquires
+the existing `DatabaseProcessLock` in its FastAPI lifespan before SQLite
+initialization. A competing worker therefore fails at the authoritative lock
+acquisition point.
+
+A switch is strictly sequential: the manager requests authenticated worker
+shutdown, waits for process exit, and only then launches the next worker. If
+graceful shutdown times out, it escalates to process termination and waits
+again. If the process still exists, the switch is aborted and the manager keeps
+the process handle; it will not launch another worker.
+
+Missing library directories are treated as unavailable. A non-empty directory
+without `imagevault.db` is treated as incomplete rather than silently adopted
+as a new empty catalog. A genuinely empty directory is allowed for a newly
+created library.
+
+The manager currently controls only workers it launched during its own
+lifetime. An independently launched ImageVault process is still protected by
+the database OS lock, but automatic discovery/opening of that process is a
+follow-up integration task.
