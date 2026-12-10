@@ -149,12 +149,12 @@ async function main() {
   const newOpen = context.openViewer(raceItems[1], 1, raceItems);
   resolveNew({ id: "new", filename: "new.png", width: 800, height: 600, exif_json: "{}" });
   await newOpen;
-  assert.match($("#viewer-meta").innerHTML, /new\\.png/);
+  assert.match($("#viewer-meta").innerHTML, /new\.png/);
   resolveOld({ id: "old", filename: "old.png", width: 10, height: 10, exif_json: "{}" });
   await oldOpen;
-  assert.match($("#viewer-meta").innerHTML, /new\\.png/,
+  assert.match($("#viewer-meta").innerHTML, /new\.png/,
     "late metadata from the previous item must not overwrite current metadata");
-  assert.doesNotMatch($("#viewer-meta").innerHTML, /old\\.png/);
+  assert.doesNotMatch($("#viewer-meta").innerHTML, /old\.png/);
   console.log("ok - viewer normalizes metadata and discards stale responses");
 
   // ---------- A. viewer navigation follows the opened list ----------
