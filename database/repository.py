@@ -267,6 +267,15 @@ def set_setting(conn, key, value):
                  "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, "
                  "updated_at=excluded.updated_at", (key, json.dumps(value), utcnow()))
 
+GALLERY_STATE_KEY = "gallery_state_v1"
+
+def get_gallery_state(conn):
+    """Gallery state saved for this library, or None when never saved."""
+    return get_setting(conn, GALLERY_STATE_KEY)
+
+def set_gallery_state(conn, state):
+    set_setting(conn, GALLERY_STATE_KEY, state)
+
 def create_session(conn, sid, expires_at, user_agent):
     conn.execute("INSERT INTO auth_sessions (id, expires_at, user_agent) VALUES (?,?,?)",
                  (sid, expires_at, (user_agent or "")[:300]))
