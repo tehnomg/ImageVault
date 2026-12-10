@@ -55,3 +55,33 @@ def test_different_databases_can_be_locked_simultaneously(tmp_path):
     second.acquire()
     second.release()
     first.release()
+
+
+def test_app_blocks_second_instance_for_same_database_and_releases_lock(tmp_path):
+    from fastapi.testclient import TestClient
+    from app import create_app
+    from config import Config
+
+    cfg = Config(data_dir=tmp_path / "shared")
+    first = create_app(cfg)
+    second = create_app(cfg)
+    with TestClient(first):
+        with pytest.raises(Exception, match="Another ImageVault instance"):
+            with TestClient(second):
+                pass
+
+    # Once the first app shuts down cleanly, the second may own the DB.
+    with TestClient(second):
+        assert second.state.db.conn().execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def test_apps_with_separate_databases_can_run_together(tmp_path):
+    from fastapi.testclient import TestClient
+    from app import create_app
+    from config import Config
+
+    first = create_app(Config(data_dir=tmp_path / "catalog-one"))
+    second = create_app(Config(data_dir=tmp_path / "catalog-two"))
+    with TestClient(first):
+        with TestClient(second):
+            assert first.state.db.path != second.state.db.path
