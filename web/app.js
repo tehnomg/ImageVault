@@ -238,9 +238,15 @@ document.querySelectorAll("nav button[data-tab]").forEach(b => b.onclick = async
     const token = beginNav();
     if (activeTab === "volumes") await loadVolumes(token);
     if (activeTab === "gallery") {
-      await loadRoots(token);
-      if (G.viewMode === "folders") await loadFolders(token);
-      await loadImages(token);
+      if (galleryRestored) {
+        await loadRoots(token);
+        if (G.viewMode === "folders") await loadFolders(token);
+        await loadImages(token);
+      } else {
+        // Первое открытие вкладки: восстанавливаем сохранённое состояние
+        // галереи (том, корень, папку, режим, сортировку, фильтры, якорь).
+        await restoreGalleryState();
+      }
     }
     if (activeTab === "jobs") await loadJobs();
   } catch (e) { status(e.message); }
@@ -264,7 +270,7 @@ async function loadVolumes(token) {
   box.innerHTML = "";
   if (!items.length) {
     box.innerHTML = '<div class="empty-state">Носители ещё не зарегистрированы. Укажите путь к диску или каталогу выше и нажмите «Зарегистрировать».</div>';
-    return;
+    return items;
   }
   for (const v of items) {
     const roots = (await api(`/api/volumes/${v.id}/roots`)).items;
@@ -313,6 +319,7 @@ async function loadVolumes(token) {
       }).join("")}`;
     box.appendChild(card);
   }
+  return items;
 }
 $("#vol-register").onclick = async () => {
   try {
@@ -395,7 +402,7 @@ $("#volumes-list").onclick = async e => {
   } catch (err) { alert(err.message); }
 };
 
-const G = { page: 1, pageSize: 60, total: 0, items: [], selection: new Set(), prefix: "", rootId: "", rootPath: "", volumeId: "", viewMode: "all" };
+const G = { page: 1, pageSize: 60, total: 0, items: [], selection: new Set(), prefix: "", rootId: "", rootPath: "", volumeId: "", viewMode: "all", direction: "asc" };
 
 // Единый токен навигационной операции (navSeq). Каждая смена состояния
 // навигации (том, корень, папка, режим просмотра, фильтры, загрузка вкладки,
@@ -510,7 +517,7 @@ async function loadRoots(token) {
     select.innerHTML = '<option value="">сначала выберите носитель</option>';
     select.disabled = true;
     G.rootId = ""; G.rootPath = ""; G.prefix = "";
-    return;
+    return [];
   }
   const { items } = await api("/api/volumes/" + volumeId + "/roots");
   if (navStale(token)) return;
@@ -530,6 +537,7 @@ async function loadRoots(token) {
     select.value = "";
     G.rootId = ""; G.rootPath = ""; G.prefix = "";
   }
+  return items;
 }
 
 async function loadFolders(token) {
@@ -626,6 +634,233 @@ $("#f-up").onclick = async () => {
   catch (e) { alert(e.message); }
 };
 
+// --- Состояние галереи: восстановление и автосохранение (этап C) ---
+//
+// Состояние хранится на сервере отдельно для каждой библиотеки
+// (GET/PUT /api/gallery/state). Восстанавливается один раз — при первом
+// открытии вкладки «Галерея»: том, корень, папку, режим просмотра,
+// сортировку, направление, фильтр, поиск, затем позицию прокрутки через
+// якорь (anchor_image_id + anchor_offset_px). Все асинхронные шаги
+// защищены navSeq-токеном; устаревшие ответы отбрасываются полностью.
+//
+// Сохранение — только после завершения восстановления, с задержкой
+// (debounce); очередь запросов сериализуется, а тело запроса вычисляется
+// в момент отправки, поэтому запоздавший PUT старого состояния не может
+// перезаписать новое (last-state-wins). При выгрузке страницы
+// актуальное состояние уходит keepalive-запросом (sendBeacon не годится —
+// он умеет только POST).
+//
+// Известные ограничения интерфейса: направление (asc/desc) не имеет
+// отдельного контрола и хранится в G.direction; серверная сортировка
+// «scanned» в выпадающем списке отсутствует, поэтому при восстановлении
+// заменяется на текущее значение («name»).
+
+let galleryRestored = false;        // восстановление завершено хотя бы раз
+let galleryAnchorHold = false;      // во время восстановления якорем владеет restoreGalleryState
+let galleryAnchor = { imageId: null, offsetPx: 0 };
+let gallerySaveTimer = null;
+let gallerySaveQueue = Promise.resolve();
+let galleryScrollBound = false;
+
+const GALLERY_SAVE_DEBOUNCE_MS = 400;
+const GALLERY_STATE_VERSION = 1;
+const GALLERY_MAX_Q = 200;
+
+function galleryQueryParams() {
+  // Текущая выборка для /api/images и /api/gallery/rank: те же условия,
+  // что и у list_images, включая направление (когда оно отлично от asc).
+  const p = new URLSearchParams({ page: G.page, page_size: G.pageSize, order: $("#f-order").value });
+  p.set("volume_id", $("#f-volume").value);
+  if (G.direction && G.direction !== "asc") p.set("direction", G.direction);
+  if (G.viewMode === "folders" && G.prefix) p.set("prefix", G.prefix);
+  if ($("#f-status").value) p.set("status", $("#f-status").value);
+  if ($("#f-q").value.trim()) p.set("q", $("#f-q").value.trim());
+  return p;
+}
+
+function selectHasOption(sel, value) {
+  const opts = sel.options || [];
+  for (let i = 0; i < (opts.length || 0); i++) {
+    if (opts[i] && opts[i].value === value) return true;
+  }
+  return false;
+}
+
+function galleryPayload() {
+  return {
+    version: GALLERY_STATE_VERSION,
+    volume_id: G.volumeId || $("#f-volume").value || null,
+    root_id: G.rootId || null,
+    prefix: G.prefix || "",
+    view_mode: G.viewMode,
+    order: $("#f-order").value || "name",
+    direction: G.direction,
+    status: $("#f-status").value || "",
+    q: ($("#f-q").value || "").trim().slice(0, GALLERY_MAX_Q),
+    anchor_image_id: galleryAnchor.imageId,
+    anchor_offset_px: galleryAnchor.offsetPx,
+  };
+}
+
+function scheduleGallerySave() {
+  if (!AUTHED || !galleryRestored) return;
+  clearTimeout(gallerySaveTimer);
+  gallerySaveTimer = setTimeout(() => {
+    // Тело вычисляется в момент отправки: если за время ожидания состояние
+    // изменилось снова, уйдёт уже новое (очередь сериализует запросы,
+    // поэтому запоздавший PUT не перезапишет более свежее состояние).
+    gallerySaveQueue = gallerySaveQueue.then(() =>
+      api("/api/gallery/state", { method: "PUT", json: galleryPayload() })
+    ).catch(() => { /* сбой сохранения не рвёт навигацию; повторит следующее изменение */ });
+  }, GALLERY_SAVE_DEBOUNCE_MS);
+}
+
+window.addEventListener("pagehide", () => {
+  if (!AUTHED || !galleryRestored) return;
+  clearTimeout(gallerySaveTimer);
+  gallerySaveQueue = gallerySaveQueue.then(() =>
+    fetch("/api/gallery/state", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(galleryPayload()),
+      keepalive: true,
+    })
+  ).catch(() => {});
+});
+
+function updateGalleryAnchorFromViewport() {
+  // Якорь — верхняя карточка, не ушедшая полностью за верхний край окна.
+  // offsetPx — её смещение относительно вершины viewport (может быть
+  // отрицательным, если карточка частично прокручена вверх).
+  const cells = document.querySelectorAll("#grid .cell");
+  for (let i = 0; i < cells.length; i++) {
+    const rect = cells[i].getBoundingClientRect();
+    if (rect.bottom > 0) {
+      galleryAnchor = { imageId: cells[i].dataset.id || "", offsetPx: Math.round(rect.top) };
+      return;
+    }
+  }
+}
+
+function scrollToGalleryAnchor() {
+  const cells = document.querySelectorAll("#grid .cell");
+  for (let i = 0; i < cells.length; i++) {
+    if (cells[i].dataset.id === galleryAnchor.imageId) {
+      const target = (window.scrollY || 0) + cells[i].getBoundingClientRect().top - (galleryAnchor.offsetPx || 0);
+      window.scrollTo(0, Math.max(0, Math.round(target)));
+      return;
+    }
+  }
+}
+
+function bindGalleryScrollSave() {
+  if (galleryScrollBound) return;
+  galleryScrollBound = true;
+  window.addEventListener("scroll", () => {
+    if (!AUTHED || !galleryRestored || activeTab !== "gallery") return;
+    updateGalleryAnchorFromViewport();
+    scheduleGallerySave();
+  }, { passive: true });
+}
+
+function applyGalleryViewMode(mode) {
+  G.viewMode = mode;
+  $("#f-view-all").classList.toggle("active", mode === "all");
+  $("#f-view-folders").classList.toggle("active", mode === "folders");
+  $("#folder-controls").hidden = mode !== "folders";
+}
+
+async function restoreGalleryState() {
+  const token = beginNav();
+  let saved = null;
+  try { saved = await api("/api/gallery/state"); } catch (e) { saved = null; }
+  if (navStale(token)) return;
+  if (!saved || typeof saved !== "object") saved = {};
+
+  // 1. Том: сохранённый, если он ещё есть в списке; иначе первый доступный
+  //    (безопасное значение по умолчанию, как и при первом запуске).
+  const volumes = (await loadVolumes(token)) || [];
+  if (navStale(token)) return;
+  if (volumes.length) {
+    const volume = volumes.find(v => v.id === saved.volume_id) || volumes[0];
+    $("#f-volume").value = volume.id;
+    G.volumeId = volume.id;
+  }
+
+  // 2. Корень и префикс: сохранённый корень подаётся в loadRoots как
+  //    предпочтительный; если его больше нет, loadRoots применит своё
+  //    правило (единственный корень — выбрать, иначе ничего). Префикс
+  //    принимается только под текущим корнем.
+  G.rootId = typeof saved.root_id === "string" ? saved.root_id : "";
+  G.rootPath = ""; G.prefix = "";
+  await loadRoots(token);
+  if (navStale(token)) return;
+  if (typeof saved.prefix === "string" && saved.root_id === G.rootId && G.rootPath &&
+      (saved.prefix === G.rootPath || saved.prefix.startsWith(G.rootPath + "/"))) {
+    G.prefix = saved.prefix;
+  }
+
+  // 3. Режим просмотра: «папки» сохраняются только если корень реально
+  //    остался; иначе — «все изображения».
+  let viewMode = saved.view_mode === "folders" ? "folders" : "all";
+  if (viewMode === "folders" && !G.rootId) viewMode = "all";
+  applyGalleryViewMode(viewMode);
+
+  // 4. Сортировка, направление, фильтр и поиск. Сохранённая сортировка
+  //    «scanned» в выпадающем списке отсутствует — остаётся текущее
+  //    значение («name»); это известное ограничение интерфейса.
+  const orderSel = $("#f-order");
+  if (typeof saved.order === "string" && selectHasOption(orderSel, saved.order)) {
+    orderSel.value = saved.order;
+  }
+  const statusSel = $("#f-status");
+  if (typeof saved.status === "string" && selectHasOption(statusSel, saved.status)) {
+    statusSel.value = saved.status;
+  }
+  const qEl = $("#f-q");
+  if (typeof saved.q === "string") qEl.value = saved.q.slice(0, GALLERY_MAX_Q);
+  G.direction = saved.direction === "desc" ? "desc" : "asc";
+
+  // 5. Якорь прокрутки: ранг считается для той же выборки, что и список
+  //    (один COUNT на сервере; изображения до якоря не перечисляются).
+  //    Ранг null (изображения нет или оно не входит в выборку) — якорь
+  //    очищается и открывается первая страница.
+  galleryAnchor = { imageId: null, offsetPx: 0 };
+  let page = 1;
+  const anchorId = typeof saved.anchor_image_id === "string" ? saved.anchor_image_id : null;
+  let anchorCleared = false;
+  if (anchorId && G.volumeId) {
+    const rp = galleryQueryParams();
+    rp.set("image_id", anchorId);
+    let rank = null;
+    try { rank = (await api("/api/gallery/rank?" + rp)).rank; } catch (e) { rank = null; }
+    if (navStale(token)) return;
+    if (typeof rank === "number" && rank >= 0) {
+      page = Math.floor(rank / G.pageSize) + 1;
+      galleryAnchor = { imageId: anchorId, offsetPx: Number(saved.anchor_offset_px) || 0 };
+    } else {
+      anchorCleared = true;
+    }
+  }
+  G.page = page;
+
+  // 6. Загрузка и прокрутка. До конца прокрутки якорь принадлежит
+  //    восстановлению: автосохранение по отрисовке отключено.
+  galleryAnchorHold = true;
+  try {
+    if (viewMode === "folders") await loadFolders(token);
+    await loadImages(token);
+    if (navStale(token)) return;
+    scrollToGalleryAnchor();
+  } finally {
+    galleryAnchorHold = false;
+  }
+  galleryRestored = true;
+  bindGalleryScrollSave();
+  // 7. Очистить неактуальный якорь на сервере, чтобы он не всплывал снова.
+  if (anchorCleared) scheduleGallerySave();
+}
+
 async function loadImages(token) {
   if (token === undefined) token = navSeq;
   if (navStale(token)) return;
@@ -646,11 +881,7 @@ async function loadImages(token) {
     updateBulkActions();
     return;
   }
-  const p = new URLSearchParams({ page: G.page, page_size: G.pageSize, order: $("#f-order").value });
-  p.set("volume_id", volumeId);
-  if (G.viewMode === "folders" && G.prefix) p.set("prefix", G.prefix);
-  if ($("#f-status").value) p.set("status", $("#f-status").value);
-  if ($("#f-q").value.trim()) p.set("q", $("#f-q").value.trim());
+  const p = galleryQueryParams();
   const data = await api("/api/images?" + p);
   if (navStale(token)) return;
   G.items = data.items; G.total = data.total;
@@ -665,6 +896,7 @@ async function loadImages(token) {
     const it = G.items[i];
     const cell = document.createElement("div");
     cell.className = "cell";
+    cell.dataset.id = it.id;
     const thumb = `/api/images/${it.id}/thumbnail?v=${it.mtime_ns}`;
     const parent = it.relative_path.includes("/")
       ? it.relative_path.slice(0, it.relative_path.lastIndexOf("/")) : "";
@@ -702,6 +934,14 @@ async function loadImages(token) {
   $("#pg-prev").disabled = G.page <= 1;
   $("#pg-next").disabled = G.page >= pages;
   updateBulkActions();
+  // Завершившуюся отрисовку использует и автосохранение состояния галереи:
+  // якорь пересчитывается по реально видимой карточке, отправка — с задержкой.
+  // Во время восстановления якорем владеет restoreGalleryState, поэтому
+  // сохранение по отрисовке откладывается до его конца.
+  if (AUTHED && galleryRestored && !galleryAnchorHold && activeTab === "gallery") {
+    updateGalleryAnchorFromViewport();
+    scheduleGallerySave();
+  }
 }
 $("#f-apply").onclick = async () => { const token = beginNav(); G.page = 1; try { if (G.viewMode === "folders") await loadFolders(token); await loadImages(token); } catch (e) { alert(e.message); } };
 $("#f-view-all").onclick = async () => {

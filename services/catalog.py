@@ -1402,6 +1402,10 @@ class CatalogService:
         }
     def list_images(self, **kw): return repo.list_images(self.db.conn(), **kw)
 
+    def gallery_rank(self, **kw):
+        """0-based position of an image in the list_images ordering; None if outside."""
+        return repo.image_rank(self.db.conn(), **kw)
+
     def gallery_state(self):
         """Saved gallery state completed with defaults; safe on first run."""
         saved = repo.get_gallery_state(self.db.conn())
