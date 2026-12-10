@@ -40,6 +40,7 @@ class JobManager:
         self._threads: list[threading.Thread] = []
         self._watchdog_thread: threading.Thread | None = None
         self._warned_stalled: set[str] = set()
+        self._watchdog_state_lock = threading.Lock()
 
     def register(self, kind: str, fn):
         self._handlers[kind] = fn
@@ -81,29 +82,30 @@ class JobManager:
             "FROM jobs WHERE status='running'"
         ).fetchall()
         overdue: set[str] = set()
-        for row in rows:
-            stamp = row["heartbeat_at"] or row["started_at"]
-            if not stamp:
-                continue
-            try:
-                heartbeat = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                age = max(0.0, (now - heartbeat).total_seconds())
-            except (TypeError, ValueError):
-                log.warning("job %s (%s) has an invalid heartbeat timestamp", row["id"], row["kind"])
-                continue
-            if age < HEARTBEAT_STALE_SECONDS:
-                continue
-            jid = row["id"]
-            overdue.add(jid)
-            if jid not in self._warned_stalled:
-                self._warned_stalled.add(jid)
-                log.warning(
-                    "job %s (%s, worker=%s) has no heartbeat for %.0fs; "
-                    "leaving it running because its handler may still be active",
-                    jid, row["kind"], row["claimed_by"], age,
-                )
-        # A fresh heartbeat clears the warning latch; a later stall can warn again.
-        self._warned_stalled.intersection_update(overdue)
+        with self._watchdog_state_lock:
+            for row in rows:
+                stamp = row["heartbeat_at"] or row["started_at"]
+                if not stamp:
+                    continue
+                try:
+                    heartbeat = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                    age = max(0.0, (now - heartbeat).total_seconds())
+                except (TypeError, ValueError):
+                    log.warning("job %s (%s) has an invalid heartbeat timestamp", row["id"], row["kind"])
+                    continue
+                if age < HEARTBEAT_STALE_SECONDS:
+                    continue
+                jid = row["id"]
+                overdue.add(jid)
+                if jid not in self._warned_stalled:
+                    self._warned_stalled.add(jid)
+                    log.warning(
+                        "job %s (%s, worker=%s) has no heartbeat for %.0fs; "
+                        "leaving it running because its handler may still be active",
+                        jid, row["kind"], row["claimed_by"], age,
+                    )
+            # A fresh heartbeat clears the warning latch; a later stall can warn again.
+            self._warned_stalled.intersection_update(overdue)
 
     def _watchdog_loop(self):
         while not self._stop.is_set():
