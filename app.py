@@ -18,6 +18,8 @@ from services.scan_pipeline import run_scan_with_auto_embeddings
 from api import routes_auth, routes_volumes, routes_images, routes_jobs, routes_duplicates, routes_ocr, routes_embeddings
 
 log = logging.getLogger("imagevault.app")
+# Keep ownership locks alive if a worker cannot stop cleanly; OS releases them at process exit.
+_RETAINED_DATABASE_LOCKS = []
 AUTH_EXEMPT = {"/api/auth/login", "/api/auth/logout", "/api/auth/status"}
 
 def setup_logging(cfg: Config):
@@ -66,8 +68,9 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             if workers_stopped:
                 lock.release()
             else:
-                # A handler may still be mutating the DB. Retain the OS lock
-                # until process exit rather than allowing another instance in.
+                # A handler may still be mutating the DB. Keep a strong reference
+                # so the lock file is not closed before this process exits.
+                _RETAINED_DATABASE_LOCKS.append(lock)
                 log.critical(
                     "ImageVault worker did not stop; database lock retained until process exit "
                     "(data_dir=%s)", cfg.data_dir,
