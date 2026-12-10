@@ -11,6 +11,7 @@ from config import Config, WEB_DIR, load_config
 from core.auth import AuthService
 from core.errors import ServiceError, HTTP_CODES
 from core.job_manager import JobManager
+from core.process_lock import DatabaseProcessLock
 from database.db import Database
 from services.catalog import CatalogService
 from services.scan_pipeline import run_scan_with_auto_embeddings
@@ -37,7 +38,6 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     cfg.validate()
     setup_logging(cfg)
     db = Database(cfg.db_path)
-    db.init()
     jm = JobManager(db, workers=cfg.workers)
     catalog = CatalogService(db, cfg)
     auth = AuthService(db, cfg)
@@ -52,10 +52,26 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        jm.start()
-        log.info("ImageVault started (data_dir=%s)", cfg.data_dir)
-        yield
-        jm.stop()
+        # Acquire ownership before touching SQLite: migrations and stale-job
+        # recovery must never race another process using this database.
+        lock = DatabaseProcessLock(cfg.db_path)
+        lock.acquire()
+        try:
+            db.init()
+            jm.start()
+            log.info("ImageVault started (data_dir=%s)", cfg.data_dir)
+            yield
+        finally:
+            workers_stopped = jm.stop()
+            if workers_stopped:
+                lock.release()
+            else:
+                # A handler may still be mutating the DB. Retain the OS lock
+                # until process exit rather than allowing another instance in.
+                log.critical(
+                    "ImageVault worker did not stop; database lock retained until process exit "
+                    "(data_dir=%s)", cfg.data_dir,
+                )
 
     app = FastAPI(title="ImageVault", version="0.2.0", lifespan=lifespan,
                   docs_url=None if cfg.auth_token else "/docs")
@@ -105,9 +121,9 @@ def main():
     if cfg.host not in ("127.0.0.1", "localhost", "::1") and not cfg.auth_token:
         cfg.auth_token = secrets.token_urlsafe(32)
         cfg.save()
-        print("\n[ImageVault] LAN mode. Access token (console only, never logged):")
+        print("\\n[ImageVault] LAN mode. Access token (console only, never logged):")
         print("  " + cfg.auth_token)
-        print("  Enter it in the browser login form. Token is NOT passed via URL.\n")
+        print("  Enter it in the browser login form. Token is NOT passed via URL.\\n")
     print(f"[ImageVault] http://{cfg.host}:{cfg.port}/")
     uvicorn.run(create_app(cfg), host=cfg.host, port=cfg.port, log_level="info")
 
