@@ -490,6 +490,11 @@ async function main() {
   context.updateBulkActions();
   assert.strictEqual($("#bulk-ocr").disabled, true, "batch actions enforce the 500-image API limit");
   assert.strictEqual($("#bulk-embeddings").disabled, true);
+  assert.strictEqual($("#bulk-select-page").disabled, true);
+  G.selection = new Set(Array.from({ length: 500 }, (_, i) => "id-" + i));
+  context.updateBulkActions();
+  assert.strictEqual($("#bulk-select-page").disabled, true,
+    "page selection is disabled once the 500-image limit is reached");
   console.log("ok - bulk actions enforce the 500-image limit");
 
   console.log("ALL WEB APP CHECKS PASSED");
