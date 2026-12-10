@@ -202,6 +202,9 @@ class RebindVolume(BaseModel):
 class AddRoot(BaseModel):
     relative_path: str = ""
 
+class RootEnabled(BaseModel):
+    enabled: bool
+
 @router.get("")
 def list_volumes(cat=Depends(get_catalog)):
     return {"items": cat.volumes(refresh=True)}
@@ -221,6 +224,11 @@ def list_roots(vid: str, cat=Depends(get_catalog)):
 @router.post("/{vid}/roots")
 def add_root(vid: str, body: AddRoot, cat=Depends(get_catalog)):
     return cat.add_root(vid, body.relative_path)
+
+@router.patch("/roots/{root_id}")
+def set_root_enabled(root_id: str, body: RootEnabled, cat=Depends(get_catalog)):
+    return cat.set_root_enabled(root_id, body.enabled)
+
 
 @router.get("/roots/{root_id}/cleanup-preview")
 def cleanup_preview(root_id: str, cat=Depends(get_catalog)):

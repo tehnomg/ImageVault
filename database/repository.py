@@ -35,6 +35,9 @@ def insert_root(conn, vid, rel) -> str:
     return rid
 
 def get_root(conn, rid): return _row(conn.execute("SELECT * FROM roots WHERE id=?", (rid,)).fetchone())
+
+def set_root_enabled(conn, rid, enabled):
+    conn.execute("UPDATE roots SET enabled=? WHERE id=?", (int(bool(enabled)), rid))
 def list_roots(conn, vid=None):
     if vid: return _rows(conn.execute("SELECT * FROM roots WHERE volume_id=?", (vid,)))
     return _rows(conn.execute("SELECT * FROM roots"))
