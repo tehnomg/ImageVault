@@ -300,6 +300,7 @@ async function runBulkImageJob(kind) {
       method: "POST", json: { image_ids: imageIds }
     });
     G.selection.clear();
+    $("#grid").querySelectorAll(".sel").forEach(selector => { selector.checked = false; });
     updateBulkActions();
     status(label + " поставлен в очередь для " + imageIds.length +
       " изображений · задание " + String(result.job_id || "").slice(0, 8));
