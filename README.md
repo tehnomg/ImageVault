@@ -19,7 +19,7 @@
     python app.py                    # http://127.0.0.1:8765
     python app.py --host 0.0.0.0     # LAN: токен печатается в консоль один раз
     python app.py --show-token       # показать токен повторно (только консоль)
-    python app.py --data-dir "D:\\ImageVault\\data-work" --port 8766  # отдельный экземпляр и БД
+    python app.py --data-dir "D:/ImageVault/data-work" --port 8766  # отдельный экземпляр и БД
 
 Параметр --data-dir задаёт отдельный каталог данных (БД, миниатюры, логи и config.json); без него используется data/ рядом с приложением. Пример двух экземпляров: [запуск нескольких экземпляров](docs/INSTANCE_DEPLOYMENT.md).
 
