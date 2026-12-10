@@ -89,7 +89,6 @@ def test_worker_recovers_after_transient_claim_error(client, monkeypatch):
 
 def test_heartbeat_watchdog_warns_once_without_changing_running_job(client, caplog):
     import logging
-    from datetime import datetime, timezone
     from core.job_manager import JobManager
 
     jm = client.app.state.jobs
