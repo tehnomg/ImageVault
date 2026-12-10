@@ -56,3 +56,13 @@ def test_setup_logging_uses_bounded_rotation(tmp_path):
             handler.close()
         for handler in previous:
             logger.addHandler(handler)
+
+
+def test_separate_data_dirs_produce_separate_databases(tmp_path):
+    first = load_config(tmp_path / "instance-a")
+    second = load_config(tmp_path / "instance-b")
+
+    assert first.db_path != second.db_path
+    assert first.data_dir != second.data_dir
+    assert first.db_path.parent == first.data_dir
+    assert second.db_path.parent == second.data_dir
