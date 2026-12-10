@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 ### Added
+- Loopback-only library process manager with persistent library registry, last-used library restoration, worker start/stop/switch lifecycle, and a recovery page when no worker is active.
+- Browser library selector and new-library workflow; each library has an independent data directory and SQLite database. The existing worker-owned `DatabaseProcessLock` remains the sole database ownership lock.
 - Restored transactional SQLite migrations and added migration 0003 for OCR, semantic embeddings, classifications and duplicate confirmations. Existing version-2 databases upgrade forward; verified databases from the former canonical-schema build are adopted without rewriting catalog data. `database/schema.sql` remains frozen as a legacy fingerprint reference.
 - Storage for image embeddings, multi-label classifications, OCR results, OCR FTS5 search
   and pairwise duplicate confirmations.
@@ -16,6 +18,7 @@
 - Simple online SQLite backup retained via `tools/backup_db.py`.
 
 ### Changed
+- Documentation now describes the manager-first multi-library workflow, its single-worker-per-database safety contract, fallback single-library launch, and the remaining Windows acceptance checks.
 - Duplicate confirmation reads original files for candidate pairs, validates source hashes
   before and after comparison, and bounds the comparison raster to 2400 px on its longest side.
 - OCR and duplicate-derived results are invalidated when the source image changes;
