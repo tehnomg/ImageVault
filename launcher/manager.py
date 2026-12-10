@@ -65,7 +65,6 @@ class WorkerManager:
     @staticmethod
     def _port_is_available(port: int) -> bool:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 sock.bind(("127.0.0.1", port))
             except OSError:
@@ -216,13 +215,6 @@ class WorkerManager:
                     return self.status()
                 self._stop_unlocked()
             return self._start_unlocked(library_id)
-
-    def _switch_unlocked(self, library_id: str) -> dict:
-        if self.process is not None and self.process.poll() is None:
-            if self.library and self.library["id"] == library_id:
-                return self.status()
-            self.stop()
-        return self.start(library_id)
 
     def status(self) -> dict:
         with self._operation_lock:
