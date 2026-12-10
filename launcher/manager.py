@@ -7,6 +7,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -48,6 +49,7 @@ class WorkerManager:
         self.library: dict | None = None
         self.port: int | None = None
         self._token: str | None = None
+        self._operation_lock = threading.RLock()
 
     @staticmethod
     def _validate_library_directory(data_dir: Path) -> None:
@@ -87,6 +89,10 @@ class WorkerManager:
         return self._request(port, "/api/system/manager-status")
 
     def start(self, library_id: str) -> dict:
+        with self._operation_lock:
+            return self._start_unlocked(library_id)
+
+    def _start_unlocked(self, library_id: str) -> dict:
         if self.process is not None and self.process.poll() is None:
             if self.library and self.library["id"] == library_id:
                 status = self._worker_status(self.port) if self.port else None
@@ -170,6 +176,10 @@ class WorkerManager:
         raise ManagerError(f"No available localhost port from {preferred_port}: {last_error}")
 
     def stop(self) -> dict:
+        with self._operation_lock:
+            return self._stop_unlocked()
+
+    def _stop_unlocked(self) -> dict:
         process = self.process
         if process is None:
             return {"running": False}
@@ -200,6 +210,14 @@ class WorkerManager:
         return {"running": False}
 
     def switch(self, library_id: str) -> dict:
+        with self._operation_lock:
+            if self.process is not None and self.process.poll() is None:
+                if self.library and self.library["id"] == library_id:
+                    return self.status()
+                self._stop_unlocked()
+            return self._start_unlocked(library_id)
+
+    def _switch_unlocked(self, library_id: str) -> dict:
         if self.process is not None and self.process.poll() is None:
             if self.library and self.library["id"] == library_id:
                 return self.status()
@@ -207,6 +225,10 @@ class WorkerManager:
         return self.start(library_id)
 
     def status(self) -> dict:
+        with self._operation_lock:
+            return self._status_unlocked()
+
+    def _status_unlocked(self) -> dict:
         running = self.process is not None and self.process.poll() is None
         return {
             "running": running,
@@ -235,7 +257,21 @@ class _ManagerHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _local_request(self) -> bool:
+        host = (self.headers.get("Host", "").split(":", 1)[0]).strip("[]").lower()
+        if host not in ("127.0.0.1", "localhost"):
+            return False
+        origin = self.headers.get("Origin")
+        if origin:
+            from urllib.parse import urlparse
+            if urlparse(origin).hostname not in ("127.0.0.1", "localhost", "::1"):
+                return False
+        return True
+
     def do_GET(self) -> None:
+        if not self._local_request():
+            self._send(403, {"error": "loopback_only"})
+            return
         if self.path == "/health":
             self._send(200, {"ok": True})
         elif self.path == "/libraries":
@@ -246,6 +282,9 @@ class _ManagerHandler(BaseHTTPRequestHandler):
             self._send(404, {"error": "not_found"})
 
     def do_POST(self) -> None:
+        if not self._local_request():
+            self._send(403, {"error": "loopback_only"})
+            return
         if self.path not in ("/start", "/switch", "/stop"):
             self._send(404, {"error": "not_found"})
             return
