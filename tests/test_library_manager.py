@@ -157,3 +157,28 @@ def test_manager_rejects_malformed_and_non_http_origins():
 
     handler.headers = Headers({"Host": "127.0.0.1", "Origin": "http://localhost:8764"})
     assert handler._local_request() is True
+
+
+
+def test_manager_retries_when_port_is_claimed_after_availability_check(tmp_path, monkeypatch):
+    import launcher.manager as manager_module
+    from types import SimpleNamespace
+
+    registry, library, data_dir = _library(tmp_path)
+    manager = WorkerManager(registry)
+    processes = iter([_ExitedProcess(), _FakeProcess(404)])
+    availability = iter([True, False, True])
+
+    monkeypatch.setattr(
+        manager_module, "load_config",
+        lambda _path: SimpleNamespace(auth_token=None, port=65534),
+    )
+    monkeypatch.setattr(manager_module.subprocess, "Popen", lambda *args, **kwargs: next(processes))
+    monkeypatch.setattr(manager, "_port_is_available", lambda _port: next(availability))
+    monkeypatch.setattr(manager, "_worker_status", lambda _port: {"data_dir": str(data_dir)})
+
+    result = manager.start(library["id"])
+
+    assert result["running"] is True
+    assert result["port"] == 65535
+    assert result["pid"] == 404
