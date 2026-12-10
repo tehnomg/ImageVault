@@ -11,6 +11,10 @@
 //  D. concurrent semantic / OCR / by-image searches keep independent state:
 //     stale responses never overwrite newer results and no button stays
 //     locked.
+//  H/I. gallery navigation races and selection reset: a stale navigation
+//     chain (fast volume switching) never overwrites the newer chain's DOM
+//     or G state (navSeq), and the gallery selection resets whenever the
+//     browsing context changes (volume, root, folder, view mode).
 
 const vm = require("vm");
 const fs = require("fs");
@@ -90,15 +94,25 @@ const defaultResponses = url =>
     ? { auth_required: false, authenticated: true }
     : { items: [], total: 0 };
 
+const windowListeners = {};
+const windowStub = {
+  scrollY: 0,
+  scrollTo(x, y) { windowStub.scrollY = y; windowStub._scrolledTo = [x, y]; },
+  addEventListener(ev, fn) { (windowListeners[ev] = windowListeners[ev] || []).push(fn); },
+  location: { href: "" },
+};
+
 const context = vm.createContext({
   document: documentStub,
-  window: { addEventListener() {} },
+  window: windowStub,
   fetch: async url => ({
     ok: true, status: 200, statusText: "OK",
     json: async () => defaultResponses(url),
   }),
   setInterval: () => 0,
   clearInterval: () => {},
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: id => clearTimeout(id),
   alert: () => {},
   console,
   URLSearchParams,
@@ -529,6 +543,312 @@ async function main() {
   assert.strictEqual($("#bulk-select-page").disabled, true,
     "page selection is disabled once the 500-image limit is reached");
   console.log("ok - bulk actions enforce the 500-image limit");
+
+  // ---------- H. navigation races: a stale chain never touches DOM or G ----------
+  {
+    const requests = [];
+    context.api = p => new Promise(resolve => {
+      requests.push({ path: String(p), resolve, done: false });
+    });
+    const settle = async () => { for (let i = 0; i < 4; i++) await tick(); };
+    const answer = async (pred, payload) => {
+      const req = requests.find(r => !r.done && pred(r.path));
+      assert.ok(req, "expected a pending request for " + pred);
+      req.done = true;
+      req.resolve(payload);
+      await settle();
+    };
+
+    G.viewMode = "folders";
+    G.items = []; G.total = 0;
+    $("#grid").children.length = 0;
+    $("#pg-info").textContent = "MARKER";
+    $("#f-volume").value = "vol-A";
+    const navA = $("#f-volume").onchange();
+    $("#f-volume").value = "vol-B";
+    const navB = $("#f-volume").onchange();
+    await settle();
+    assert.strictEqual(requests.length, 2, "each volume switch starts its own request chain");
+    assert.ok(requests[0].path.includes("vol-A"), "the first chain targets volume A");
+    assert.ok(requests[1].path.includes("vol-B"), "the second chain targets volume B");
+
+    // The older chain answers last, with older data.
+    await answer(p => p.includes("vol-A"), { items: [{ id: "root-A", relative_path: "A" }] });
+    await navA;
+    assert.strictEqual(G.items.length, 0, "stale chain must not populate G.items");
+    assert.strictEqual(G.total, 0, "stale chain must not populate G.total");
+    assert.strictEqual($("#pg-info").textContent, "MARKER",
+      "stale chain must not touch the pager state");
+    assert.doesNotMatch($("#f-root").innerHTML, /root-A/,
+      "stale roots response must not overwrite the root selector");
+
+    await answer(p => p.includes("vol-B"), { items: [{ id: "root-B", relative_path: "B" }] });
+    await answer(p => p.includes("/api/images/folders"), { items: [] });
+    await answer(p => p.startsWith("/api/images?"), {
+      items: [{ id: "img-B", filename: "b.png", relative_path: "b.png", mtime_ns: 1, volume_status: "online", scan_status: "ok" }],
+      total: 1,
+    });
+    await navB;
+    assert.strictEqual(G.items.length, 1, "the newest chain renders");
+    assert.strictEqual(G.items[0].id, "img-B");
+    assert.strictEqual(G.total, 1);
+    assert.strictEqual($("#grid").children.length, 1, "exactly one cell rendered");
+    assert.match($("#grid").children[0].innerHTML, /b\.png/);
+    assert.match($("#pg-info").textContent, /всего 1/);
+    assert.match($("#f-root").innerHTML, /root-B/);
+    console.log("ok - stale navigation chain changes neither DOM nor G");
+  }
+
+  // ---------- I. selection resets when the browsing context changes ----------
+  {
+    context.api = async p => {
+      const url = String(p);
+      if (url.includes("/roots")) return { items: [{ id: "root-1", relative_path: "collection" }] };
+      if (url.startsWith("/api/images/folders")) return { items: [] };
+      return { items: [], total: 0 };
+    };
+    const expectCleared = async (label, trigger) => {
+      G.selection = new Set(["keep-1", "keep-2"]);
+      await trigger();
+      assert.strictEqual(G.selection.size, 0, "selection must clear on " + label);
+    };
+
+    G.viewMode = "folders";
+    G.volumeId = "vol-1"; G.rootId = "root-0"; G.rootPath = "old"; G.prefix = "old";
+    $("#f-volume").value = "vol-2";
+    await expectCleared("volume change", () => $("#f-volume").onchange());
+
+    await expectCleared("root change", () => $("#f-root").onchange());
+
+    $("#f-folder").value = "collection/sub";
+    await expectCleared("folder change", () => $("#f-folder").onchange());
+
+    G.rootId = "root-1"; G.rootPath = "collection"; G.prefix = "collection/sub";
+    await expectCleared("up navigation", () => $("#f-up").onclick());
+
+    G.prefix = "collection/sub";
+    const crumb = makeEl("crumb");
+    crumb.dataset = { prefix: "collection" };
+    await expectCleared("breadcrumb click",
+      () => $("#f-breadcrumb").onclick({ target: { closest: () => crumb } }));
+
+    await expectCleared("view mode switch to all", () => $("#f-view-all").onclick());
+    await expectCleared("view mode switch to folders", () => $("#f-view-folders").onclick());
+
+    // Open-folder from the viewer changes volume, root and prefix together.
+    V.items = [{
+      id: "g9", filename: "g9.png", volume_id: "v1",
+      relative_path: "collection/deep/g9.png", scan_status: "ok", volume_status: "online",
+    }];
+    V.idx = 0; V.gallery = true;
+    await expectCleared("open-folder", () => $("#viewer-open-folder").onclick());
+
+    // Filter changes keep the selection.
+    G.selection = new Set(["keep-1"]);
+    await $("#f-apply").onclick();
+    assert.strictEqual(G.selection.size, 1, "applying filters must keep the selection");
+
+    // loadVolumes clears the selection when the resolved volume changes.
+    G.volumeId = "vol-X";
+    G.selection = new Set(["vol-change-1"]);
+    await context.loadVolumes();
+    assert.strictEqual(G.selection.size, 0,
+      "loadVolumes clears the selection when the resolved volume changes");
+    console.log("ok - selection resets on context changes and only there");
+  }
+
+  // ---------- J. состояние галереи: восстановление, якорь, сохранение ----------
+  {
+    assert.ok(run("AUTHED") === true, "tests must run as an authenticated user");
+    run("activeTab = 'gallery';");
+    // Предыдущие секции могли изменить параметры списка — возвращаем значения по умолчанию.
+    run("G.pageSize = 60; G.page = 1;");
+    const settle = async (n = 12) => { for (let i = 0; i < n; i++) await tick(); };
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    // Выпадающие списки в стабе — Proxy; назначаем настоящие массивы options.
+    $("#f-order").options = [{ value: "name" }, { value: "mtime" }, { value: "size" }, { value: "created" }];
+    $("#f-status").options = [{ value: "" }, { value: "ok" }, { value: "corrupt" }, { value: "missing" }];
+    $("#f-view-all").classList.add("active");
+    $("#f-view-folders").classList.remove("active");
+
+    // "#grid .cell" должен возвращать реально отрисованные ячейки.
+    const realQSA = documentStub.querySelectorAll;
+    documentStub.querySelectorAll = sel =>
+      sel === "#grid .cell" ? Array.from($("#grid").children) : realQSA(sel);
+
+    const pageItems = n => Array.from({ length: n }, (_, i) => ({
+      id: "img-" + (120 + i), filename: "f" + (120 + i) + ".jpg",
+      volume_id: "vol-1", relative_path: "collection/f.jpg",
+      scan_status: "ok", volume_status: "online",
+    }));
+
+    let savedState = null;
+    let rootsResponse = { items: [{ id: "root-1", name: "collection", relative_path: "collection" }] };
+    let rankResponse = { rank: 130 };
+    const apiCalls = [];
+    context.api = async (p, opts) => {
+      const url = String(p);
+      const method = (opts && opts.method) || "GET";
+      apiCalls.push({ url, method, json: opts && opts.json });
+      if (url === "/api/gallery/state") return savedState;
+      if (url.startsWith("/api/gallery/rank")) return rankResponse;
+      if (url.startsWith("/api/volumes/") && url.endsWith("/roots")) return rootsResponse;
+      if (url === "/api/volumes") {
+        return { items: [{ id: "vol-1", label: "Vol 1", anchor: "G:\\", status: "online" }] };
+      }
+      if (url.startsWith("/api/images/folders")) return { items: [] };
+      if (url.startsWith("/api/images?")) return { items: pageItems(60), total: 200 };
+      return { items: [], total: 0 };
+    };
+
+    // J1: полное восстановление валидного состояния; якорь — через ранг.
+    savedState = {
+      version: 1, volume_id: "vol-1", root_id: "root-1", prefix: "collection",
+      view_mode: "folders", order: "mtime", direction: "desc", status: "ok",
+      q: "abc", anchor_image_id: "img-7", anchor_offset_px: 42,
+    };
+    $("#grid").children.length = 0;
+    apiCalls.length = 0;
+    await run("restoreGalleryState()");
+    await settle();
+    assert.strictEqual(run("G.volumeId"), "vol-1");
+    assert.strictEqual(run("G.rootId"), "root-1");
+    assert.strictEqual(run("G.rootPath"), "collection");
+    assert.strictEqual(run("G.prefix"), "collection");
+    assert.strictEqual(run("G.viewMode"), "folders");
+    assert.strictEqual(run("G.direction"), "desc");
+    assert.strictEqual($("#f-order").value, "mtime");
+    assert.strictEqual($("#f-status").value, "ok");
+    assert.strictEqual($("#f-q").value, "abc");
+    assert.strictEqual(run("G.page"), 3, "rank 130 при размере страницы 60 даёт страницу 3");
+    assert.strictEqual(run("galleryAnchor.imageId"), "img-7");
+    assert.strictEqual(run("galleryAnchor.offsetPx"), 42);
+    assert.strictEqual(run("galleryRestored"), true);
+    assert.strictEqual($("#folder-controls").hidden, false);
+    assert.ok($("#f-view-folders").classList.contains("active"));
+    const rankCall = apiCalls.find(c => c.url.startsWith("/api/gallery/rank"));
+    assert.ok(rankCall, "восстановление обязано запросить ранг якоря");
+    for (const frag of ["image_id=img-7", "volume_id=vol-1", "order=mtime",
+                        "direction=desc", "status=ok", "q=abc", "prefix=collection"]) {
+      assert.ok(rankCall.url.includes(frag), "запрос ранга должен содержать " + frag);
+    }
+    const imgCall = apiCalls.find(c => c.url.startsWith("/api/images?"));
+    assert.ok(imgCall, "восстановление обязано загрузить страницу якоря");
+    assert.ok(imgCall.url.includes("page=3"), "запрос изображений должен целить в страницу якоря");
+    assert.ok(imgCall.url.includes("direction=desc"), "запрос изображений должен нести направление");
+    console.log("ok - gallery state restores volume, root, filters and anchor page");
+
+    // J2: устаревший якорь (ранг null) -> первая страница и отложенное сохранение,
+    //     которое очищает якорь на сервере.
+    rankResponse = { rank: null };
+    savedState = Object.assign({}, savedState, { anchor_offset_px: 0 });
+    run("galleryRestored = false;");
+    $("#grid").children.length = 0;
+    apiCalls.length = 0;
+    await run("restoreGalleryState()");
+    await settle();
+    assert.strictEqual(run("G.page"), 1);
+    assert.strictEqual(run("galleryAnchor.imageId"), null);
+    await wait(500);
+    await settle();
+    const putCleared = apiCalls.find(c => c.method === "PUT");
+    assert.ok(putCleared, "устаревший якорь должен очищаться сохранением");
+    assert.strictEqual(putCleared.json.anchor_image_id, null);
+    console.log("ok - stale anchor falls back to page 1 and gets cleared");
+
+    // J3: debounce сводит частые изменения к одному запросу; тело вычисляется
+    //     в момент отправки, поэтому побеждает последнее состояние.
+    apiCalls.length = 0;
+    $("#f-order").value = "size";
+    run("scheduleGallerySave()");
+    $("#f-order").value = "created";
+    run("scheduleGallerySave()");
+    await wait(500);
+    await settle();
+    const puts = apiCalls.filter(c => c.method === "PUT");
+    assert.strictEqual(puts.length, 1, "debounce должен свести сохранения к одному запросу");
+    assert.strictEqual(puts[0].json.order, "created", "побеждает последнее состояние");
+    console.log("ok - gallery saves are debounced and last-state-wins");
+
+    // J4: pagehide сбрасывает актуальное состояние keepalive-запросом.
+    const fetchCalls = [];
+    const realFetch = context.fetch;
+    context.fetch = async (url, opts) => {
+      fetchCalls.push({ url: String(url), opts });
+      return { ok: true, status: 200, statusText: "OK", json: async () => ({ items: [], total: 0 }) };
+    };
+    (windowListeners.pagehide || []).forEach(fn => fn());
+    await settle();
+    assert.strictEqual(fetchCalls.length, 1, "pagehide должен отправить ровно одно сохранение");
+    assert.strictEqual(fetchCalls[0].opts.method, "PUT");
+    assert.strictEqual(fetchCalls[0].opts.keepalive, true);
+    assert.strictEqual(JSON.parse(fetchCalls[0].opts.body).order, "created");
+    context.fetch = realFetch;
+    console.log("ok - pagehide flushes the gallery state via keepalive");
+
+    // J5: прокрутка пересчитывает якорь по видимым карточкам и сохраняет его.
+    $("#grid").children.length = 0;
+    const cellA = makeEl("cell-a");
+    cellA.dataset = { id: "img-121" };
+    cellA.getBoundingClientRect = () => ({ top: -30, bottom: 220 });
+    const cellB = makeEl("cell-b");
+    cellB.dataset = { id: "img-122" };
+    cellB.getBoundingClientRect = () => ({ top: 220, bottom: 470 });
+    $("#grid").appendChild(cellA);
+    $("#grid").appendChild(cellB);
+    apiCalls.length = 0;
+    (windowListeners.scroll || []).forEach(fn => fn());
+    assert.strictEqual(run("galleryAnchor.imageId"), "img-121");
+    assert.strictEqual(run("galleryAnchor.offsetPx"), -30);
+    await wait(500);
+    await settle();
+    const putScroll = apiCalls.filter(c => c.method === "PUT").pop();
+    assert.ok(putScroll, "прокрутка должна ставить сохранение в очередь");
+    assert.strictEqual(putScroll.json.anchor_image_id, "img-121");
+    assert.strictEqual(putScroll.json.anchor_offset_px, -30);
+    console.log("ok - scroll updates the anchor and schedules a save");
+
+    // J6: scrollToGalleryAnchor вычисляет позицию окна из положения карточки.
+    run("galleryAnchor = { imageId: 'img-122', offsetPx: 42 };");
+    windowStub.scrollY = 1000;
+    windowStub._scrolledTo = null;
+    run("scrollToGalleryAnchor()");
+    assert.deepStrictEqual(windowStub._scrolledTo, [0, 1000 + 220 - 42]);
+    console.log("ok - scroll restore targets the anchor card with its offset");
+
+    // J7: сломанные ссылки в сохранённом состоянии -> безопасные значения.
+    rootsResponse = { items: [] };
+    rankResponse = { rank: 0 };
+    savedState = {
+      version: 1, volume_id: "vol-gone", root_id: null, prefix: "x",
+      view_mode: "folders", order: "scanned", direction: "desc",
+      status: "bogus", q: "", anchor_image_id: "img-999",
+    };
+    run("galleryRestored = false; G.direction = 'asc'; G.prefix = 'old';");
+    $("#f-order").value = "name";
+    $("#f-status").value = "";
+    $("#f-q").value = "";
+    $("#grid").children.length = 0;
+    apiCalls.length = 0;
+    await run("restoreGalleryState()");
+    await settle();
+    assert.strictEqual(run("G.volumeId"), "vol-1", "пропавший том заменяется первым доступным");
+    assert.strictEqual($("#f-order").value, "name", "сортировка без опции оставляет текущую");
+    assert.strictEqual($("#f-status").value, "", "фильтр без опции оставляет текущий");
+    assert.strictEqual(run("G.viewMode"), "all", "режим папок без корня откатывается в «все»");
+    assert.strictEqual(run("G.rootId"), "");
+    assert.strictEqual(run("G.prefix"), "");
+    assert.strictEqual(run("G.direction"), "desc");
+    assert.strictEqual(run("G.page"), 1);
+    assert.strictEqual(run("galleryAnchor.imageId"), "img-999");
+    assert.strictEqual(run("galleryAnchor.offsetPx"), 0);
+    assert.strictEqual(apiCalls.filter(c => c.method === "PUT").length, 0,
+      "валидному якорю при свежем восстановлении доп. сохранение не нужно");
+    console.log("ok - broken saved references fall back to safe defaults");
+
+    documentStub.querySelectorAll = realQSA;
+  }
 
   console.log("ALL WEB APP CHECKS PASSED");
 }

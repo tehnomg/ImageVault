@@ -1,5 +1,5 @@
 from __future__ import annotations
-import logging, uuid
+import logging, math, uuid
 from pathlib import Path
 
 from PIL import Image
@@ -20,6 +20,102 @@ def _root_paths_overlap(a: str, b: str) -> bool:
         return not parent or child == parent or child.startswith(parent + "/")
 
     return contains(a, b) or contains(b, a)
+
+
+# --- Gallery state: persisted per library under a single settings key. ---
+
+_GALLERY_STATE_VERSION = 1
+_GALLERY_VIEW_MODES = ("all", "folders")
+_GALLERY_DIRECTIONS = ("asc", "desc")
+_GALLERY_STATUSES = ("", "ok", "corrupt", "missing")  # scan_status values plus "no filter"
+_GALLERY_MAX_Q = 200
+
+def _gallery_default_state():
+    return {"version": _GALLERY_STATE_VERSION, "volume_id": None, "root_id": None,
+            "prefix": "", "view_mode": "all", "order": "name", "direction": "asc",
+            "status": "", "q": "", "anchor_image_id": None,
+            "anchor_offset_px": 0, "updated_at": None}
+
+def _gallery_choice(value, allowed, name):
+    if not isinstance(value, str) or value not in allowed:
+        raise ServiceError("bad_request", f"{name} must be one of: {', '.join(allowed)}")
+    return value
+
+def _gallery_id(value, name):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise ServiceError("bad_request", f"{name} must be a non-empty string or null")
+    return value
+
+def _validate_gallery_state(conn, payload, base):
+    """Overlay validated payload fields onto the current state; reject anything else.
+
+    Validation is complete before the caller writes, so a bad request can never
+    corrupt the stored state. Membership checks run against the merged result so
+    a partial update cannot leave a root pointing at a different volume.
+    """
+    known = set(base) | {"updated_at"}
+    unknown = sorted(set(payload) - known)
+    if unknown:
+        raise ServiceError("bad_request",
+                           "unknown gallery state field(s): " + ", ".join(unknown))
+    state = dict(base)
+
+    if "version" in payload:
+        version = payload["version"]
+        if isinstance(version, bool) or version != _GALLERY_STATE_VERSION:
+            raise ServiceError("bad_request",
+                               f"unsupported gallery state version: {version!r}")
+        state["version"] = version
+    if "volume_id" in payload:
+        state["volume_id"] = _gallery_id(payload["volume_id"], "volume_id")
+    if "root_id" in payload:
+        state["root_id"] = _gallery_id(payload["root_id"], "root_id")
+    if "anchor_image_id" in payload:
+        state["anchor_image_id"] = _gallery_id(payload["anchor_image_id"],
+                                               "anchor_image_id")
+    if "prefix" in payload:
+        if not isinstance(payload["prefix"], str):
+            raise ServiceError("bad_request", "prefix must be a string")
+        state["prefix"] = payload["prefix"]
+    if "view_mode" in payload:
+        state["view_mode"] = _gallery_choice(payload["view_mode"],
+                                             _GALLERY_VIEW_MODES, "view_mode")
+    if "order" in payload:
+        state["order"] = _gallery_choice(payload["order"],
+                                         tuple(sorted(repo._ORDERS)), "order")
+    if "direction" in payload:
+        state["direction"] = _gallery_choice(payload["direction"],
+                                             _GALLERY_DIRECTIONS, "direction")
+    if "status" in payload:
+        state["status"] = _gallery_choice(payload["status"],
+                                          _GALLERY_STATUSES, "status")
+    if "q" in payload:
+        q = payload["q"]
+        if not isinstance(q, str) or len(q) > _GALLERY_MAX_Q:
+            raise ServiceError("bad_request",
+                               f"q must be a string of at most {_GALLERY_MAX_Q} characters")
+        state["q"] = q
+    if "anchor_offset_px" in payload:
+        offset = payload["anchor_offset_px"]
+        if isinstance(offset, bool) or not isinstance(offset, (int, float)) \
+                or not math.isfinite(offset):
+            raise ServiceError("bad_request",
+                               "anchor_offset_px must be a finite number")
+        state["anchor_offset_px"] = offset
+
+    vid, rid = state["volume_id"], state["root_id"]
+    if vid is not None and repo.get_volume(conn, vid) is None:
+        raise ServiceError("not_found", "volume not found")
+    if rid is not None:
+        root = repo.get_root(conn, rid)
+        if root is None:
+            raise ServiceError("not_found", "root not found")
+        if state["volume_id"] is None or root["volume_id"] != state["volume_id"]:
+            raise ServiceError("bad_request",
+                               "root does not belong to the selected volume")
+    return state
 
 
 class CatalogService:
@@ -1305,6 +1401,30 @@ class CatalogService:
             "visual_truncated": visual_truncated,
         }
     def list_images(self, **kw): return repo.list_images(self.db.conn(), **kw)
+
+    def gallery_rank(self, **kw):
+        """0-based position of an image in the list_images ordering; None if outside."""
+        return repo.image_rank(self.db.conn(), **kw)
+
+    def gallery_state(self):
+        """Saved gallery state completed with defaults; safe on first run."""
+        saved = repo.get_gallery_state(self.db.conn())
+        state = _gallery_default_state()
+        if isinstance(saved, dict):
+            for key in state:
+                if key in saved:
+                    state[key] = saved[key]
+        return state
+
+    def save_gallery_state(self, payload):
+        """Validate a partial or full state, merge it and persist; server stamps time."""
+        if not isinstance(payload, dict):
+            raise ServiceError("bad_request", "gallery state must be a JSON object")
+        conn = self.db.conn()
+        state = _validate_gallery_state(conn, payload, self.gallery_state())
+        state["updated_at"] = utcnow()
+        repo.set_gallery_state(conn, state)
+        return state
 
     def get_image(self, iid):
         row = repo.get_image(self.db.conn(), iid)

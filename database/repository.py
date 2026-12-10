@@ -89,8 +89,8 @@ _ORDERS = {"name": "filename COLLATE NOCASE", "mtime": "mtime_ns",
            "size": "file_size", "scanned": "scanned_at",
            "created": "i.created_at_fs"}
 
-def list_images(conn, volume_id=None, status=None, q=None, prefix=None,
-                order="name", direction="asc", page=1, page_size=60):
+def _image_filters(volume_id=None, status=None, q=None, prefix=None):
+    """Shared WHERE fragments; list_images and image_rank must describe one selection."""
     where, params = ["1=1"], []
     if volume_id: where.append("i.volume_id=?"); params.append(volume_id)
     if status: where.append("i.scan_status=?"); params.append(status)
@@ -100,7 +100,11 @@ def list_images(conn, volume_id=None, status=None, q=None, prefix=None,
     if prefix:
         where.append("(i.relative_path=? OR i.relative_path LIKE ? ESCAPE '\\')")
         params += [prefix, prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"]
-    w = " AND ".join(where)
+    return " AND ".join(where), params
+
+def list_images(conn, volume_id=None, status=None, q=None, prefix=None,
+                order="name", direction="asc", page=1, page_size=60):
+    w, params = _image_filters(volume_id, status, q, prefix)
     total = conn.execute(f"SELECT COUNT(*) n FROM images i WHERE {w}", params).fetchone()["n"]
     col = _ORDERS.get(order, _ORDERS["name"])
     d = "DESC" if direction == "desc" else "ASC"
@@ -114,6 +118,60 @@ def list_images(conn, volume_id=None, status=None, q=None, prefix=None,
         f"JOIN volumes v ON v.id=i.volume_id WHERE {w} ORDER BY {order_clause}, i.id LIMIT ? OFFSET ?",
         (*params, page_size, (page - 1) * page_size)))
     return {"total": total, "page": page, "page_size": page_size, "items": rows}
+
+def image_rank(conn, image_id, volume_id=None, status=None, q=None, prefix=None,
+               order="name", direction="asc"):
+    """0-based rank of image_id inside the list_images selection, or None.
+
+    The rank is the number of selection rows that sort strictly before
+    image_id. list_images ends with ORDER BY <key>, i.id, so its ordering is
+    total and that count equals the image's index — no full scan or paging is
+    needed. Every comparison mirrors list_images: the shared WHERE fragments,
+    the _ORDERS expression with its collation, the sort direction, SQLite's
+    NULL placement and the i.id tie-breaker.
+    """
+    w, params = _image_filters(volume_id, status, q, prefix)
+    row = _row(conn.execute(
+        "SELECT i.filename, i.mtime_ns, i.file_size, i.scanned_at, i.created_at_fs "
+        "FROM images i JOIN volumes v ON v.id=i.volume_id "
+        f"WHERE {w} AND i.id=?", (*params, image_id)).fetchone())
+    if row is None:
+        return None
+    desc = direction == "desc"
+    op = ">" if desc else "<"
+    if order == "created":
+        # list_images keeps the NULL group last via (created_at_fs IS NULL) ASC
+        # in both directions; inside a group i.id breaks ties.
+        kx = row["created_at_fs"]
+        if kx is None:
+            cond = "i.created_at_fs IS NOT NULL OR (i.created_at_fs IS NULL AND i.id < ?)"
+            count_params = [image_id]
+        else:
+            cond = ("i.created_at_fs IS NOT NULL AND (i.created_at_fs " + op +
+                    " ? OR (i.created_at_fs = ? AND i.id < ?))")
+            count_params = [kx, kx, image_id]
+    else:
+        keys = {"name": row["filename"], "mtime": row["mtime_ns"],
+                "size": row["file_size"], "scanned": row["scanned_at"]}
+        key = order if order in keys else "name"
+        col, kx = _ORDERS[key], keys[key]
+        if kx is None:
+            # SQLite sorts NULLs first on ASC and last on DESC; inside the
+            # NULL group only the i.id tie-breaker remains.
+            cond = (col + " IS NOT NULL OR (" + col + " IS NULL AND i.id < ?)") if desc \
+                else (col + " IS NULL AND i.id < ?")
+            count_params = [image_id]
+        else:
+            parts = [col + " " + op + " ?"]
+            if not desc:
+                parts.append(col + " IS NULL")  # NULLs sort first on ASC.
+            parts.append(col + " = ? AND i.id < ?")
+            cond = "(" + " OR ".join(parts) + ")"
+            count_params = [kx, kx, image_id]
+    n = conn.execute(
+        "SELECT COUNT(*) n FROM images i JOIN volumes v ON v.id=i.volume_id "
+        f"WHERE {w} AND ({cond})", (*params, *count_params)).fetchone()["n"]
+    return n
 
 def list_image_folders(conn, volume_id, prefix=None):
     """List indexed child folders, including paths whose originals are now missing."""
@@ -266,6 +324,15 @@ def set_setting(conn, key, value):
     conn.execute("INSERT INTO settings (key, value_json, updated_at) VALUES (?,?,?) "
                  "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, "
                  "updated_at=excluded.updated_at", (key, json.dumps(value), utcnow()))
+
+GALLERY_STATE_KEY = "gallery_state_v1"
+
+def get_gallery_state(conn):
+    """Gallery state saved for this library, or None when never saved."""
+    return get_setting(conn, GALLERY_STATE_KEY)
+
+def set_gallery_state(conn, state):
+    set_setting(conn, GALLERY_STATE_KEY, state)
 
 def create_session(conn, sid, expires_at, user_agent):
     conn.execute("INSERT INTO auth_sessions (id, expires_at, user_agent) VALUES (?,?,?)",
