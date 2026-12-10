@@ -1,7 +1,7 @@
 # ImageVault
 
 Локальный каталогизатор изображений (Windows 10/11, Python). Текущий поддерживаемый тип — изображения; видео вне текущего scope. Оригиналы никогда не изменяются.
-Кодовый baseline: **f6846bd (10.12.2026, merge PR #39)**. Документация дополнительно сверена с `main` на `0172fb02`. В кодовом baseline интегрированы семантический поиск, OCR, image-to-image, fingerprints/duplicate candidates и менеджер нескольких библиотек. PR #38/#39 прошли CI на Ubuntu и Windows; ручная Windows-приёмка multi-library workflow ещё требуется.
+Кодовый baseline: **f6846bd (10.12.2026, merge PR #39)**. Документация дополнительно сверена с исходным HEAD `81eca619`. В кодовом baseline интегрированы семантический поиск, OCR, image-to-image, fingerprints/duplicate candidates и менеджер нескольких библиотек. PR #38/#39 прошли CI на Ubuntu и Windows; ручная Windows-приёмка multi-library workflow ещё требуется.
 
 ## Установка (отдельное окружение; WanGP/Strata/LM Studio не затрагиваются)
 
