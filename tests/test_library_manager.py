@@ -116,7 +116,7 @@ def test_manager_launches_and_stops_a_real_worker(tmp_path):
 
 
 
-def test_manager_reconciles_exited_worker_before_start(tmp_path):
+def test_manager_reconciles_exited_worker_before_start(tmp_path, monkeypatch):
     registry, library, _ = _library(tmp_path)
     manager = WorkerManager(registry)
     exited = _ExitedProcess()
@@ -126,12 +126,10 @@ def test_manager_reconciles_exited_worker_before_start(tmp_path):
 
     import launcher.manager as manager_module
     from types import SimpleNamespace
-    monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(manager_module, "load_config", lambda _path: SimpleNamespace(auth_token=None, port=65535))
     monkeypatch.setattr(manager, "_port_is_available", lambda _port: False)
     with pytest.raises(ManagerError, match="No available localhost port"):
         manager.start(library["id"])
-    monkeypatch.undo()
 
     assert manager.process is None
 
