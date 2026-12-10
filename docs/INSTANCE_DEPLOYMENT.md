@@ -31,7 +31,7 @@ python -m launcher.manager
 - При остановке менеджера он пытается штатно остановить worker.
 
 Реестр библиотек хранится отдельно от их данных:
-- Windows: `%APPDATA%\\ImageVault\\registry.json`
+- Windows: `%APPDATA%\ImageVault\registry.json`
 - Linux/macOS: `$XDG_CONFIG_HOME/imagevault/registry.json`, либо `~/.config/imagevault/registry.json`
 
 Не удаляйте и не редактируйте registry/lock-файлы вручную при работающем менеджере.
