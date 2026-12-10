@@ -7,11 +7,11 @@ Web UI / REST → `services/CatalogService` → `core/*` → `database/*` (SQLit
 Этот документ описывает реализованную базовую архитектуру. Для актуального статуса функций, ограничений и multi-library workflow см. [`PROJECT_MASTER.md`](PROJECT_MASTER.md). Проектные решения следующих этапов находятся в [`ARCHITECTURE_ADDENDUM.md`](ARCHITECTURE_ADDENDUM.md) и не являются обещанием текущей реализации.
 
 ## Аутентификация
-- LAN включается явно (`--host` не loopback). Без токена не стартует в LAN.
+- LAN включается явно (`--host` не loopback). При первом LAN-запуске без заданного токена приложение генерирует и сохраняет токен, затем запускается с авторизацией.
 - Для LAN при первом запуске без заданного токена приложение генерирует токен, сохраняет его в `<data_dir>/config.json` и выводит в консоль. `--show-token` позволяет вывести уже сохранённый токен повторно.
 - Браузер: форма входа → `POST /api/auth/login` → HttpOnly `SameSite=Strict` cookie
   (`auth_sessions` в БД, TTL 30 дней). `<img>` несёт cookie автоматически.
-- API-клиенты/MCP: `Authorization: Bearer <token>` (constant-time сравнение).
+- API-клиенты: `Authorization: Bearer <token>` (constant-time сравнение). MCP-интерфейс в текущем коде отсутствует.
 - Проверка Origin при включённой авторизации. В URL секреты не передаются.
 - HTTP в LAN — только доверенная сеть; HTTPS/reverse proxy — Этап 8.
 
