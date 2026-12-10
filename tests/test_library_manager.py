@@ -52,7 +52,8 @@ def test_manager_switch_stops_old_worker_before_starting_new(tmp_path, monkeypat
 
 
 class _FakeProcess:
-    pid = 101
+    def __init__(self, pid=101):
+        self.pid = pid
 
     def poll(self):
         return None
