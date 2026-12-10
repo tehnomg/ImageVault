@@ -310,7 +310,15 @@ def serve(host: str = "127.0.0.1", port: int = 8764,
           registry_dir: Path | None = None) -> None:
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("the library manager may only bind to loopback")
-    manager = WorkerManager(LibraryRegistry(registry_dir))
+    registry = LibraryRegistry(registry_dir)
+    manager = WorkerManager(registry)
+    last_used = registry.last_used()
+    if last_used is not None:
+        try:
+            manager.start(last_used["id"])
+        except (ManagerError, OSError, ValueError):
+            # Keep the manager available so the user can choose another library.
+            log.exception("could not restore the last-used library %s", last_used["id"])
     handler = type("ManagerHandler", (_ManagerHandler,), {"manager": manager})
     server = ThreadingHTTPServer((host, port), handler)
     log.info("ImageVault library manager listening on http://%s:%s", host, port)
