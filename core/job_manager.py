@@ -28,8 +28,10 @@ class JobContext:
 class JobManager:
     """Персистентная очередь в SQLite. Захват — атомарный UPDATE...RETURNING."""
     def __init__(self, db, workers: int = 2):
+        if type(workers) is not int or not 1 <= workers <= 16:
+            raise ValueError("workers must be an integer from 1 to 16")
         self.db = db
-        self.workers = max(1, workers)
+        self.workers = workers
         self._handlers: dict = {}
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
