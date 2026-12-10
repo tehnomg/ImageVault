@@ -125,9 +125,9 @@ def main():
     if cfg.host not in ("127.0.0.1", "localhost", "::1") and not cfg.auth_token:
         cfg.auth_token = secrets.token_urlsafe(32)
         cfg.save()
-        print("\\n[ImageVault] LAN mode. Access token (console only, never logged):")
+        print("\n[ImageVault] LAN mode. Access token (console only, never logged):")
         print("  " + cfg.auth_token)
-        print("  Enter it in the browser login form. Token is NOT passed via URL.\\n")
+        print("  Enter it in the browser login form. Token is NOT passed via URL.\n")
     print(f"[ImageVault] http://{cfg.host}:{cfg.port}/")
     uvicorn.run(create_app(cfg), host=cfg.host, port=cfg.port, log_level="info")
 
