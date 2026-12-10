@@ -139,3 +139,21 @@ button:disabled, select:disabled { opacity: .45; cursor: not-allowed; }
   .bulk-actions { align-items: stretch; }
   .bulk-actions button { flex: 1 1 auto; }
 }
+
+
+.library-control { display: flex; align-items: center; gap: 6px; min-width: 0; }
+#library-select { max-width: 190px; min-width: 110px; }
+#library-status { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#library-dialog { width: min(480px, calc(100vw - 32px)); color: #d8d8dc; background: #1b1b1f;
+  border: 1px solid #3a3a44; border-radius: 12px; padding: 0; box-shadow: 0 18px 70px #000b; }
+#library-dialog::backdrop { background: #000a; backdrop-filter: blur(2px); }
+#library-dialog form { display: flex; flex-direction: column; gap: 10px; padding: 20px; }
+#library-dialog h3 { margin: 0 0 4px; font-size: 16px; }
+#library-dialog input { width: 100%; }
+#library-dialog p { margin: 0; }
+@media (max-width: 760px) {
+  nav { flex-wrap: wrap; }
+  .library-control { order: 10; flex: 1 1 100%; }
+  #library-select { flex: 1; max-width: none; }
+  #library-status { max-width: 35vw; }
+}
