@@ -51,6 +51,41 @@ async function api(path, opts = {}) {
   return r.json();
 }
 const status = m => { $("#status-line").textContent = m; };
+let actionDialogResolve = null;
+function askAction({ title, message, confirmText = "Продолжить", danger = false,
+                     inputLabel = "", inputValue = "", placeholder = "" }) {
+  const dialog = $("#action-dialog");
+  $("#action-dialog-title").textContent = title;
+  $("#action-dialog-message").textContent = message;
+  $("#action-dialog-confirm").textContent = confirmText;
+  $("#action-dialog-confirm").classList.toggle("danger", danger);
+  const label = $("#action-dialog-input-label");
+  const input = $("#action-dialog-input");
+  label.hidden = !inputLabel;
+  label.textContent = inputLabel;
+  input.hidden = !inputLabel;
+  input.value = inputValue;
+  input.placeholder = placeholder;
+  return new Promise(resolve => {
+    actionDialogResolve = resolve;
+    dialog.returnValue = "";
+    dialog.showModal();
+    if (inputLabel) input.focus();
+    else $("#action-dialog-confirm").focus();
+  });
+}
+$("#action-dialog-form").onsubmit = event => {
+  event.preventDefault();
+  $("#action-dialog").close("confirm");
+};
+$("#action-dialog-cancel").onclick = () => $("#action-dialog").close("cancel");
+$("#action-dialog").addEventListener("close", () => {
+  const confirmed = $("#action-dialog").returnValue === "confirm";
+  const input = $("#action-dialog-input");
+  const resolve = actionDialogResolve;
+  actionDialogResolve = null;
+  if (resolve) resolve(confirmed ? (input.hidden ? true : input.value.trim()) : null);
+});
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const fmtDate = value => {
   if (!value) return "—";
@@ -108,11 +143,16 @@ async function loadVolumes() {
     const card = document.createElement("div");
     card.className = "vol-card";
     card.innerHTML = `
-      <b>${esc(v.label || "(без метки)")}</b>
-      <span class="badge ${v.status}">${v.status}</span>
-      <span class="muted">${esc(v.anchor || "")} · ${esc(v.fs_type || "?")} · ${esc(v.media_type || "?")}
-        · серийный номер ${esc(v.fs_serial || "?")} · маркер ${v.marker_uuid ? "yes" : "no"}
-        · последнее сканирование ${esc(fmtDate(v.last_scan_at))}</span>
+      <div class="vol-head">
+        <b>${esc(v.label || "(без метки)")}</b>
+        <span class="badge ${v.status}">${v.status === "online" ? "Онлайн" : "Оффлайн"}</span>
+      </div>
+      <details class="vol-details">
+        <summary>Технические сведения</summary>
+        <span class="muted">${esc(v.anchor || "")} · ${esc(v.fs_type || "?")} · ${esc(v.media_type || "?")}
+          · серийный номер ${esc(v.fs_serial || "?")} · маркер ${v.marker_uuid ? "есть" : "нет"}
+          · последнее сканирование ${esc(fmtDate(v.last_scan_at))}</span>
+      </details>
       ${v.identity_warning ? `<div class="warn">⚠ ${esc(v.identity_warning)}</div>` : ""}
       <div class="root-row">
         <button data-act="addroot" data-vid="${v.id}">Добавить папки…</button>
@@ -135,7 +175,8 @@ async function loadVolumes() {
           state +
           '<span class="muted">последнее сканирование: ' + esc(fmtDate(r.last_scan_at)) + '</span>' +
           (scan ? '<span class="badge running">Сканирование…</span>' : "") +
-          '<button data-act="scan" data-rid="' + r.id + '" ' + (scan || r.availability !== "available" ? "disabled" : "") + '>' + (scan ? "Выполняется" : "Сканировать") + '</button>' +
+          '<button data-act="scan" data-rid="' + r.id + '" data-full="' + (r.relative_path ? "0" : "1") + '" data-anchor="' + esc(v.anchor || "") + '" ' + (scan || r.availability !== "available" ? "disabled" : "") + '>' + (scan ? "Выполняется" : "Сканировать") + '</button>' +
+          '<button data-act="ocr" data-rid="' + r.id + '" ' + (r.availability !== "available" || v.status !== "online" ? "disabled" : "") + '>Распознать текст (OCR)</button>' +
           '<button data-act="remove-root" data-rid="' + r.id + '" ' + (scan ? "disabled" : "") + '>Убрать из каталога</button></div>';
       }).join("")}`;
     box.appendChild(card);
@@ -164,6 +205,20 @@ $("#volumes-list").onclick = async e => {
       await loadVolumes();
     } else if (b.dataset.act === "scan") {
       const rootId = b.dataset.rid;
+      if (b.dataset.full === "1") {
+        const anchor = b.dataset.anchor || "корень носителя";
+        const isLikelySystemDrive = /^[A-Za-z]:\\?$/.test(anchor) && anchor[0].toUpperCase() === "C";
+        const warning = isLikelySystemDrive
+          ? "\n\n⚠ ВНИМАНИЕ: это корень диска C:. Если это системный диск, сканирование может затронуть огромное количество системных и служебных файлов."
+          : "";
+        const confirmed = await askAction({
+          title: "Сканирование всего носителя",
+          message: `Будет выполнен обход всего корня ${anchor}. Это может занять значительное время и поставить в очередь большое количество миниатюр. Оригинальные файлы не изменяются. Исключения и ограничения доступа применяются по настройкам ImageVault.${warning}\n\nПродолжить?`,
+          confirmText: "Запустить сканирование",
+          danger: isLikelySystemDrive
+        });
+        if (!confirmed) return;
+      }
       const { job_id } = await api(`/api/roots/${rootId}/scan`, { method: "POST" });
       activeScans.set(rootId, job_id);
       status("Сканирование запущено…");
@@ -173,16 +228,30 @@ $("#volumes-list").onclick = async e => {
       const rootId = b.dataset.rid;
       const preview = await api(`/api/volumes/roots/${rootId}/cleanup-preview`);
       const label = preview.relative_path ? "/" + preview.relative_path : "весь носитель";
-      const message = `Убрать папку ${label} из каталога?\nИзображений: ${preview.image_count}.\nЗаписи изображений и миниатюры будут удалены из каталога. Оригинальные файлы и сама папка на диске останутся нетронутыми.`;
-      if (!confirm(message)) return;
+      const message = `Убрать папку ${label} из каталога?\nИз каталога будут удалены записи для ${preview.image_count} изображений и их миниатюры. Оригинальные файлы и сама папка на диске останутся нетронутыми.`;
+      if (!await askAction({ title: "Убрать папку из каталога", message, confirmText: "Убрать из каталога", danger: true })) return;
       const result = await api(`/api/volumes/roots/${rootId}`, { method: "DELETE" });
       if (G.rootId === rootId) { G.rootId = ""; G.rootPath = ""; G.prefix = ""; }
       status(`Убрано из каталога: ${result.deleted_images} изображений; миниатюр удалено: ${result.deleted_thumbnails}.`);
       await loadVolumes();
       if (activeTab === "gallery") { await loadRoots(); await loadFolders(); await loadImages(); }
     } else if (b.dataset.act === "rebind") {
-      const p = prompt("Новый путь к этому носителю:");
-      if (p) { await api(`/api/volumes/${b.dataset.vid}/rebind`, { method: "POST", json: { path: p } }); loadVolumes(); }
+      const p = await askAction({
+        title: "Перепривязать носитель",
+        message: "Укажите новый путь к тому же физическому носителю. Не выбирайте другой диск с похожим содержимым.",
+        confirmText: "Перепривязать",
+        inputLabel: "Новый путь к носителю",
+        placeholder: "Например, E:\\"
+      });
+      if (p) {
+        await api(`/api/volumes/${b.dataset.vid}/rebind`, { method: "POST", json: { path: p } });
+        await loadVolumes();
+        status("Носитель перепривязан");
+      }
+    } else if (b.dataset.act === "ocr") {
+      const { job_id } = await api(`/api/roots/${b.dataset.rid}/ocr`, { method: "POST" });
+      status("OCR поставлен в очередь · задание " + job_id.slice(0, 8));
+      if (activeTab === "jobs") await loadJobs();
     }
   } catch (err) { alert(err.message); }
 };
@@ -352,8 +421,11 @@ async function loadImages() {
     const thumb = `/api/images/${it.id}/thumbnail?v=${it.mtime_ns}`;
     const parent = it.relative_path.includes("/")
       ? it.relative_path.slice(0, it.relative_path.lastIndexOf("/")) : "";
+    const statusLabels = { corrupt: "Повреждён", missing: "Не найден", offline: "Оффлайн" };
     const statusBadge = it.scan_status !== "ok" || it.volume_status === "offline"
-      ? '<span class="st badge ' + esc(it.scan_status) + '">' + esc(it.scan_status) + (it.volume_status === "offline" ? " · нет связи" : "") + "</span>"
+      ? '<span class="st badge ' + esc(it.scan_status) + '">' +
+        esc(it.volume_status === "offline" ? "Оффлайн" : (statusLabels[it.scan_status] || it.scan_status)) +
+        (it.volume_status === "offline" ? " · нет связи" : "") + "</span>"
       : "";
     cell.innerHTML = '<img loading="lazy" src="' + thumb + '" alt="">' +
       statusBadge + '<div class="cap" title="' + esc(it.relative_path) + '"><span>' + esc(it.filename) +
@@ -407,10 +479,15 @@ function renderSearchResults(items, mode) {
     const image = `<img loading="lazy" src="/api/images/${id}/thumbnail" alt="" onerror="this.hidden=true">`;
     const name = esc(item.filename);
     const path = esc(item.relative_path);
+    const score = Number(item.score);
+    const confidenceValue = Number(item.confidence);
+    const confidence = Number.isFinite(confidenceValue) && confidenceValue >= 0
+      ? Math.round(confidenceValue <= 1 ? confidenceValue * 100 : confidenceValue) + "%"
+      : "—";
     const detail = mode === "semantic" || mode === "image"
-      ? `<span class="semantic-score">Сходство: ${Number(item.score).toFixed(4)}</span>`
+      ? `<span class="semantic-score">Сходство: ${Number.isFinite(score) ? Math.round(score * 100) + "%" : "—"}</span>`
       : `<span class="ocr-preview">${esc((item.text_content || "").slice(0, 360))}</span>
-         <span class="muted">OCR: ${esc(item.engine || "?")} · ${esc(item.language || "?")} · confidence: ${item.confidence ?? "—"}</span>`;
+         <span class="muted">OCR: ${esc(item.engine || "?")} · ${esc(item.language || "?")} · уверенность: ${confidence}</span>`;
     const body = `${image}<div class="semantic-card-info"><b title="${name}">${name}</b><span class="muted" title="${path}">${path}</span>${detail}</div>`;
     return item.source_verified
       ? `<button type="button" class="semantic-card semantic-open" data-image-id="${id}">${body}</button>`
@@ -444,7 +521,7 @@ function setSearchExport(mode, query, limit, data) {
     total: data.total ?? (data.items || []).length,
     items: data.items || []
   };
-  $("#search-export").disabled = false;
+  $("#search-export").disabled = !(data.items || []).length;
 }
 
 function downloadSearchJSON() {

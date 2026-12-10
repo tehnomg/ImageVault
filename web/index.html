@@ -99,6 +99,18 @@
   <button id="viewer-prev" class="vnav">‹</button>
   <button id="viewer-next" class="vnav">›</button>
 </div>
+<dialog id="action-dialog" aria-labelledby="action-dialog-title">
+  <form id="action-dialog-form">
+    <h3 id="action-dialog-title">Подтверждение</h3>
+    <p id="action-dialog-message"></p>
+    <label id="action-dialog-input-label" for="action-dialog-input" hidden></label>
+    <input id="action-dialog-input" type="text" autocomplete="off" hidden>
+    <div class="dialog-actions">
+      <button id="action-dialog-cancel" type="button">Отмена</button>
+      <button id="action-dialog-confirm" type="submit">Продолжить</button>
+    </div>
+  </form>
+</dialog>
 <div id="login" hidden>
   <form id="login-form" class="login-box">
     <h3>ImageVault — вход</h3>
