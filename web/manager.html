@@ -34,6 +34,16 @@ button{cursor:pointer;background:#2a2a32;margin-top:12px}button.primary{backgrou
 <p class="muted">Папка должна быть пустой или ещё не существовать. Существующая база данных не перезаписывается.</p>
 <button type="submit">Создать и открыть</button>
 </form>
+<hr style="border:0;border-top:1px solid #34343e;margin:22px 0">
+<h2>Подключить существующую библиотеку</h2>
+<form id="import-form">
+<label for="existing-library-name">Название</label>
+<input id="existing-library-name" required maxlength="80" placeholder="Например, Основная">
+<label for="existing-library-dir">Папка с существующим imagevault.db</label>
+<input id="existing-library-dir" required placeholder="Например, G:\ImageVault\data">
+<p class="muted">Регистрация не создаёт и не изменяет файлы библиотеки. Будет проверено наличие imagevault.db.</p>
+<button type="submit">Подключить и открыть</button>
+</form>
 <div id="message" role="status" aria-live="polite"></div>
 </main>
 <script>
@@ -78,6 +88,18 @@ $("#create-form").onsubmit=async event=>{
   try{
     message("Создаю библиотеку…");
     const library=await call("/libraries",{name:$("#library-name").value.trim(),data_dir:$("#library-dir").value.trim()});
+    await openLibrary(library.id);
+  }catch(error){message(error.message);button.disabled=false}
+};
+$("#import-form").onsubmit=async event=>{
+  event.preventDefault();
+  const button=$("#import-form button");button.disabled=true;
+  try{
+    message("Подключаю существующую библиотеку…");
+    const library=await call("/libraries/import",{
+      name:$("#existing-library-name").value.trim(),
+      data_dir:$("#existing-library-dir").value.trim()
+    });
     await openLibrary(library.id);
   }catch(error){message(error.message);button.disabled=false}
 };

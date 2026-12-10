@@ -310,3 +310,100 @@ def test_manager_root_serves_recovery_ui_when_no_worker_is_active(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_manager_import_api_registers_existing_database_without_modifying_it(tmp_path):
+    from http.server import ThreadingHTTPServer
+    from launcher.manager import _ManagerHandler
+
+    registry = LibraryRegistry(tmp_path / "settings")
+    manager = WorkerManager(registry)
+    handler = type("TestManagerHandler", (_ManagerHandler,), {"manager": manager})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    data_dir = tmp_path / "existing-library"
+    data_dir.mkdir()
+    db_path = data_dir / "imagevault.db"
+    original_db = b"existing database bytes - registration must not touch"
+    db_path.write_bytes(original_db)
+    try:
+        request = urllib.request.Request(
+            base + "/libraries/import",
+            data=json.dumps({"name": "Existing", "data_dir": str(data_dir)}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=2) as response:
+            payload = json.loads(response.read())
+            assert response.status == 200
+        assert payload["name"] == "Existing"
+        assert payload["data_dir"] == str(data_dir.resolve())
+        assert registry.get(payload["id"])["data_dir"] == str(data_dir.resolve())
+        assert db_path.read_bytes() == original_db
+        assert sorted(path.name for path in data_dir.iterdir()) == ["imagevault.db"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_manager_import_api_rejects_missing_database_and_unavailable_directory(tmp_path):
+    from http.server import ThreadingHTTPServer
+    from urllib.error import HTTPError
+    from launcher.manager import _ManagerHandler
+
+    registry = LibraryRegistry(tmp_path / "settings")
+    manager = WorkerManager(registry)
+    handler = type("TestManagerHandler", (_ManagerHandler,), {"manager": manager})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    no_db = tmp_path / "no-database"
+    no_db.mkdir()
+    (no_db / "keep.txt").write_text("preserve", encoding="utf-8")
+    missing = tmp_path / "offline-library"
+    cases = [
+        {"name": "No DB", "data_dir": str(no_db)},
+        {"name": "Offline", "data_dir": str(missing)},
+    ]
+    try:
+        for payload in cases:
+            request = urllib.request.Request(
+                base + "/libraries/import",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(HTTPError) as error:
+                urllib.request.urlopen(request, timeout=2)
+            assert error.value.code == 409
+        assert registry.list_libraries() == []
+        assert (no_db / "keep.txt").read_text(encoding="utf-8") == "preserve"
+        assert not missing.exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_manager_recovery_ui_exposes_existing_library_import(tmp_path):
+    from http.server import ThreadingHTTPServer
+    from launcher.manager import _ManagerHandler
+
+    manager = WorkerManager(LibraryRegistry(tmp_path / "settings"))
+    handler = type("TestManagerHandler", (_ManagerHandler,), {"manager": manager})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/", timeout=2) as response:
+            page = response.read().decode("utf-8")
+            assert "Подключить существующую библиотеку" in page
+            assert 'call("/libraries/import"' in page
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
