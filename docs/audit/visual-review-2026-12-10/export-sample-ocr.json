@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "search_type": "ocr",
+  "query": "INVOICE",
+  "limit": 10,
+  "exported_at": "2026-12-09T20:37:22.265Z",
+  "total": 1,
+  "items": [
+    {
+      "ocr_id": "62df3b23583f4840b26cc4313c64dc30",
+      "image_id": "2efe2cb7643840f2b10017de988c909f",
+      "text_content": "DEMO DOCUMENT\nINVOICE 2024-001\nTOTAL: 1234.56 EUR",
+      "confidence": 0.9098972328571427,
+      "engine": "tesseract",
+      "engine_version": "tesseract v5.4.0.20240606",
+      "language": "rus+eng",
+      "filename": "doc_invoice.jpg",
+      "relative_path": "iv-audit-demo/documents/doc_invoice.jpg",
+      "source_verified": true
+    }
+  ]
+}
