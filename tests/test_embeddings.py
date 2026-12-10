@@ -2,6 +2,7 @@ import base64
 from io import BytesIO
 from pathlib import Path
 
+import httpx
 import numpy as np
 import pytest
 from PIL import Image
@@ -39,6 +40,63 @@ def install_fake_client(monkeypatch, captured, response):
             return response
 
     monkeypatch.setattr("core.embeddings.httpx.Client", FakeClient)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            httpx.ConnectError(
+                "[WinError 10061] No connection could be made",
+                request=httpx.Request("POST", "http://127.0.0.1:8791/v1/embeddings"),
+            ),
+            "Локальный сервер эмбеддингов недоступен",
+        ),
+        (
+            httpx.ReadTimeout(
+                "raw timeout details",
+                request=httpx.Request("POST", "http://127.0.0.1:8791/v1/embeddings"),
+            ),
+            "не ответил вовремя",
+        ),
+        (
+            httpx.HTTPStatusError(
+                "raw server response",
+                request=httpx.Request("POST", "http://127.0.0.1:8791/v1/embeddings"),
+                response=httpx.Response(
+                    503,
+                    request=httpx.Request("POST", "http://127.0.0.1:8791/v1/embeddings"),
+                ),
+            ),
+            "произошла внутренняя ошибка",
+        ),
+    ],
+)
+def test_embedding_transport_errors_are_user_friendly(
+    monkeypatch, tmp_path, error, expected
+):
+    class FailingClient:
+        def __init__(self, *, timeout, trust_env):
+            assert trust_env is False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, *, json):
+            raise error
+
+    monkeypatch.setattr("core.embeddings.httpx.Client", FailingClient)
+    client = EmbeddingClient(Config(data_dir=tmp_path / "data"))
+
+    with pytest.raises(EmbeddingProtocolError) as caught:
+        client.embed_query("test")
+
+    assert expected in str(caught.value)
+    assert "WinError" not in str(caught.value)
+    assert "raw timeout details" not in str(caught.value)
 
 
 def test_text_embedding_uses_search_query_prefix_and_normalizes(monkeypatch, tmp_path):
@@ -92,7 +150,7 @@ def test_embedding_client_rejects_non_loopback_and_wrong_dimensions(tmp_path, mo
     cfg.embedding_api_base = "http://127.0.0.1:8791"
     captured = {}
     install_fake_client(monkeypatch, captured, FakeResponse([1.0, 2.0]))
-    with pytest.raises(EmbeddingProtocolError, match="dimension mismatch"):
+    with pytest.raises(EmbeddingProtocolError, match="неподходящего формата или размерности"):
         EmbeddingClient(cfg).embed_query("test")
 
 
