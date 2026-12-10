@@ -83,7 +83,8 @@ def mark_images_missing(conn, image_ids) -> int:
     return updated
 
 _ORDERS = {"name": "filename COLLATE NOCASE", "mtime": "mtime_ns",
-           "size": "file_size", "scanned": "scanned_at"}
+           "size": "file_size", "scanned": "scanned_at",
+           "created": "i.created_at_fs"}
 
 def list_images(conn, volume_id=None, status=None, q=None, prefix=None,
                 order="name", direction="asc", page=1, page_size=60):
@@ -101,9 +102,13 @@ def list_images(conn, volume_id=None, status=None, q=None, prefix=None,
     col = _ORDERS.get(order, _ORDERS["name"])
     d = "DESC" if direction == "desc" else "ASC"
     page, page_size = max(1, page), min(200, max(1, page_size))
+    order_clause = f"{col} {d}"
+    if order == "created":
+        # Keep rows without a usable EXIF/filesystem date at the end in both directions.
+        order_clause = f"(i.created_at_fs IS NULL) ASC, i.created_at_fs {d}"
     rows = _rows(conn.execute(
         f"SELECT i.*, v.status AS volume_status, v.label AS volume_label FROM images i "
-        f"JOIN volumes v ON v.id=i.volume_id WHERE {w} ORDER BY {col} {d}, i.id LIMIT ? OFFSET ?",
+        f"JOIN volumes v ON v.id=i.volume_id WHERE {w} ORDER BY {order_clause}, i.id LIMIT ? OFFSET ?",
         (*params, page_size, (page - 1) * page_size)))
     return {"total": total, "page": page, "page_size": page_size, "items": rows}
 
