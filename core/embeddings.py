@@ -4,6 +4,7 @@ import base64
 import io
 import ipaddress
 import math
+import logging
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -16,6 +17,8 @@ IMAGE_PREPROCESS_VERSION = "rgb-exif-png-max2048-v1"
 MAX_IMAGE_PIXELS = 50_000_000
 IMAGE_PROMPT_VERSION = "image-input-v1"
 QUERY_PROMPT_VERSION = "search-result-query-v1"
+
+log = logging.getLogger("imagevault.embeddings")
 
 
 class EmbeddingProtocolError(RuntimeError):
@@ -74,16 +77,50 @@ class EmbeddingClient:
                     json=payload,
                 )
                 response.raise_for_status()
-        except httpx.HTTPError as exc:
+        except httpx.ConnectError as exc:
+            log.warning("Embedding server connection failed", exc_info=True)
             raise EmbeddingProtocolError(
-                f"Embedding server request failed: {exc}"
+                "Локальный сервер эмбеддингов недоступен. Запустите его и проверьте адрес подключения."
+            ) from exc
+        except httpx.TimeoutException as exc:
+            log.warning("Embedding server request timed out", exc_info=True)
+            raise EmbeddingProtocolError(
+                "Локальный сервер эмбеддингов не ответил вовремя. Проверьте его нагрузку и настройку таймаута."
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            log.warning("Embedding server returned HTTP %s", status, exc_info=True)
+            if status in (401, 403):
+                message = (
+                    "Сервер эмбеддингов отклонил запрос. Проверьте настройки доступа и выбранную модель."
+                )
+            elif status == 404:
+                message = (
+                    "Сервер эмбеддингов не нашёл endpoint /v1/embeddings. Проверьте адрес и совместимость API."
+                )
+            elif status == 429:
+                message = (
+                    "Сервер эмбеддингов перегружен и отклонил запрос. Повторите попытку позже."
+                )
+            elif status >= 500:
+                message = (
+                    "На локальном сервере эмбеддингов произошла внутренняя ошибка. Проверьте его журнал."
+                )
+            else:
+                message = f"Сервер эмбеддингов вернул HTTP {status}. Проверьте настройки сервера."
+            raise EmbeddingProtocolError(message) from exc
+        except httpx.HTTPError as exc:
+            log.warning("Embedding server communication failed", exc_info=True)
+            raise EmbeddingProtocolError(
+                "Не удалось обменяться данными с локальным сервером эмбеддингов. Проверьте его состояние."
             ) from exc
         try:
             body = response.json()
             values = body["data"][0]["embedding"]
         except (KeyError, IndexError, TypeError, ValueError) as exc:
+            log.warning("Embedding server returned an invalid response", exc_info=True)
             raise EmbeddingProtocolError(
-                "llama.cpp response does not contain data[0].embedding"
+                "Сервер эмбеддингов вернул ответ в неподдерживаемом формате. Проверьте совместимость API."
             ) from exc
         return _normalize_vector(values, self.dimension)
 
