@@ -2,6 +2,7 @@ from __future__ import annotations
 import argparse, logging, secrets
 from logging.handlers import RotatingFileHandler
 from contextlib import asynccontextmanager
+from pathlib import Path
 from urllib.parse import urlparse
 import uvicorn
 from fastapi import FastAPI, Request
