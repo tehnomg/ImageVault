@@ -11,6 +11,10 @@
 //  D. concurrent semantic / OCR / by-image searches keep independent state:
 //     stale responses never overwrite newer results and no button stays
 //     locked.
+//  H/I. gallery navigation races and selection reset: a stale navigation
+//     chain (fast volume switching) never overwrites the newer chain's DOM
+//     or G state (navSeq), and the gallery selection resets whenever the
+//     browsing context changes (volume, root, folder, view mode).
 
 const vm = require("vm");
 const fs = require("fs");
@@ -529,6 +533,119 @@ async function main() {
   assert.strictEqual($("#bulk-select-page").disabled, true,
     "page selection is disabled once the 500-image limit is reached");
   console.log("ok - bulk actions enforce the 500-image limit");
+
+  // ---------- H. navigation races: a stale chain never touches DOM or G ----------
+  {
+    const requests = [];
+    context.api = p => new Promise(resolve => {
+      requests.push({ path: String(p), resolve, done: false });
+    });
+    const settle = async () => { for (let i = 0; i < 4; i++) await tick(); };
+    const answer = async (pred, payload) => {
+      const req = requests.find(r => !r.done && pred(r.path));
+      assert.ok(req, "expected a pending request for " + pred);
+      req.done = true;
+      req.resolve(payload);
+      await settle();
+    };
+
+    G.viewMode = "folders";
+    G.items = []; G.total = 0;
+    $("#grid").children.length = 0;
+    $("#pg-info").textContent = "MARKER";
+    $("#f-volume").value = "vol-A";
+    const navA = $("#f-volume").onchange();
+    $("#f-volume").value = "vol-B";
+    const navB = $("#f-volume").onchange();
+    await settle();
+    assert.strictEqual(requests.length, 2, "each volume switch starts its own request chain");
+    assert.ok(requests[0].path.includes("vol-A"), "the first chain targets volume A");
+    assert.ok(requests[1].path.includes("vol-B"), "the second chain targets volume B");
+
+    // The older chain answers last, with older data.
+    await answer(p => p.includes("vol-A"), { items: [{ id: "root-A", relative_path: "A" }] });
+    await navA;
+    assert.strictEqual(G.items.length, 0, "stale chain must not populate G.items");
+    assert.strictEqual(G.total, 0, "stale chain must not populate G.total");
+    assert.strictEqual($("#pg-info").textContent, "MARKER",
+      "stale chain must not touch the pager state");
+    assert.doesNotMatch($("#f-root").innerHTML, /root-A/,
+      "stale roots response must not overwrite the root selector");
+
+    await answer(p => p.includes("vol-B"), { items: [{ id: "root-B", relative_path: "B" }] });
+    await answer(p => p.includes("/api/images/folders"), { items: [] });
+    await answer(p => p.startsWith("/api/images?"), {
+      items: [{ id: "img-B", filename: "b.png", relative_path: "b.png", mtime_ns: 1, volume_status: "online", scan_status: "ok" }],
+      total: 1,
+    });
+    await navB;
+    assert.strictEqual(G.items.length, 1, "the newest chain renders");
+    assert.strictEqual(G.items[0].id, "img-B");
+    assert.strictEqual(G.total, 1);
+    assert.strictEqual($("#grid").children.length, 1, "exactly one cell rendered");
+    assert.match($("#grid").children[0].innerHTML, /b\.png/);
+    assert.match($("#pg-info").textContent, /всего 1/);
+    assert.match($("#f-root").innerHTML, /root-B/);
+    console.log("ok - stale navigation chain changes neither DOM nor G");
+  }
+
+  // ---------- I. selection resets when the browsing context changes ----------
+  {
+    context.api = async p => {
+      const url = String(p);
+      if (url.includes("/roots")) return { items: [{ id: "root-1", relative_path: "collection" }] };
+      if (url.startsWith("/api/images/folders")) return { items: [] };
+      return { items: [], total: 0 };
+    };
+    const expectCleared = async (label, trigger) => {
+      G.selection = new Set(["keep-1", "keep-2"]);
+      await trigger();
+      assert.strictEqual(G.selection.size, 0, "selection must clear on " + label);
+    };
+
+    G.viewMode = "folders";
+    G.volumeId = "vol-1"; G.rootId = "root-0"; G.rootPath = "old"; G.prefix = "old";
+    $("#f-volume").value = "vol-2";
+    await expectCleared("volume change", () => $("#f-volume").onchange());
+
+    await expectCleared("root change", () => $("#f-root").onchange());
+
+    $("#f-folder").value = "collection/sub";
+    await expectCleared("folder change", () => $("#f-folder").onchange());
+
+    G.rootId = "root-1"; G.rootPath = "collection"; G.prefix = "collection/sub";
+    await expectCleared("up navigation", () => $("#f-up").onclick());
+
+    G.prefix = "collection/sub";
+    const crumb = makeEl("crumb");
+    crumb.dataset = { prefix: "collection" };
+    await expectCleared("breadcrumb click",
+      () => $("#f-breadcrumb").onclick({ target: { closest: () => crumb } }));
+
+    await expectCleared("view mode switch to all", () => $("#f-view-all").onclick());
+    await expectCleared("view mode switch to folders", () => $("#f-view-folders").onclick());
+
+    // Open-folder from the viewer changes volume, root and prefix together.
+    V.items = [{
+      id: "g9", filename: "g9.png", volume_id: "v1",
+      relative_path: "collection/deep/g9.png", scan_status: "ok", volume_status: "online",
+    }];
+    V.idx = 0; V.gallery = true;
+    await expectCleared("open-folder", () => $("#viewer-open-folder").onclick());
+
+    // Filter changes keep the selection.
+    G.selection = new Set(["keep-1"]);
+    await $("#f-apply").onclick();
+    assert.strictEqual(G.selection.size, 1, "applying filters must keep the selection");
+
+    // loadVolumes clears the selection when the resolved volume changes.
+    G.volumeId = "vol-X";
+    G.selection = new Set(["vol-change-1"]);
+    await context.loadVolumes();
+    assert.strictEqual(G.selection.size, 0,
+      "loadVolumes clears the selection when the resolved volume changes");
+    console.log("ok - selection resets on context changes and only there");
+  }
 
   console.log("ALL WEB APP CHECKS PASSED");
 }

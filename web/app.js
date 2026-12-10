@@ -23,7 +23,7 @@ $("#login-form").onsubmit = async e => {
     AUTHED = true;
     const res = loginResolve; loginPromise = null; loginResolve = null;
     if (res) res();
-    loadVolumes().catch(() => {});
+    loadVolumes(beginNav()).catch(() => {});
   } else {
     $("#login-error").textContent = "Неверный токен";
   }
@@ -235,24 +235,31 @@ document.querySelectorAll("nav button[data-tab]").forEach(b => b.onclick = async
   document.querySelectorAll("nav button[data-tab]").forEach(x => x.classList.toggle("active", x === b));
   document.querySelectorAll("section").forEach(s => s.hidden = s.id !== "tab-" + activeTab);
   try {
-    if (activeTab === "volumes") await loadVolumes();
+    const token = beginNav();
+    if (activeTab === "volumes") await loadVolumes(token);
     if (activeTab === "gallery") {
-      await loadRoots();
-      if (G.viewMode === "folders") await loadFolders();
-      await loadImages();
+      await loadRoots(token);
+      if (G.viewMode === "folders") await loadFolders(token);
+      await loadImages(token);
     }
     if (activeTab === "jobs") await loadJobs();
   } catch (e) { status(e.message); }
 });
 
-async function loadVolumes() {
+async function loadVolumes(token) {
+  if (token === undefined) token = navSeq;
+  if (navStale(token)) return;
   const { items } = await api("/api/volumes");
+  if (navStale(token)) return;
   const sel = $("#f-volume");
   const previousVolume = G.volumeId || sel.value;
   sel.innerHTML = '<option value="">выберите носитель</option>' +
     items.map(v => `<option value="${v.id}">${esc(v.label || v.anchor)}${v.status === "offline" ? " · оффлайн" : ""}</option>`).join("");
   sel.value = items.some(v => v.id === previousVolume) ? previousVolume : "";
+  const previousResolved = G.volumeId;
   G.volumeId = sel.value;
+  // Смена разрешённого тома — смена контекста просмотра: сбрасываем выделение.
+  if (G.volumeId !== previousResolved) clearGallerySelection();
   const box = $("#volumes-list");
   box.innerHTML = "";
   if (!items.length) {
@@ -261,6 +268,7 @@ async function loadVolumes() {
   }
   for (const v of items) {
     const roots = (await api(`/api/volumes/${v.id}/roots`)).items;
+    if (navStale(token)) return;
     const card = document.createElement("div");
     card.className = "vol-card";
     card.innerHTML = `
@@ -389,6 +397,29 @@ $("#volumes-list").onclick = async e => {
 
 const G = { page: 1, pageSize: 60, total: 0, items: [], selection: new Set(), prefix: "", rootId: "", rootPath: "", volumeId: "", viewMode: "all" };
 
+// Единый токен навигационной операции (navSeq). Каждая смена состояния
+// навигации (том, корень, папка, режим просмотра, фильтры, загрузка вкладки,
+// восстановление при старте) начинает новую операцию и получает новый токен.
+// Токен передаётся через всю цепочку загрузки (loadVolumes → loadRoots →
+// loadFolders → loadImages); каждый асинхронный шаг сверяет токен до и после
+// ожидания. Устаревший ответ отбрасывается полностью: он не меняет ни DOM,
+// ни G.*, ни состояние загрузки, ни текущий список изображений.
+// Функции, вызванные без токена (пагинация, watchScan, служебные refresh),
+// привязываются к текущему поколению navSeq и тоже отбрасываются, если
+// началась более новая навигация.
+let navSeq = 0;
+function beginNav() { return ++navSeq; }
+function navStale(token) { return token !== navSeq; }
+
+// Сброс выделения при смене контекста просмотра (том, корень, папка, режим
+// просмотра): массовые операции не должны случайно применяться к
+// изображениям, выбранным в прежнем контексте.
+function clearGallerySelection() {
+  G.selection.clear();
+  document.querySelectorAll("#grid .cell .sel").forEach(cb => { cb.checked = false; });
+  updateBulkActions();
+}
+
 function updateBulkActions() {
   const count = G.selection.size;
   $("#bulk-selection-count").textContent = count + " выбрано";
@@ -470,7 +501,9 @@ function renderBreadcrumbs() {
     addCrumb(part, prefix);
   }
 }
-async function loadRoots() {
+async function loadRoots(token) {
+  if (token === undefined) token = navSeq;
+  if (navStale(token)) return;
   const volumeId = $("#f-volume").value;
   const select = $("#f-root");
   if (!volumeId) {
@@ -480,6 +513,7 @@ async function loadRoots() {
     return;
   }
   const { items } = await api("/api/volumes/" + volumeId + "/roots");
+  if (navStale(token)) return;
   const previousRoot = G.rootId;
   select.innerHTML = '<option value="">выберите папку каталога…</option>' +
     items.map(root => '<option value="' + esc(root.id) + '">' +
@@ -498,7 +532,9 @@ async function loadRoots() {
   }
 }
 
-async function loadFolders() {
+async function loadFolders(token) {
+  if (token === undefined) token = navSeq;
+  if (navStale(token)) return;
   const volumeId = $("#f-volume").value;
   const select = $("#f-folder");
   const up = $("#f-up");
@@ -521,6 +557,7 @@ async function loadFolders() {
   const p = new URLSearchParams({ volume_id: volumeId, root_id: G.rootId });
   if (G.prefix) p.set("prefix", G.prefix);
   const { items } = await api("/api/images/folders?" + p);
+  if (navStale(token)) return;
   const labels = { missing: " · не найдена", offline: " · оффлайн", empty: " · все прежние изображения отсутствуют" };
   select.innerHTML = '<option value="">Открыть вложенную папку…</option>' +
     items.map(folder => '<option value="' + esc(folder.path) + '">' +
@@ -532,39 +569,48 @@ async function loadFolders() {
   up.disabled = G.prefix === G.rootPath;
 }
 $("#f-root").onchange = async () => {
+  const token = beginNav();
+  clearGallerySelection();
   const volumeId = $("#f-volume").value;
   const roots = volumeId ? (await api("/api/volumes/" + volumeId + "/roots")).items : [];
+  if (navStale(token)) return;
   const root = roots.find(item => item.id === $("#f-root").value);
   G.rootId = root ? root.id : "";
   G.rootPath = root ? (root.relative_path || "") : "";
   G.prefix = G.rootPath;
   G.page = 1;
-  try { await loadFolders(); await loadImages(); } catch (err) { alert(err.message); }
+  try { await loadFolders(token); await loadImages(token); } catch (err) { alert(err.message); }
 };
 $("#f-breadcrumb").onclick = async e => {
   const b = e.target.closest("button[data-prefix]");
   if (!b) return;
   const target = b.dataset.prefix;
   if (target !== G.rootPath && G.rootPath && !target.startsWith(G.rootPath + "/")) return;
+  const token = beginNav();
+  clearGallerySelection();
   G.prefix = target; G.page = 1;
-  try { await loadFolders(); await loadImages(); } catch (err) { alert(err.message); }
+  try { await loadFolders(token); await loadImages(token); } catch (err) { alert(err.message); }
 };
 
 $("#f-volume").onchange = async () => {
+  const token = beginNav();
+  clearGallerySelection();
   G.volumeId = $("#f-volume").value;
   G.rootId = ""; G.rootPath = ""; G.prefix = "";
   G.page = 1;
   try {
-    if (G.viewMode === "folders") { await loadRoots(); await loadFolders(); }
-    await loadImages();
+    if (G.viewMode === "folders") { await loadRoots(token); await loadFolders(token); }
+    await loadImages(token);
   } catch (e) { alert(e.message); }
 };
 $("#f-folder").onchange = async () => {
   const value = $("#f-folder").value;
   if (!value) return;
+  const token = beginNav();
+  clearGallerySelection();
   G.prefix = value;
   G.page = 1;
-  try { await loadFolders(); await loadImages(); }
+  try { await loadFolders(token); await loadImages(token); }
   catch (e) { alert(e.message); }
 };
 $("#f-up").onclick = async () => {
@@ -573,12 +619,16 @@ $("#f-up").onclick = async () => {
   G.prefix = suffix.includes("/")
     ? G.rootPath + (G.rootPath ? "/" : "") + suffix.slice(0, suffix.lastIndexOf("/"))
     : G.rootPath;
+  const token = beginNav();
+  clearGallerySelection();
   G.page = 1;
-  try { await loadFolders(); await loadImages(); }
+  try { await loadFolders(token); await loadImages(token); }
   catch (e) { alert(e.message); }
 };
 
-async function loadImages() {
+async function loadImages(token) {
+  if (token === undefined) token = navSeq;
+  if (navStale(token)) return;
   const volumeId = $("#f-volume").value;
   if (!volumeId) {
     G.items = []; G.total = 0;
@@ -602,6 +652,7 @@ async function loadImages() {
   if ($("#f-status").value) p.set("status", $("#f-status").value);
   if ($("#f-q").value.trim()) p.set("q", $("#f-q").value.trim());
   const data = await api("/api/images?" + p);
+  if (navStale(token)) return;
   G.items = data.items; G.total = data.total;
   const grid = $("#grid"); grid.innerHTML = "";
   if (!G.items.length) {
@@ -652,20 +703,24 @@ async function loadImages() {
   $("#pg-next").disabled = G.page >= pages;
   updateBulkActions();
 }
-$("#f-apply").onclick = async () => { G.page = 1; try { if (G.viewMode === "folders") await loadFolders(); await loadImages(); } catch (e) { alert(e.message); } };
+$("#f-apply").onclick = async () => { const token = beginNav(); G.page = 1; try { if (G.viewMode === "folders") await loadFolders(token); await loadImages(token); } catch (e) { alert(e.message); } };
 $("#f-view-all").onclick = async () => {
+  const token = beginNav();
   G.viewMode = "all";
   $("#f-view-all").classList.add("active"); $("#f-view-folders").classList.remove("active");
   $("#folder-controls").hidden = true;
+  clearGallerySelection();
   G.page = 1;
-  try { await loadImages(); } catch (e) { status(e.message); }
+  try { await loadImages(token); } catch (e) { status(e.message); }
 };
 $("#f-view-folders").onclick = async () => {
+  const token = beginNav();
   G.viewMode = "folders";
   $("#f-view-folders").classList.add("active"); $("#f-view-all").classList.remove("active");
   $("#folder-controls").hidden = false;
+  clearGallerySelection();
   G.page = 1;
-  try { await loadRoots(); await loadFolders(); await loadImages(); } catch (e) { status(e.message); }
+  try { await loadRoots(token); await loadFolders(token); await loadImages(token); } catch (e) { status(e.message); }
 };
 $("#f-q").addEventListener("keydown", e => {
   if (e.key === "Enter") { e.preventDefault(); $("#f-apply").click(); }
@@ -1034,6 +1089,7 @@ $("#viewer-open-folder").onclick = async () => {
   // gallery list, so indexing into G.items would open the wrong folder.
   const item = V.items[V.idx];
   if (!item) return;
+  const token = beginNav();
   try {
     let volumeId = item.volume_id || null;
     let rel = (item.relative_path || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
@@ -1041,6 +1097,7 @@ $("#viewer-open-folder").onclick = async () => {
       // Simplified search payloads may lack location fields; the catalogue
       // record for the same image always has them.
       const meta = await api("/api/images/" + encodeURIComponent(item.id));
+      if (navStale(token)) return;
       if (!volumeId) volumeId = meta.volume_id || null;
       if (!rel) rel = (meta.relative_path || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
     }
@@ -1052,6 +1109,7 @@ $("#viewer-open-folder").onclick = async () => {
     }
 
     const { items: roots } = await api("/api/volumes/" + volumeId + "/roots");
+    if (navStale(token)) return;
     const candidates = roots.filter(root => {
       const base = (root.relative_path || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
       const path = rel.toLowerCase(), rootPath = base.toLowerCase();
@@ -1066,6 +1124,7 @@ $("#viewer-open-folder").onclick = async () => {
 
     // Set the volume, root and parent path together. Do not rely on the previous
     // dropdown state or on loadRoots() to infer which root should be selected.
+    clearGallerySelection();
     $("#f-volume").value = volumeId;
     G.volumeId = volumeId;
     G.rootId = root.id;
@@ -1098,8 +1157,9 @@ $("#viewer-open-folder").onclick = async () => {
         section.hidden = section.id !== "tab-gallery");
     }
     $("#viewer").hidden = true;
-    await loadFolders();
-    await loadImages();
+    await loadFolders(token);
+    await loadImages(token);
+    if (navStale(token)) return;
     status("Открыта папка изображения: /" + G.prefix);
   } catch (err) {
     status("Не удалось открыть папку: " + err.message);
@@ -1194,7 +1254,7 @@ setInterval(async () => {
     $("#logout").hidden = !s.auth_required;
     AUTHED = s.authenticated;
     if (!AUTHED) await showLogin();
-    await loadVolumes();
+    await loadVolumes(beginNav());
     await refreshLibraryControl();
   } catch (e) { status(e.message); }
 })();
