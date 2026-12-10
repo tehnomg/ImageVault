@@ -27,7 +27,7 @@
     python app.py                    # http://127.0.0.1:8765
     python app.py --host 0.0.0.0     # LAN: токен печатается в консоль один раз
     python app.py --show-token       # показать токен повторно (только консоль)
-    python app.py --data-dir "D:\\ImageVault\\library-archive" --port 8766  # отдельная библиотека без менеджера
+    python app.py --data-dir "D:\ImageVault\library-archive" --port 8766  # отдельная библиотека без менеджера
 
 Не запускайте manager и отдельный `python app.py` с одним и тем же каталогом данных одновременно. Подробности: [docs/INSTANCE_DEPLOYMENT.md](docs/INSTANCE_DEPLOYMENT.md).
 
