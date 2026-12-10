@@ -11,12 +11,15 @@ from config import Config, WEB_DIR, load_config
 from core.auth import AuthService
 from core.errors import ServiceError, HTTP_CODES
 from core.job_manager import JobManager
+from core.process_lock import DatabaseProcessLock
 from database.db import Database
 from services.catalog import CatalogService
 from services.scan_pipeline import run_scan_with_auto_embeddings
 from api import routes_auth, routes_volumes, routes_images, routes_jobs, routes_duplicates, routes_ocr, routes_embeddings
 
 log = logging.getLogger("imagevault.app")
+# Keep ownership locks alive if a worker cannot stop cleanly; OS releases them at process exit.
+_RETAINED_DATABASE_LOCKS = []
 AUTH_EXEMPT = {"/api/auth/login", "/api/auth/logout", "/api/auth/status"}
 
 def setup_logging(cfg: Config):
@@ -35,9 +38,9 @@ def setup_logging(cfg: Config):
 def create_app(cfg: Config | None = None) -> FastAPI:
     cfg = cfg or load_config()
     cfg.validate()
+    cfg.logs_dir.mkdir(parents=True, exist_ok=True)
     setup_logging(cfg)
     db = Database(cfg.db_path)
-    db.init()
     jm = JobManager(db, workers=cfg.workers)
     catalog = CatalogService(db, cfg)
     auth = AuthService(db, cfg)
@@ -52,10 +55,27 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        jm.start()
-        log.info("ImageVault started (data_dir=%s)", cfg.data_dir)
-        yield
-        jm.stop()
+        # Acquire ownership before touching SQLite: migrations and stale-job
+        # recovery must never race another process using this database.
+        lock = DatabaseProcessLock(cfg.db_path)
+        lock.acquire()
+        try:
+            db.init()
+            jm.start()
+            log.info("ImageVault started (data_dir=%s)", cfg.data_dir)
+            yield
+        finally:
+            workers_stopped = jm.stop()
+            if workers_stopped:
+                lock.release()
+            else:
+                # A handler may still be mutating the DB. Keep a strong reference
+                # so the lock file is not closed before this process exits.
+                _RETAINED_DATABASE_LOCKS.append(lock)
+                log.critical(
+                    "ImageVault worker did not stop; database lock retained until process exit "
+                    "(data_dir=%s)", cfg.data_dir,
+                )
 
     app = FastAPI(title="ImageVault", version="0.2.0", lifespan=lifespan,
                   docs_url=None if cfg.auth_token else "/docs")
