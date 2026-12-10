@@ -329,7 +329,7 @@ class _ManagerHandler(BaseHTTPRequestHandler):
         if not self._local_request():
             self._send(403, {"error": "loopback_only"})
             return
-        if self.path not in ("/start", "/switch", "/stop", "/libraries"):
+        if self.path not in ("/start", "/switch", "/stop", "/libraries", "/libraries/import"):
             self._send(404, {"error": "not_found"})
             return
         try:
@@ -341,7 +341,7 @@ class _ManagerHandler(BaseHTTPRequestHandler):
                 raise ManagerError("request body must be a JSON object")
             if self.path == "/stop":
                 result = self.manager.stop()
-            elif self.path == "/libraries":
+            elif self.path in ("/libraries", "/libraries/import"):
                 name, data_dir = payload.get("name"), payload.get("data_dir")
                 if not isinstance(name, str) or not name.strip():
                     raise ManagerError("library name is required")
@@ -350,13 +350,27 @@ class _ManagerHandler(BaseHTTPRequestHandler):
                 path = Path(data_dir).expanduser()
                 if not path.is_absolute():
                     raise ManagerError("library data_dir must be an absolute path")
-                if path.exists() and (not path.is_dir() or any(path.iterdir())):
-                    raise ManagerError("new library directory must be empty")
-                result = self.manager.registry.create(name, path)
-                log.info(
-                    "Created library %s at %s (id=%s)",
-                    result["name"], result["data_dir"], result["id"],
-                )
+                if self.path == "/libraries/import":
+                    if not path.is_dir():
+                        raise ManagerError(f"existing library directory is unavailable: {path}")
+                    db_path = path / "imagevault.db"
+                    if not db_path.is_file():
+                        raise ManagerError(
+                            f"existing library database was not found: {db_path}"
+                        )
+                    result = self.manager.registry.register(name, path)
+                    log.info(
+                        "Registered existing library %s at %s (id=%s)",
+                        result["name"], result["data_dir"], result["id"],
+                    )
+                else:
+                    if path.exists() and (not path.is_dir() or any(path.iterdir())):
+                        raise ManagerError("new library directory must be empty")
+                    result = self.manager.registry.create(name, path)
+                    log.info(
+                        "Created library %s at %s (id=%s)",
+                        result["name"], result["data_dir"], result["id"],
+                    )
             else:
                 library_id = payload.get("library_id")
                 if not isinstance(library_id, str) or not library_id.strip():
