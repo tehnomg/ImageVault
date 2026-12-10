@@ -229,3 +229,25 @@ def test_manager_http_api_allows_loopback_ui_and_creates_library(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+
+def test_manager_root_serves_recovery_ui_when_no_worker_is_active(tmp_path):
+    from http.server import ThreadingHTTPServer
+    from launcher.manager import _ManagerHandler
+
+    manager = WorkerManager(LibraryRegistry(tmp_path / "settings"))
+    handler = type("TestManagerHandler", (_ManagerHandler,), {"manager": manager})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/", timeout=2) as response:
+            page = response.read().decode("utf-8")
+            assert response.status == 200
+            assert "Выберите библиотеку" in page
+            assert "Создать и открыть" in page
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
