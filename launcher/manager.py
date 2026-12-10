@@ -279,6 +279,7 @@ class _ManagerHandler(BaseHTTPRequestHandler):
                 "127.0.0.1", "localhost", "::1"
             ):
                 return False
+        # Origin-less clients (for example, curl) are allowed when Host is loopback.
         return True
 
     def do_OPTIONS(self) -> None:
@@ -346,7 +347,16 @@ class _ManagerHandler(BaseHTTPRequestHandler):
                     raise ManagerError("library name is required")
                 if not isinstance(data_dir, str) or not data_dir.strip():
                     raise ManagerError("library data_dir is required")
-                result = self.manager.registry.create(name, Path(data_dir))
+                path = Path(data_dir).expanduser()
+                if not path.is_absolute():
+                    raise ManagerError("library data_dir must be an absolute path")
+                if path.exists() and (not path.is_dir() or any(path.iterdir())):
+                    raise ManagerError("new library directory must be empty")
+                result = self.manager.registry.create(name, path)
+                log.info(
+                    "Created library %s at %s (id=%s)",
+                    result["name"], result["data_dir"], result["id"],
+                )
             else:
                 library_id = payload.get("library_id")
                 if not isinstance(library_id, str) or not library_id.strip():
