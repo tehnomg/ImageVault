@@ -253,7 +253,14 @@ class CatalogService:
         row = repo.get_image(self.db.conn(), iid)
         if not row or row["scan_status"] == "missing":
             return {"skipped": "missing"}
-        src = self.image_file(iid)
+        try:
+            src = self.image_file(iid)
+        except ServiceError as e:
+            if e.code == "offline":
+                return {"skipped": "offline"}
+            if e.code == "not_found":
+                return {"skipped": "missing"}
+            raise
         dst = image_loader.thumb_path(self.cfg, iid)
         try:
             image_loader.make_thumbnail(src, dst, self.cfg.thumb_size)
@@ -1292,8 +1299,9 @@ class CatalogService:
             raise ServiceError("not_found", "file is missing on disk")
         p = safe_join(Path(row["volume_anchor"]), row["relative_path"])
         if not p.is_file():
-            repo.update_image(self.db.conn(), iid, scan_status="missing")
-            raise ServiceError("not_found", "file disappeared; marked missing")
+            # A read request is not authoritative evidence for a catalog state
+            # transition: removable/network volumes can disappear transiently.
+            raise ServiceError("not_found", "file is currently unavailable")
         return p
 
     def thumb_file(self, iid) -> Path:
