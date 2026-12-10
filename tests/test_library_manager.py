@@ -113,3 +113,44 @@ def test_manager_launches_and_stops_a_real_worker(tmp_path):
     stopped = manager.stop()
     assert stopped == {"running": False}
     assert manager.status()["running"] is False
+
+
+
+def test_manager_reconciles_exited_worker_before_start(tmp_path):
+    registry, library, _ = _library(tmp_path)
+    manager = WorkerManager(registry)
+    exited = _ExitedProcess()
+    manager.process = exited
+    manager.library = library
+    manager.port = 8765
+
+    manager._start_unlocked = lambda library_id: {"running": True, "library_id": library_id}
+    result = manager.start(library["id"])
+
+    assert result["running"] is True
+    assert manager.process is None
+
+
+class _ExitedProcess:
+    pid = 303
+    returncode = 1
+
+    def poll(self):
+        return self.returncode
+
+
+def test_manager_rejects_malformed_and_non_http_origins():
+    from launcher.manager import _ManagerHandler
+
+    class Headers(dict):
+        pass
+
+    handler = object.__new__(_ManagerHandler)
+    handler.headers = Headers({"Host": "127.0.0.1", "Origin": "not-a-url"})
+    assert handler._local_request() is False
+
+    handler.headers = Headers({"Host": "127.0.0.1", "Origin": "file://localhost/path"})
+    assert handler._local_request() is False
+
+    handler.headers = Headers({"Host": "127.0.0.1", "Origin": "http://localhost:8764"})
+    assert handler._local_request() is True
