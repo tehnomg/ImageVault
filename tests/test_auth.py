@@ -34,3 +34,43 @@ def test_no_auth_localhost(tmp_path):
     with TestClient(create_app(cfg)) as c:
         assert c.get("/api/volumes").status_code == 200
         assert c.get("/api/auth/status").json() == {"auth_required": False, "authenticated": True}
+
+def test_session_last_seen_is_touched_at_most_once_per_interval(tmp_path, monkeypatch):
+    from core.auth import AuthService
+    from database.db import Database, utcnow
+    from config import Config
+    from database import repository as repo
+
+    cfg = make_cfg(tmp_path / "touchdata", auth_token="secret")
+    db = Database(cfg.db_path)
+    db.init()
+    auth = AuthService(db, cfg)
+    sid = auth.login("secret")
+    assert sid
+
+    calls = 0
+    real_touch = repo.touch_session
+
+    def count_touch(conn, session_id):
+        nonlocal calls
+        calls += 1
+        return real_touch(conn, session_id)
+
+    monkeypatch.setattr("core.auth.repo.touch_session", count_touch)
+
+    # A recent activity timestamp must not cause a write on every request.
+    db.conn().execute(
+        "UPDATE auth_sessions SET last_seen_at=? WHERE id=?", (utcnow(), sid)
+    )
+    for _ in range(20):
+        assert auth.session_valid(sid)
+    assert calls == 0
+
+    # An old timestamp is refreshed once; the following requests are read-only.
+    db.conn().execute(
+        "UPDATE auth_sessions SET last_seen_at=? WHERE id=?",
+        ("2000-01-01T00:00:00.000Z", sid),
+    )
+    for _ in range(20):
+        assert auth.session_valid(sid)
+    assert calls == 1
