@@ -76,3 +76,40 @@ class _NeverExitProcess:
 
     def poll(self):
         return None
+
+
+def test_worker_shutdown_endpoint_calls_server_shutdown_callback(tmp_path):
+    from fastapi.testclient import TestClient
+    from app import create_app
+    from config import Config
+
+    cfg = Config(data_dir=tmp_path / "worker")
+    app = create_app(cfg)
+    called = []
+    app.state.request_shutdown = lambda: called.append(True)
+    with TestClient(app) as client:
+        status = client.get("/api/system/manager-status")
+        assert status.status_code == 200
+        assert status.json()["data_dir"] == str(cfg.data_dir.resolve())
+        response = client.post("/api/system/shutdown")
+        assert response.status_code == 200
+        assert response.json()["status"] == "shutting_down"
+    assert called == [True]
+
+
+def test_manager_launches_and_stops_a_real_worker(tmp_path):
+    registry = LibraryRegistry(tmp_path / "settings")
+    data_dir = tmp_path / "new-library"
+    data_dir.mkdir()
+    library = registry.register("New library", data_dir)
+    manager = WorkerManager(registry, startup_timeout=30, stop_timeout=10)
+
+    started = manager.start(library["id"])
+    assert started["running"] is True
+    assert started["library"]["id"] == library["id"]
+    assert started["url"].startswith("http://127.0.0.1:")
+    assert (data_dir / "imagevault.db").is_file()
+
+    stopped = manager.stop()
+    assert stopped == {"running": False}
+    assert manager.status()["running"] is False
