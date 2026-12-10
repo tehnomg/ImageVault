@@ -50,6 +50,103 @@ async function api(path, opts = {}) {
   }
   return r.json();
 }
+
+const MANAGER_URL = "http://127.0.0.1:8764";
+async function managerApi(path, opts = {}) {
+  const headers = { Accept: "application/json", ...(opts.headers || {}) };
+  if (opts.json) {
+    headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(opts.json);
+  }
+  const response = await fetch(MANAGER_URL + path, { ...opts, headers, mode: "cors" });
+  let payload = {};
+  try { payload = await response.json(); } catch {}
+  if (!response.ok) throw new Error(payload.error || response.statusText || "Ошибка менеджера");
+  return payload;
+}
+
+async function refreshLibraryControl() {
+  const select = $("#library-select");
+  const create = $("#library-create");
+  const label = $("#library-status");
+  try {
+    const [statusInfo, list] = await Promise.all([
+      managerApi("/status"), managerApi("/libraries")
+    ]);
+    const libraries = Array.isArray(list.libraries) ? list.libraries : [];
+    select.innerHTML = libraries.map(item =>
+      '<option value="' + esc(item.id) + '">' + esc(item.name) + '</option>'
+    ).join("");
+    const activeId = statusInfo.library && statusInfo.library.id;
+    select.value = activeId || "";
+    select.disabled = !statusInfo.running || libraries.length < 2;
+    create.disabled = !statusInfo.running;
+    label.textContent = statusInfo.running
+      ? (statusInfo.library ? "Активна" : "Нет активной библиотеки")
+      : "Worker остановлен";
+    select.title = statusInfo.library ? statusInfo.library.data_dir : "";
+  } catch (error) {
+    select.innerHTML = '<option value="">Менеджер не подключён</option>';
+    select.disabled = true;
+    create.disabled = true;
+    label.textContent = "Менеджер недоступен";
+    label.title = error.message;
+  }
+}
+
+$("#library-select").onchange = async () => {
+  const libraryId = $("#library-select").value;
+  if (!libraryId) return;
+  const confirmed = await askAction({
+    title: "Переключить библиотеку?",
+    message: "Текущий worker будет корректно остановлен. После этого запустится выбранная библиотека. Незавершённые задания могут задержать переключение.",
+    confirmText: "Переключить"
+  });
+  if (!confirmed) { await refreshLibraryControl(); return; }
+  $("#library-select").disabled = true;
+  $("#library-create").disabled = true;
+  $("#library-status").textContent = "Переключение…";
+  try {
+    const result = await managerApi("/switch", { method: "POST", json: { library_id: libraryId } });
+    if (result.url) window.location.href = result.url;
+    else await refreshLibraryControl();
+  } catch (error) {
+    status("Не удалось переключить библиотеку: " + error.message);
+    await refreshLibraryControl();
+  }
+};
+
+$("#library-create").onclick = () => {
+  $("#library-error").textContent = "";
+  $("#library-name").value = "";
+  $("#library-data-dir").value = "";
+  $("#library-dialog").showModal();
+  $("#library-name").focus();
+};
+$("#library-cancel").onclick = () => $("#library-dialog").close();
+$("#library-form").onsubmit = async event => {
+  event.preventDefault();
+  const name = $("#library-name").value.trim();
+  const dataDir = $("#library-data-dir").value.trim();
+  if (!name || !dataDir) return;
+  const confirm = $("#library-confirm");
+  confirm.disabled = true;
+  $("#library-error").textContent = "";
+  try {
+    const library = await managerApi("/libraries", {
+      method: "POST", json: { name, data_dir: dataDir }
+    });
+    const result = await managerApi("/switch", {
+      method: "POST", json: { library_id: library.id }
+    });
+    if (result.url) window.location.href = result.url;
+    else $("#library-dialog").close();
+  } catch (error) {
+    $("#library-error").textContent = error.message;
+  } finally {
+    confirm.disabled = false;
+  }
+};
 const status = m => { $("#status-line").textContent = m; };
 let actionDialogResolve = null;
 function askAction({ title, message, confirmText = "Продолжить", danger = false,
@@ -1036,5 +1133,6 @@ setInterval(async () => {
     AUTHED = s.authenticated;
     if (!AUTHED) await showLogin();
     await loadVolumes();
+    await refreshLibraryControl();
   } catch (e) { status(e.message); }
 })();
