@@ -86,32 +86,49 @@ async function refreshLibraryControl() {
       : "Worker остановлен";
     select.title = statusInfo.library ? statusInfo.library.data_dir : "";
   } catch (error) {
-    select.innerHTML = '<option value="">Менеджер не подключён</option>';
+    select.innerHTML = '<option value="">Одна библиотека</option>';
     select.disabled = true;
     create.disabled = true;
-    label.textContent = "Менеджер недоступен";
-    label.title = error.message;
+    label.textContent = "Без менеджера";
+    label.title = "Для управления несколькими библиотеками запустите менеджер из каталога ImageVault: python -m launcher.manager. " + error.message;
   }
 }
 
+let libraryOperationInProgress = false;
+function workerUrl(result) {
+  if (typeof result.url !== "string") return null;
+  try {
+    const url = new URL(result.url);
+    if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.port) return null;
+    return url.href;
+  } catch { return null; }
+}
+function setLibraryControlsBusy(busy) {
+  $("#library-select").disabled = busy || $("#library-select").options.length < 2;
+  $("#library-create").disabled = busy;
+}
 $("#library-select").onchange = async () => {
+  if (libraryOperationInProgress) return;
   const libraryId = $("#library-select").value;
   if (!libraryId) return;
-  const confirmed = await askAction({
-    title: "Переключить библиотеку?",
-    message: "Текущий worker будет корректно остановлен. После этого запустится выбранная библиотека. Незавершённые задания могут задержать переключение.",
-    confirmText: "Переключить"
-  });
-  if (!confirmed) { await refreshLibraryControl(); return; }
-  $("#library-select").disabled = true;
-  $("#library-create").disabled = true;
-  $("#library-status").textContent = "Переключение…";
+  libraryOperationInProgress = true;
+  setLibraryControlsBusy(true);
   try {
+    const confirmed = await askAction({
+      title: "Переключить библиотеку?",
+      message: "Текущий worker будет корректно остановлен. После этого запустится выбранная библиотека. Незавершённые задания могут задержать переключение.",
+      confirmText: "Переключить"
+    });
+    if (!confirmed) return;
+    $("#library-status").textContent = "Переключение…";
     const result = await managerApi("/switch", { method: "POST", json: { library_id: libraryId } });
-    if (result.url) window.location.href = result.url;
-    else await refreshLibraryControl();
+    const url = workerUrl(result);
+    if (!url) throw new Error("Менеджер не вернул корректный адрес worker");
+    window.location.href = url;
   } catch (error) {
     status("Не удалось переключить библиотеку: " + error.message);
+  } finally {
+    libraryOperationInProgress = false;
     await refreshLibraryControl();
   }
 };
@@ -126,11 +143,14 @@ $("#library-create").onclick = () => {
 $("#library-cancel").onclick = () => $("#library-dialog").close();
 $("#library-form").onsubmit = async event => {
   event.preventDefault();
+  if (libraryOperationInProgress) return;
   const name = $("#library-name").value.trim();
   const dataDir = $("#library-data-dir").value.trim();
   if (!name || !dataDir) return;
   const confirm = $("#library-confirm");
+  libraryOperationInProgress = true;
   confirm.disabled = true;
+  confirm.textContent = "Создание…";
   $("#library-error").textContent = "";
   try {
     const library = await managerApi("/libraries", {
@@ -139,12 +159,16 @@ $("#library-form").onsubmit = async event => {
     const result = await managerApi("/switch", {
       method: "POST", json: { library_id: library.id }
     });
-    if (result.url) window.location.href = result.url;
-    else $("#library-dialog").close();
+    const url = workerUrl(result);
+    if (!url) throw new Error("Библиотека создана, но менеджер не вернул корректный адрес worker");
+    window.location.href = url;
   } catch (error) {
     $("#library-error").textContent = error.message;
+    await refreshLibraryControl();
   } finally {
+    libraryOperationInProgress = false;
     confirm.disabled = false;
+    confirm.textContent = "Создать и переключиться";
   }
 };
 const status = m => { $("#status-line").textContent = m; };
