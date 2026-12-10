@@ -79,8 +79,8 @@ async function refreshLibraryControl() {
     ).join("");
     const activeId = statusInfo.library && statusInfo.library.id;
     select.value = activeId || "";
-    select.disabled = !statusInfo.running || libraries.length < 2;
-    create.disabled = !statusInfo.running;
+    select.disabled = statusInfo.running && libraries.length < 2;
+    create.disabled = false;
     label.textContent = statusInfo.running
       ? (statusInfo.library ? "Активна" : "Нет активной библиотеки")
       : "Worker остановлен";
