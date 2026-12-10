@@ -1,0 +1,1 @@
+"""ImageVault library management infrastructure."""
