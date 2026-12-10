@@ -72,6 +72,15 @@
     </select>
     <button id="f-apply">Применить</button>
   </div>
+  <div id="bulk-actions" class="panel bulk-actions">
+    <span id="bulk-selection-count" class="muted" aria-live="polite">0 выбрано</span>
+    <button id="bulk-select-page" type="button">Выбрать страницу</button>
+    <button id="bulk-clear" type="button" disabled>Снять выбор</button>
+    <span class="search-separator"></span>
+    <button id="bulk-ocr" type="button" disabled>OCR выбранных</button>
+    <button id="bulk-embeddings" type="button" disabled>Embeddings выбранных</button>
+    <span class="muted">До 500 изображений за одно задание</span>
+  </div>
   <div id="grid"></div>
   <div class="pager">
     <button id="pg-prev">←</button><span id="pg-info"></span><button id="pg-next">→</button>
