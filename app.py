@@ -113,10 +113,12 @@ def main():
     parser = argparse.ArgumentParser(description="ImageVault — local media catalog")
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--data-dir", type=Path, default=None,
+                        help="directory for this instance database, thumbnails, logs, and config")
     parser.add_argument("--show-token", action="store_true",
                         help="print access token to console and exit")
     args = parser.parse_args()
-    cfg = load_config()
+    cfg = load_config(args.data_dir)
     if args.show_token:
         print(cfg.auth_token or "auth token is not set (localhost mode)")
         return
