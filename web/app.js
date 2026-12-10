@@ -267,6 +267,69 @@ $("#volumes-list").onclick = async e => {
 };
 
 const G = { page: 1, pageSize: 60, total: 0, items: [], selection: new Set(), prefix: "", rootId: "", rootPath: "", volumeId: "", viewMode: "all" };
+
+function updateBulkActions() {
+  const count = G.selection.size;
+  $("#bulk-selection-count").textContent = count + " выбрано";
+  $("#bulk-ocr").disabled = count === 0 || count > 500;
+  $("#bulk-embeddings").disabled = count === 0 || count > 500;
+  $("#bulk-clear").disabled = count === 0;
+  const pageFullySelected = G.items.length &&
+    G.items.every(it => G.selection.has(it.id) || it.volume_status !== "online" || it.scan_status !== "ok");
+  const pageHasUnselected = G.items.some(it =>
+    it.volume_status === "online" && it.scan_status === "ok" && !G.selection.has(it.id));
+  $("#bulk-select-page").disabled = count >= 500 || !pageHasUnselected;
+  $("#bulk-select-page").textContent = pageFullySelected
+    ? "Страница выбрана" : (count >= 500 ? "Лимит 500 выбран" : "Выбрать страницу");
+  $("#bulk-selection-count").title = count > 500
+    ? "API принимает не более 500 изображений за одно задание"
+    : "Выбранные изображения можно обрабатывать пакетно";
+}
+
+async function runBulkImageJob(kind) {
+  const imageIds = Array.from(G.selection);
+  if (!imageIds.length) return;
+  if (imageIds.length > 500) {
+    status("За одно пакетное задание можно отправить не более 500 изображений.");
+    return;
+  }
+  const isOCR = kind === "ocr";
+  const button = isOCR ? $("#bulk-ocr") : $("#bulk-embeddings");
+  const label = isOCR ? "OCR" : "Embeddings";
+  button.disabled = true;
+  try {
+    const result = await api(isOCR ? "/api/ocr/images" : "/api/embeddings/images", {
+      method: "POST", json: { image_ids: imageIds }
+    });
+    G.selection.clear();
+    $("#grid").querySelectorAll(".sel").forEach(selector => { selector.checked = false; });
+    updateBulkActions();
+    status(label + " поставлен в очередь для " + imageIds.length +
+      " изображений · задание " + String(result.job_id || "").slice(0, 8));
+    if (activeTab === "jobs") await loadJobs();
+  } catch (err) {
+    status("Не удалось поставить " + label + " в очередь: " + err.message);
+  } finally {
+    updateBulkActions();
+  }
+}
+
+$("#bulk-select-page").onclick = () => {
+  const eligible = G.items.filter(it => it.volume_status === "online" && it.scan_status === "ok");
+  const newIds = eligible.filter(it => !G.selection.has(it.id));
+  const available = Math.max(0, 500 - G.selection.size);
+  for (const it of newIds.slice(0, available)) G.selection.add(it.id);
+  if (newIds.length > available) status("Выбрано 500 изображений — это лимит одного пакетного задания.");
+  updateBulkActions();
+  loadImages().catch(err => status(err.message));
+};
+$("#bulk-clear").onclick = () => {
+  G.selection.clear();
+  updateBulkActions();
+  loadImages().catch(err => status(err.message));
+};
+$("#bulk-ocr").onclick = () => runBulkImageJob("ocr");
+$("#bulk-embeddings").onclick = () => runBulkImageJob("embeddings");
 function renderBreadcrumbs() {
   const box = $("#f-breadcrumb");
   box.innerHTML = "";
@@ -401,6 +464,7 @@ async function loadImages() {
     $("#grid").innerHTML = '<div class="empty-state">Сначала выберите носитель. В режиме «Все изображения» будут показаны все изображения этого носителя.</div>';
     $("#pg-info").textContent = "—";
     $("#pg-prev").disabled = true; $("#pg-next").disabled = true;
+    updateBulkActions();
     return;
   }
   if (G.viewMode === "folders" && !G.rootId) {
@@ -408,6 +472,7 @@ async function loadImages() {
     $("#grid").innerHTML = '<div class="empty-state">Выберите папку каталога для просмотра её содержимого.</div>';
     $("#pg-info").textContent = "—";
     $("#pg-prev").disabled = true; $("#pg-next").disabled = true;
+    updateBulkActions();
     return;
   }
   const p = new URLSearchParams({ page: G.page, page_size: G.pageSize, order: $("#f-order").value });
@@ -437,9 +502,20 @@ async function loadImages() {
         esc(it.volume_status === "offline" ? "Оффлайн" : (statusLabels[it.scan_status] || it.scan_status)) +
         (it.volume_status === "offline" ? " · нет связи" : "") + "</span>"
       : "";
-    cell.innerHTML = '<img loading="lazy" src="' + thumb + '" alt="">' +
+    cell.innerHTML = '<input class="sel" type="checkbox" aria-label="Выбрать изображение" ' +
+      (G.selection.has(it.id) ? "checked " : "") +
+      (it.volume_status !== "online" || it.scan_status !== "ok" ? "disabled " : "") + '>' +
+      '<img loading="lazy" src="' + thumb + '" alt="">' +
       statusBadge + '<div class="cap" title="' + esc(it.relative_path) + '"><span>' + esc(it.filename) +
       "</span>" + (parent ? "<small>" + esc(parent) + "</small>" : "") + "</div>";
+    const selector = cell.querySelector(".sel");
+    selector.onclick = event => event.stopPropagation();
+    selector.onchange = event => {
+      event.stopPropagation();
+      if (selector.checked) G.selection.add(it.id);
+      else G.selection.delete(it.id);
+      updateBulkActions();
+    };
     const preview = cell.querySelector("img");
     preview.onerror = () => {
       const placeholder = document.createElement("div");
@@ -453,6 +529,7 @@ async function loadImages() {
   $("#pg-info").textContent = `${G.page} / ${pages} · всего ${G.total}`;
   $("#pg-prev").disabled = G.page <= 1;
   $("#pg-next").disabled = G.page >= pages;
+  updateBulkActions();
 }
 $("#f-apply").onclick = async () => { G.page = 1; try { if (G.viewMode === "folders") await loadFolders(); await loadImages(); } catch (e) { alert(e.message); } };
 $("#f-view-all").onclick = async () => {

@@ -131,3 +131,11 @@ button:disabled, select:disabled { opacity: .45; cursor: not-allowed; }
   .root-row { margin-left: 0; flex-wrap: wrap; }
   .vol-head { align-items: flex-start; }
 }
+
+.cell .sel { z-index: 2; cursor: pointer; }
+.bulk-actions { margin-top: -6px; }
+.bulk-actions #bulk-selection-count { min-width: 90px; }
+@media (max-width: 760px) {
+  .bulk-actions { align-items: stretch; }
+  .bulk-actions button { flex: 1 1 auto; }
+}

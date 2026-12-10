@@ -457,6 +457,46 @@ async function main() {
   assert.strictEqual($("#status-line").textContent, "Открыта папка изображения: /seven/deep");
   console.log("ok - search card opens the viewer, open-folder resolves the right root");
 
+  // ---------- G. gallery selection and batch OCR / embeddings ----------
+  G.items = [
+    { id: "bulk-1", volume_status: "online", scan_status: "ok" },
+    { id: "bulk-2", volume_status: "online", scan_status: "ok" },
+    { id: "bulk-offline", volume_status: "offline", scan_status: "ok" },
+  ];
+  G.selection = new Set(["bulk-1"]);
+  context.updateBulkActions();
+  assert.strictEqual($("#bulk-selection-count").textContent, "1 выбрано");
+  assert.strictEqual($("#bulk-ocr").disabled, false);
+  assert.strictEqual($("#bulk-embeddings").disabled, false);
+
+  let bulkCall = null;
+  context.api = async (url, opts) => {
+    bulkCall = { url, opts };
+    return { job_id: "job-bulk-1234" };
+  };
+  await context.runBulkImageJob("ocr");
+  assert.strictEqual(bulkCall.url, "/api/ocr/images");
+  assert.deepStrictEqual(Array.from(bulkCall.opts.json.image_ids), ["bulk-1"]);
+  assert.strictEqual(bulkCall.opts.method, "POST");
+  assert.strictEqual(G.selection.size, 0, "selection clears after queue accepts the batch");
+
+  G.selection = new Set(["bulk-2"]);
+  await context.runBulkImageJob("embeddings");
+  assert.strictEqual(bulkCall.url, "/api/embeddings/images");
+  assert.deepStrictEqual(Array.from(bulkCall.opts.json.image_ids), ["bulk-2"]);
+  console.log("ok - selected gallery images can be queued for batch OCR and embeddings");
+
+  G.selection = new Set(Array.from({ length: 501 }, (_, i) => "id-" + i));
+  context.updateBulkActions();
+  assert.strictEqual($("#bulk-ocr").disabled, true, "batch actions enforce the 500-image API limit");
+  assert.strictEqual($("#bulk-embeddings").disabled, true);
+  assert.strictEqual($("#bulk-select-page").disabled, true);
+  G.selection = new Set(Array.from({ length: 500 }, (_, i) => "id-" + i));
+  context.updateBulkActions();
+  assert.strictEqual($("#bulk-select-page").disabled, true,
+    "page selection is disabled once the 500-image limit is reached");
+  console.log("ok - bulk actions enforce the 500-image limit");
+
   console.log("ALL WEB APP CHECKS PASSED");
 }
 
