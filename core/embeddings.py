@@ -122,7 +122,13 @@ class EmbeddingClient:
             raise EmbeddingProtocolError(
                 "Сервер эмбеддингов вернул ответ в неподдерживаемом формате. Проверьте совместимость API."
             ) from exc
-        return _normalize_vector(values, self.dimension)
+        try:
+            return _normalize_vector(values, self.dimension)
+        except (EmbeddingProtocolError, TypeError, ValueError) as exc:
+            log.warning("Embedding server returned an invalid vector", exc_info=True)
+            raise EmbeddingProtocolError(
+                "Сервер эмбеддингов вернул вектор неподходящего формата или размерности. Проверьте модель и настройки API."
+            ) from exc
 
     def embed_query(self, query: str) -> np.ndarray:
         query = (query or "").strip()
