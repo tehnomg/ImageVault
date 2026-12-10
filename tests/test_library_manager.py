@@ -232,6 +232,24 @@ def test_manager_http_api_allows_loopback_ui_and_creates_library(tmp_path):
 
 
 
+def test_registry_create_validates_before_creating_directory(tmp_path):
+    registry = LibraryRegistry(tmp_path / "settings")
+    first_dir = tmp_path / "first"
+    first = registry.create("Archive", first_dir)
+    assert first_dir.is_dir()
+
+    invalid_name_dir = tmp_path / "invalid-name"
+    with pytest.raises(ValueError, match="name must not be empty"):
+        registry.create("   ", invalid_name_dir)
+    assert not invalid_name_dir.exists()
+
+    duplicate_name_dir = tmp_path / "duplicate-name"
+    with pytest.raises(ValueError, match="already registered"):
+        registry.create("archive", duplicate_name_dir)
+    assert not duplicate_name_dir.exists()
+    assert registry.get(first["id"]) is not None
+
+
 def test_manager_create_api_rejects_relative_and_nonempty_paths(tmp_path):
     from http.server import ThreadingHTTPServer
     from urllib.error import HTTPError
