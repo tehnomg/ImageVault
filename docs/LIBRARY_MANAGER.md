@@ -22,14 +22,16 @@ can be selected.
 - `GET /health` — manager health.
 - `GET /libraries` — registered libraries.
 - `GET /status` — active worker, library, PID, port, and URL.
-- `POST /libraries` with `{"name":"...","data_dir":"absolute path"}` — create and register a new empty library directory.
+- `POST /libraries` with `{"name":"...","data_dir":"absolute path"}` — create and register a new empty library directory. The path must be absolute; an existing path must be a directory and completely empty. Relative paths, files, and non-empty directories (including directories containing an existing database) are rejected. The manager does not impose a fixed parent-directory allowlist: choose a dedicated data directory on the intended local volume.
 - `POST /start` with `{"library_id":"..."}` — start a worker if none is active.
 - `POST /switch` with `{"library_id":"..."}` — stop the current worker, wait for
   its process to exit, then start the selected library.
 - `POST /stop` — stop the current worker.
 
 The API binds only to loopback and rejects requests whose Host or Origin points
-outside loopback. It supports CORS only for loopback browser origins so the
+outside loopback. Requests without an Origin header (for example, local CLI
+clients such as curl) are accepted when the Host header is loopback. It supports
+CORS only for loopback browser origins so the
 ImageVault UI (served by the worker on its own port) can call the manager at
 port 8764. It is not a LAN control endpoint.
 
@@ -41,7 +43,9 @@ registered library or create a new one and start it.
 In the worker UI, the top bar shows the active library. Selecting another
 library performs a sequential switch; **New library** creates an empty
 directory and switches to it. If the manager is not running, a worker opened
-directly remains usable, but library controls are disabled.
+directly remains usable, but library controls are disabled. The UI indicates
+that it is running in single-library mode and shows the command
+`python -m launcher.manager` in the control's tooltip.
 
 ## Ownership and failure behavior
 
