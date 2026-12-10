@@ -137,6 +137,19 @@ class CatalogService:
                     root["availability"] = "missing"
         return roots
 
+    def set_root_enabled(self, root_id, enabled: bool):
+        with self.db.tx() as tx:
+            root = repo.get_root(tx, root_id)
+            if not root:
+                raise ServiceError("not_found", "root not found")
+            if not enabled and repo.has_active_scan(tx, root_id):
+                raise ServiceError(
+                    "conflict",
+                    "cannot disable a root while its scan is pending or running",
+                )
+            repo.set_root_enabled(tx, root_id, enabled)
+            return repo.get_root(tx, root_id)
+
     def list_image_folders(self, volume_id, prefix=None, root_id=None):
         conn = self.db.conn()
         volume = repo.get_volume(conn, volume_id)
@@ -229,8 +242,11 @@ class CatalogService:
         with self.db.tx() as tx:
             # Serialize scan enqueue with catalog cleanup so a scan cannot start
             # against a root while it is being removed.
-            if not repo.get_root(tx, root_id):
+            current_root = repo.get_root(tx, root_id)
+            if not current_root:
                 raise ServiceError("not_found", "root not found")
+            if not current_root["enabled"]:
+                raise ServiceError("conflict", "root is disabled")
             if repo.has_active_scan(tx, root_id):
                 raise ServiceError("conflict", "scan already queued or running for this root")
             return repo.create_job(tx, "scan_root", {"root_id": root_id}, priority=10)
@@ -240,6 +256,9 @@ class CatalogService:
         root = repo.get_root(conn, payload["root_id"])
         if not root:
             raise ServiceError("not_found", "root not found")
+        if not root["enabled"]:
+            log.info("skip scan for disabled root %s", root["id"])
+            return {"skipped": "disabled"}
         volume = repo.get_volume(conn, root["volume_id"])
         if not volume or volume["status"] != "online":
             raise ServiceError("offline", "volume went offline")
