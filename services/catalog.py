@@ -268,6 +268,7 @@ class CatalogService:
         return stats
 
     def run_thumbnail(self, payload, ctx):
+        ctx.checkpoint()
         iid = payload["image_id"]
         row = repo.get_image(self.db.conn(), iid)
         if not row or row["scan_status"] == "missing":
