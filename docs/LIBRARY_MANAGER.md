@@ -22,14 +22,22 @@ can be selected.
 - `GET /health` — manager health.
 - `GET /libraries` — registered libraries.
 - `GET /status` — active worker, library, PID, port, and URL.
+- `POST /libraries` with `{"name":"...","data_dir":"absolute path"}` — create and register a new empty library directory.
 - `POST /start` with `{"library_id":"..."}` — start a worker if none is active.
 - `POST /switch` with `{"library_id":"..."}` — stop the current worker, wait for
   its process to exit, then start the selected library.
 - `POST /stop` — stop the current worker.
 
 The API binds only to loopback and rejects requests whose Host or Origin points
-outside loopback. It is intended for a local UI integration; it is not a LAN
-control endpoint.
+outside loopback. It supports CORS only for loopback browser origins so the
+ImageVault UI (served by the worker on its own port) can call the manager at
+port 8764. It is not a LAN control endpoint.
+
+When the manager starts the last-used worker, open the worker URL shown in the
+manager log (normally `http://127.0.0.1:8765/`). The top bar shows the active
+library. Selecting another library performs a sequential switch; **New library**
+creates an empty directory and switches to it. If the manager is not running,
+the existing worker UI remains usable, but library controls are disabled.
 
 ## Ownership and failure behavior
 
