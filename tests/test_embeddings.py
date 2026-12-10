@@ -150,7 +150,7 @@ def test_embedding_client_rejects_non_loopback_and_wrong_dimensions(tmp_path, mo
     cfg.embedding_api_base = "http://127.0.0.1:8791"
     captured = {}
     install_fake_client(monkeypatch, captured, FakeResponse([1.0, 2.0]))
-    with pytest.raises(EmbeddingProtocolError, match="dimension mismatch"):
+    with pytest.raises(EmbeddingProtocolError, match="неподходящего формата или размерности"):
         EmbeddingClient(cfg).embed_query("test")
 
 
