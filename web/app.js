@@ -163,20 +163,23 @@ async function loadVolumes() {
       ${roots.map(r => {
         const scan = activeScans.get(r.id);
         const failed = r.last_scan_status === "failed";
-        const pending = !r.last_scan_at && !failed && v.status === "online" && r.availability === "available";
-        const state = r.availability === "offline"
-          ? '<span class="badge offline">Оффлайн</span>'
-          : r.availability === "missing"
-            ? '<span class="badge missing">Не найдена</span>'
-            : failed ? '<span class="badge failed" title="' + esc(r.last_scan_error || "") + '">Ошибка сканирования</span>'
-              : (!r.last_scan_at ? '<span class="badge pending">Не сканировалась</span>' : "");
+        const pending = !!r.enabled && !r.last_scan_at && !failed && v.status === "online" && r.availability === "available";
+        const state = !r.enabled
+          ? '<span class="badge muted">Отключена</span>'
+          : r.availability === "offline"
+            ? '<span class="badge offline">Оффлайн</span>'
+            : r.availability === "missing"
+              ? '<span class="badge missing">Не найдена</span>'
+              : failed ? '<span class="badge failed" title="' + esc(r.last_scan_error || "") + '">Ошибка сканирования</span>'
+                : (!r.last_scan_at ? '<span class="badge pending">Не сканировалась</span>' : "");
         return '<div class="root-row ' + (pending ? "root-pending" : (failed ? "root-error" : "")) + '">' +
           '<code class="root-path">/' + esc(r.relative_path || "(весь носитель)") + '</code>' +
           state +
           '<span class="muted">последнее сканирование: ' + esc(fmtDate(r.last_scan_at)) + '</span>' +
           (scan ? '<span class="badge running">Сканирование…</span>' : "") +
-          '<button data-act="scan" data-rid="' + r.id + '" data-full="' + (r.relative_path ? "0" : "1") + '" data-anchor="' + esc(v.anchor || "") + '" ' + (scan || r.availability !== "available" ? "disabled" : "") + '>' + (scan ? "Выполняется" : "Сканировать") + '</button>' +
+          '<button data-act="scan" data-rid="' + r.id + '" data-full="' + (r.relative_path ? "0" : "1") + '" data-anchor="' + esc(v.anchor || "") + '" ' + (scan || !r.enabled || r.availability !== "available" ? "disabled" : "") + '>' + (scan ? "Выполняется" : "Сканировать") + '</button>' +
           '<button data-act="ocr" data-rid="' + r.id + '" ' + (r.availability !== "available" || v.status !== "online" ? "disabled" : "") + '>Распознать текст (OCR)</button>' +
+          '<button data-act="toggle-root" data-rid="' + r.id + '" data-enabled="' + (r.enabled ? "1" : "0") + '">' + (r.enabled ? "Отключить" : "Включить") + '</button>' +
           '<button data-act="remove-root" data-rid="' + r.id + '" ' + (scan ? "disabled" : "") + '>Убрать из каталога</button></div>';
       }).join("")}`;
     box.appendChild(card);
@@ -224,6 +227,13 @@ $("#volumes-list").onclick = async e => {
       status("Сканирование запущено…");
       await loadVolumes();
       watchScan(rootId, job_id).catch(err => status("Не удалось отследить сканирование: " + err.message));
+    } else if (b.dataset.act === "toggle-root") {
+      const enabled = b.dataset.enabled !== "1";
+      await api(`/api/volumes/roots/${b.dataset.rid}`, {
+        method: "PATCH", json: { enabled }
+      });
+      await loadVolumes();
+      status(enabled ? "Папка включена для сканирования" : "Папка исключена из сканирования");
     } else if (b.dataset.act === "remove-root") {
       const rootId = b.dataset.rid;
       const preview = await api(`/api/volumes/roots/${rootId}/cleanup-preview`);
