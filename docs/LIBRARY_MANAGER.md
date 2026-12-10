@@ -22,7 +22,7 @@ can be selected.
 - `GET /health` — manager health.
 - `GET /libraries` — registered libraries.
 - `GET /status` — active worker, library, PID, port, and URL.
-- `POST /libraries` with `{"name":"...","data_dir":"absolute path"}` — create and register a new empty library directory. The endpoint delegates path validation and directory creation to `LibraryRegistry.create()`: the path must be absolute; an existing path must be a directory and completely empty. Relative paths, files, and non-empty directories (including directories containing an existing database) are rejected. The manager does not impose a fixed parent-directory allowlist: choose a dedicated data directory on the intended local volume.
+- `POST /libraries` with `{"name":"...","data_dir":"absolute path"}` — create and register a new empty library directory. The endpoint validates that `name` is a non-empty string and `data_dir` is a non-empty absolute path; if the path already exists, it must be an empty directory (not a file or a non-empty directory). It then calls `LibraryRegistry.create()`, which repeats the relevant name/path and directory checks under the registry lock, rejects duplicate names and data directories, creates a missing directory, and atomically registers the library. Relative paths, files, and non-empty directories (including directories containing an existing database) are rejected. The manager does not impose a fixed parent-directory allowlist: choose a dedicated data directory on the intended local volume.
 - `POST /start` with `{"library_id":"..."}` — start a worker if none is active.
 - `POST /switch` with `{"library_id":"..."}` — stop the current worker, wait for
   its process to exit, then start the selected library.
