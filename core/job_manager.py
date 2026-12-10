@@ -96,6 +96,7 @@ class JobManager:
             jid = row["id"]
             overdue.add(jid)
             if jid not in self._warned_stalled:
+                self._warned_stalled.add(jid)
                 log.warning(
                     "job %s (%s, worker=%s) has no heartbeat for %.0fs; "
                     "leaving it running because its handler may still be active",
