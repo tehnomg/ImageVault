@@ -300,7 +300,22 @@ class _ManagerHandler(BaseHTTPRequestHandler):
         if not self._local_request():
             self._send(403, {"error": "loopback_only"})
             return
-        if self.path == "/health":
+        if self.path == "/":
+            status = self.manager.status()
+            if status.get("running") and status.get("url"):
+                self.send_response(303)
+                self.send_header("Location", status["url"])
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            page = (PROJECT_ROOT / "web" / "manager.html").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(page)
+        elif self.path == "/health":
             self._send(200, {"ok": True})
         elif self.path == "/libraries":
             self._send(200, {"libraries": self.manager.registry.list_libraries()})
