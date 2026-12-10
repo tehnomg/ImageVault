@@ -22,7 +22,7 @@ can be selected.
 - `GET /health` — manager health.
 - `GET /libraries` — registered libraries.
 - `GET /status` — active worker, library, PID, port, and URL.
-- `POST /libraries` with `{"name":"...","data_dir":"absolute path"}` — create and register a new empty library directory. The path must be absolute; an existing path must be a directory and completely empty. Relative paths, files, and non-empty directories (including directories containing an existing database) are rejected. The manager does not impose a fixed parent-directory allowlist: choose a dedicated data directory on the intended local volume.
+- `POST /libraries` with `{"name":"...","data_dir":"absolute path"}` — create and register a new empty library directory. The endpoint delegates path validation and directory creation to `LibraryRegistry.create()`: the path must be absolute; an existing path must be a directory and completely empty. Relative paths, files, and non-empty directories (including directories containing an existing database) are rejected. The manager does not impose a fixed parent-directory allowlist: choose a dedicated data directory on the intended local volume.
 - `POST /start` with `{"library_id":"..."}` — start a worker if none is active.
 - `POST /switch` with `{"library_id":"..."}` — stop the current worker, wait for
   its process to exit, then start the selected library.
@@ -69,3 +69,12 @@ The manager currently controls only workers it launched during its own
 lifetime. An independently launched ImageVault process is still protected by
 the database OS lock, but automatic discovery/opening of that process is a
 follow-up integration task.
+
+## Timeouts and diagnostics
+
+The current manager defaults are:
+- Worker startup/readiness: up to 20 seconds.
+- Graceful worker shutdown: up to 30 seconds.
+- Each forced-stop wait after terminate/kill: up to 5 seconds.
+
+These are implementation defaults, not a guarantee that every switch completes within a fixed wall-clock duration: process creation, OS scheduling and repeated escalation can add time. If startup or shutdown fails, inspect the manager console output and the selected worker's log directory under its `data_dir` (when the worker got far enough to initialize logging). The manager logs worker start/stop events and errors; worker logs contain application-side diagnostics.
