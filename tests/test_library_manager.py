@@ -124,10 +124,15 @@ def test_manager_reconciles_exited_worker_before_start(tmp_path):
     manager.library = library
     manager.port = 8765
 
-    manager._start_unlocked = lambda library_id: {"running": True, "library_id": library_id}
-    result = manager.start(library["id"])
+    import launcher.manager as manager_module
+    from types import SimpleNamespace
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(manager_module, "load_config", lambda _path: SimpleNamespace(auth_token=None, port=65535))
+    monkeypatch.setattr(manager, "_port_is_available", lambda _port: False)
+    with pytest.raises(ManagerError, match="No available localhost port"):
+        manager.start(library["id"])
+    monkeypatch.undo()
 
-    assert result["running"] is True
     assert manager.process is None
 
 
