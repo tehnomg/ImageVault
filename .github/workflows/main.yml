@@ -32,5 +32,8 @@ jobs:
       - name: Check browser JavaScript syntax
         run: node --check web/app.js
 
+      - name: Run browser JavaScript regression checks
+        run: node tests/js/test_web_app.js
+
       - name: Run tests
         run: python -m pytest tests -q
