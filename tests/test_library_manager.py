@@ -45,8 +45,8 @@ def test_manager_switch_stops_old_worker_before_starting_new(tmp_path, monkeypat
     manager.process = _FakeProcess(101)
     manager.library = first
     manager.port = 8765
-    manager.stop = lambda: (events.append("stopped") or manager._clear_worker() or {"running": False})
-    manager.start = lambda library_id: (events.append(("started", library_id)) or {"running": True})
+    manager._stop_unlocked = lambda: (events.append("stopped") or manager._clear_worker() or {"running": False})
+    manager._start_unlocked = lambda library_id: (events.append(("started", library_id)) or {"running": True})
     manager.switch(second["id"])
     assert events == ["stopped", ("started", second["id"])]
 
@@ -65,7 +65,7 @@ def test_manager_does_not_replace_a_live_worker_after_failed_stop(tmp_path):
     manager.process = _NeverExitProcess()
     manager.library = first
     manager.port = 8765
-    manager.stop = lambda: (_ for _ in ()).throw(
+    manager._stop_unlocked = lambda: (_ for _ in ()).throw(
         ManagerError("Worker is still alive after terminate/kill")
     )
     with pytest.raises(ManagerError, match="still alive"):
