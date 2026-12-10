@@ -1,0 +1,309 @@
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from config import load_config
+from launcher.registry import LibraryRegistry
+
+log = logging.getLogger("imagevault.manager")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+APP_SCRIPT = PROJECT_ROOT / "app.py"
+START_TIMEOUT_SECONDS = 20.0
+STOP_TIMEOUT_SECONDS = 30.0
+FORCE_STOP_TIMEOUT_SECONDS = 5.0
+
+
+class ManagerError(RuntimeError):
+    pass
+
+
+class WorkerManager:
+    """Owns at most one worker and never starts a replacement before exit."""
+
+    def __init__(
+        self,
+        registry: LibraryRegistry | None = None,
+        *,
+        python_executable: str | None = None,
+        startup_timeout: float = START_TIMEOUT_SECONDS,
+        stop_timeout: float = STOP_TIMEOUT_SECONDS,
+    ):
+        self.registry = registry or LibraryRegistry()
+        self.python_executable = python_executable or sys.executable
+        self.startup_timeout = startup_timeout
+        self.stop_timeout = stop_timeout
+        self.process: subprocess.Popen | None = None
+        self.library: dict | None = None
+        self.port: int | None = None
+        self._token: str | None = None
+
+    @staticmethod
+    def _validate_library_directory(data_dir: Path) -> None:
+        # Never let a missing/offline registered volume become a new empty DB.
+        if not data_dir.is_dir():
+            raise ManagerError(f"Library directory is unavailable: {data_dir}")
+        db_path = data_dir / "imagevault.db"
+        if not db_path.exists() and any(data_dir.iterdir()):
+            raise ManagerError(
+                f"Library database is missing from a non-empty directory: {db_path}"
+            )
+
+    @staticmethod
+    def _port_is_available(port: int) -> bool:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                return False
+            return True
+
+    def _request(self, port: int, path: str, *, method: str = "GET") -> dict | None:
+        headers = {"Accept": "application/json"}
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}", headers=headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=2.0) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except (OSError, urllib.error.URLError, ValueError):
+            return None
+
+    def _worker_status(self, port: int) -> dict | None:
+        return self._request(port, "/api/system/manager-status")
+
+    def start(self, library_id: str) -> dict:
+        if self.process is not None and self.process.poll() is None:
+            if self.library and self.library["id"] == library_id:
+                status = self._worker_status(self.port) if self.port else None
+                if status:
+                    return self.status()
+            raise ManagerError("A worker is already running; use switch or stop first.")
+
+        library = self.registry.get(library_id)
+        if library is None:
+            raise ManagerError(f"Unknown library id: {library_id}")
+        data_dir = Path(library["data_dir"])
+        self._validate_library_directory(data_dir)
+
+        # Read the existing config without creating or adopting a missing library.
+        cfg = load_config(data_dir)
+        self._token = cfg.auth_token
+        preferred_port = cfg.port
+        last_error = "worker did not become ready"
+        for port in range(preferred_port, 65536):
+            if not self._port_is_available(port):
+                continue
+            command = [
+                self.python_executable, str(APP_SCRIPT),
+                "--host", "127.0.0.1", "--port", str(port),
+                "--data-dir", str(data_dir),
+            ]
+            kwargs: dict[str, Any] = {
+                "cwd": str(PROJECT_ROOT),
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                kwargs["start_new_session"] = True
+
+            process = subprocess.Popen(command, **kwargs)
+            deadline = time.monotonic() + self.startup_timeout
+            while time.monotonic() < deadline:
+                exit_code = process.poll()
+                if exit_code is not None:
+                    last_error = (
+                        f"worker exited during startup (code {exit_code}); "
+                        "the library may already be open in another process"
+                    )
+                    break
+                status = self._worker_status(port)
+                if status is not None:
+                    actual_dir = os.path.normcase(
+                        str(Path(status.get("data_dir", "")).resolve())
+                    )
+                    expected_dir = os.path.normcase(str(data_dir.resolve()))
+                    if actual_dir != expected_dir:
+                        last_error = "port responded, but it belongs to a different library"
+                        break
+                    self.process, self.library, self.port = process, library, port
+                    self.registry.mark_used(library_id)
+                    return self.status()
+                time.sleep(0.2)
+            else:
+                last_error = "worker startup timed out"
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=FORCE_STOP_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    try:
+                        process.wait(timeout=FORCE_STOP_TIMEOUT_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        raise ManagerError(
+                            "Worker could not be stopped after failed startup; "
+                            "refusing to start another process."
+                        )
+            if "different library" in last_error:
+                continue
+            # A lock conflict or other startup failure is not fixed by changing ports.
+            raise ManagerError(last_error)
+
+        raise ManagerError(f"No available localhost port from {preferred_port}: {last_error}")
+
+    def stop(self) -> dict:
+        process = self.process
+        if process is None:
+            return {"running": False}
+        if process.poll() is not None:
+            self._clear_worker()
+            return {"running": False}
+
+        if self.port is not None:
+            self._request(self.port, "/api/system/shutdown", method="POST")
+        try:
+            process.wait(timeout=self.stop_timeout)
+        except subprocess.TimeoutExpired:
+            log.warning("Worker did not stop gracefully; terminating pid=%s", process.pid)
+            process.terminate()
+            try:
+                process.wait(timeout=FORCE_STOP_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                try:
+                    process.wait(timeout=FORCE_STOP_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired as exc:
+                    # Keep the process handle and prohibit a replacement.
+                    raise ManagerError(
+                        "Worker is still alive after terminate/kill; "
+                        "the library remains unavailable for switching."
+                    ) from exc
+        self._clear_worker()
+        return {"running": False}
+
+    def switch(self, library_id: str) -> dict:
+        if self.process is not None and self.process.poll() is None:
+            if self.library and self.library["id"] == library_id:
+                return self.status()
+            self.stop()
+        return self.start(library_id)
+
+    def status(self) -> dict:
+        running = self.process is not None and self.process.poll() is None
+        return {
+            "running": running,
+            "pid": self.process.pid if running and self.process else None,
+            "library": self.library,
+            "port": self.port if running else None,
+            "url": f"http://127.0.0.1:{self.port}/" if running and self.port else None,
+        }
+
+    def _clear_worker(self) -> None:
+        self.process = None
+        self.library = None
+        self.port = None
+        self._token = None
+
+
+class _ManagerHandler(BaseHTTPRequestHandler):
+    manager: WorkerManager
+
+    def _send(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            self._send(200, {"ok": True})
+        elif self.path == "/libraries":
+            self._send(200, {"libraries": self.manager.registry.list_libraries()})
+        elif self.path == "/status":
+            self._send(200, self.manager.status())
+        else:
+            self._send(404, {"error": "not_found"})
+
+    def do_POST(self) -> None:
+        if self.path not in ("/start", "/switch", "/stop"):
+            self._send(404, {"error": "not_found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 16_384:
+                raise ManagerError("request body is too large")
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(payload, dict):
+                raise ManagerError("request body must be a JSON object")
+            if self.path == "/stop":
+                result = self.manager.stop()
+            else:
+                library_id = payload.get("library_id")
+                if not isinstance(library_id, str) or not library_id.strip():
+                    raise ManagerError("library_id is required")
+                result = (
+                    self.manager.start(library_id)
+                    if self.path == "/start"
+                    else self.manager.switch(library_id)
+                )
+            self._send(200, result)
+        except (ManagerError, ValueError, OSError) as exc:
+            self._send(409, {"error": str(exc)})
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        log.info("manager API: " + fmt, *args)
+
+
+def serve(host: str = "127.0.0.1", port: int = 8764,
+          registry_dir: Path | None = None) -> None:
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("the library manager may only bind to loopback")
+    manager = WorkerManager(LibraryRegistry(registry_dir))
+    handler = type("ManagerHandler", (_ManagerHandler,), {"manager": manager})
+    server = ThreadingHTTPServer((host, port), handler)
+    log.info("ImageVault library manager listening on http://%s:%s", host, port)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            manager.stop()
+        except ManagerError:
+            log.exception("worker could not be stopped during manager shutdown")
+        server.server_close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="ImageVault library process manager")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8764)
+    parser.add_argument("--registry-dir", type=Path, default=None)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    serve(args.host, args.port, args.registry_dir)
+
+
+if __name__ == "__main__":
+    main()

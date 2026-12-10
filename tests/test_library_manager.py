@@ -1,0 +1,78 @@
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from launcher.manager import ManagerError, WorkerManager
+from launcher.registry import LibraryRegistry
+
+
+def _library(tmp_path, name="Main"):
+    registry = LibraryRegistry(tmp_path / "settings")
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    item = registry.register(name, data_dir)
+    return registry, item, data_dir
+
+
+def test_manager_refuses_missing_or_offline_library(tmp_path):
+    registry, item, data_dir = _library(tmp_path)
+    data_dir.rmdir()
+    manager = WorkerManager(registry)
+    with pytest.raises(ManagerError, match="unavailable"):
+        manager.start(item["id"])
+
+
+def test_manager_refuses_nonempty_library_without_database(tmp_path):
+    registry, item, data_dir = _library(tmp_path)
+    (data_dir / "config.json").write_text("{}", encoding="utf-8")
+    manager = WorkerManager(registry)
+    with pytest.raises(ManagerError, match="database is missing"):
+        manager.start(item["id"])
+
+
+def test_manager_switch_stops_old_worker_before_starting_new(tmp_path, monkeypatch):
+    registry, first, first_dir = _library(tmp_path, "First")
+    second_dir = tmp_path / "second"
+    second_dir.mkdir()
+    second = registry.register("Second", second_dir)
+    manager = WorkerManager(registry)
+
+    events = []
+    manager.process = _FakeProcess(101)
+    manager.library = first
+    manager.port = 8765
+    manager.stop = lambda: (events.append("stopped") or manager._clear_worker() or {"running": False})
+    manager.start = lambda library_id: (events.append(("started", library_id)) or {"running": True})
+    manager.switch(second["id"])
+    assert events == ["stopped", ("started", second["id"])]
+
+
+class _FakeProcess:
+    pid = 101
+
+    def poll(self):
+        return None
+
+
+def test_manager_does_not_replace_a_live_worker_after_failed_stop(tmp_path):
+    registry, first, _ = _library(tmp_path, "First")
+    manager = WorkerManager(registry)
+    manager.process = _NeverExitProcess()
+    manager.library = first
+    manager.port = 8765
+    manager.stop = lambda: (_ for _ in ()).throw(
+        ManagerError("Worker is still alive after terminate/kill")
+    )
+    with pytest.raises(ManagerError, match="still alive"):
+        manager.switch("another-library")
+
+
+class _NeverExitProcess:
+    pid = 202
+
+    def poll(self):
+        return None
