@@ -1,7 +1,7 @@
 # ImageVault
 
 Локальный каталогизатор изображений (Windows 10/11, Python). Текущий поддерживаемый тип — изображения; видео вне текущего scope. Оригиналы никогда не изменяются.
-Статус: **main = f6846bd (10.12.2026).** В main интегрированы семантический поиск, OCR, image-to-image, fingerprints/duplicate candidates и менеджер нескольких библиотек. PR #38/#39 прошли CI на Ubuntu и Windows; ручная Windows-приёмка multi-library workflow ещё требуется.
+Кодовый baseline: **f6846bd (10.12.2026, merge PR #39)**. Документация дополнительно сверена с `main` на `6fb0e05`. В кодовом baseline интегрированы семантический поиск, OCR, image-to-image, fingerprints/duplicate candidates и менеджер нескольких библиотек. PR #38/#39 прошли CI на Ubuntu и Windows; ручная Windows-приёмка multi-library workflow ещё требуется.
 
 ## Установка (отдельное окружение; WanGP/Strata/LM Studio не затрагиваются)
 
@@ -27,7 +27,9 @@
     python app.py                    # http://127.0.0.1:8765
     python app.py --host 0.0.0.0     # LAN: токен печатается в консоль один раз
     python app.py --show-token       # показать токен повторно (только консоль)
-    python app.py --data-dir "D:\ImageVault\library-archive" --port 8766  # отдельная библиотека без менеджера
+    python app.py --host 127.0.0.1 --port 8766 --data-dir "D:\ImageVault\library-archive"  # отдельная библиотека без менеджера
+
+По умолчанию `--host` равен `127.0.0.1` (только localhost); для LAN явно используйте `--host 0.0.0.0`.
 
 Не запускайте manager и отдельный `python app.py` с одним и тем же каталогом данных одновременно. Подробности: [docs/INSTANCE_DEPLOYMENT.md](docs/INSTANCE_DEPLOYMENT.md).
 
