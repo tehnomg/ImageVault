@@ -1,6 +1,5 @@
 import subprocess
 import sys
-import time
 
 import pytest
 
@@ -66,7 +65,7 @@ def test_app_blocks_second_instance_for_same_database_and_releases_lock(tmp_path
     first = create_app(cfg)
     second = create_app(cfg)
     with TestClient(first):
-        with pytest.raises(Exception, match="Another ImageVault instance"):
+        with pytest.raises(Exception, match="already using database"):
             with TestClient(second):
                 pass
 
