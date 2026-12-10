@@ -2,6 +2,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -183,3 +185,47 @@ def test_manager_retries_when_port_is_claimed_after_availability_check(tmp_path,
     assert result["running"] is True
     assert result["port"] == 65535
     assert result["pid"] == 404
+
+
+
+def test_manager_http_api_allows_loopback_ui_and_creates_library(tmp_path):
+    import json
+    from http.server import ThreadingHTTPServer
+    from launcher.manager import _ManagerHandler
+
+    registry = LibraryRegistry(tmp_path / "settings")
+    manager = WorkerManager(registry)
+    handler = type("TestManagerHandler", (_ManagerHandler,), {"manager": manager})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    origin = "http://127.0.0.1:8765"
+    try:
+        preflight = urllib.request.Request(
+            base + "/libraries", method="OPTIONS",
+            headers={"Origin": origin, "Access-Control-Request-Method": "POST",
+                     "Access-Control-Request-Headers": "content-type"},
+        )
+        with urllib.request.urlopen(preflight, timeout=2) as response:
+            assert response.status == 204
+            assert response.headers["Access-Control-Allow-Origin"] == origin
+            assert "POST" in response.headers["Access-Control-Allow-Methods"]
+
+        data_dir = tmp_path / "created-library"
+        request = urllib.request.Request(
+            base + "/libraries",
+            data=json.dumps({"name": "Archive", "data_dir": str(data_dir)}).encode(),
+            headers={"Origin": origin, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=2) as response:
+            payload = json.loads(response.read())
+            assert response.headers["Access-Control-Allow-Origin"] == origin
+        assert payload["name"] == "Archive"
+        assert data_dir.is_dir()
+        assert registry.get(payload["id"])["data_dir"] == str(data_dir.resolve())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
