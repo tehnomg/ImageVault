@@ -274,11 +274,13 @@ function updateBulkActions() {
   $("#bulk-ocr").disabled = count === 0 || count > 500;
   $("#bulk-embeddings").disabled = count === 0 || count > 500;
   $("#bulk-clear").disabled = count === 0;
-  $("#bulk-select-page").disabled = !G.items.some(it =>
+  const pageFullySelected = G.items.length &&
+    G.items.every(it => G.selection.has(it.id) || it.volume_status !== "online" || it.scan_status !== "ok");
+  const pageHasUnselected = G.items.some(it =>
     it.volume_status === "online" && it.scan_status === "ok" && !G.selection.has(it.id));
-  $("#bulk-select-page").textContent = G.items.length &&
-    G.items.every(it => G.selection.has(it.id) || it.volume_status !== "online" || it.scan_status !== "ok")
-      ? "Страница выбрана" : "Выбрать страницу";
+  $("#bulk-select-page").disabled = count >= 500 || !pageHasUnselected;
+  $("#bulk-select-page").textContent = pageFullySelected
+    ? "Страница выбрана" : (count >= 500 ? "Лимит 500 выбран" : "Выбрать страницу");
   $("#bulk-selection-count").title = count > 500
     ? "API принимает не более 500 изображений за одно задание"
     : "Выбранные изображения можно обрабатывать пакетно";
