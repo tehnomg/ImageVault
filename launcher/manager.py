@@ -139,10 +139,15 @@ class WorkerManager:
             while time.monotonic() < deadline:
                 exit_code = process.poll()
                 if exit_code is not None:
-                    last_error = (
-                        f"worker exited during startup (code {exit_code}); "
-                        "the library may already be open in another process"
-                    )
+                    if not self._port_is_available(port):
+                        # The port was claimed after our advisory bind check.
+                        # Retry on another port; do not misdiagnose this as a DB-lock conflict.
+                        last_error = "port was claimed by another process during startup"
+                    else:
+                        last_error = (
+                            f"worker exited during startup (code {exit_code}); "
+                            "the library may already be open in another process"
+                        )
                     break
                 status = self._worker_status(port)
                 if status is not None:
@@ -173,7 +178,7 @@ class WorkerManager:
                             "Worker could not be stopped after failed startup; "
                             "refusing to start another process."
                         )
-            if "different library" in last_error:
+            if "different library" in last_error or "port was claimed" in last_error:
                 continue
             # A lock conflict or other startup failure is not fixed by changing ports.
             raise ManagerError(last_error)
