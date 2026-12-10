@@ -33,11 +33,15 @@ outside loopback. It supports CORS only for loopback browser origins so the
 ImageVault UI (served by the worker on its own port) can call the manager at
 port 8764. It is not a LAN control endpoint.
 
-When the manager starts the last-used worker, open the worker URL shown in the
-manager log (normally `http://127.0.0.1:8765/`). The top bar shows the active
-library. Selecting another library performs a sequential switch; **New library**
-creates an empty directory and switches to it. If the manager is not running,
-the existing worker UI remains usable, but library controls are disabled.
+Open the manager home page at `http://127.0.0.1:8764/`. If a worker is active,
+the manager redirects to its UI. If no worker could be restored (for example,
+the last-used disk is offline), a small recovery page lets you select another
+registered library or create a new one and start it.
+
+In the worker UI, the top bar shows the active library. Selecting another
+library performs a sequential switch; **New library** creates an empty
+directory and switches to it. If the manager is not running, a worker opened
+directly remains usable, but library controls are disabled.
 
 ## Ownership and failure behavior
 
