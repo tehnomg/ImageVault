@@ -1,5 +1,6 @@
 from __future__ import annotations
 import argparse, logging, secrets
+from logging.handlers import RotatingFileHandler
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 import uvicorn
@@ -25,7 +26,7 @@ def setup_logging(cfg: Config):
     logger.setLevel(logging.INFO)
     logger.propagate = False
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-    fh = logging.FileHandler(cfg.logs_dir / "imagevault.log", encoding="utf-8")
+    fh = RotatingFileHandler(cfg.logs_dir / "imagevault.log", maxBytes=5 * 1024 * 1024, backupCount=4, encoding="utf-8")
     sh = logging.StreamHandler()
     for h in (fh, sh):
         h.setFormatter(fmt)
@@ -33,6 +34,7 @@ def setup_logging(cfg: Config):
 
 def create_app(cfg: Config | None = None) -> FastAPI:
     cfg = cfg or load_config()
+    cfg.validate()
     setup_logging(cfg)
     db = Database(cfg.db_path)
     db.init()
