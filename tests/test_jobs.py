@@ -85,3 +85,39 @@ def test_worker_recovers_after_transient_claim_error(client, monkeypatch):
         assert calls >= 2
     finally:
         jm.stop()
+
+
+def test_heartbeat_watchdog_warns_once_without_changing_running_job(client, caplog):
+    import logging
+    from core.job_manager import JobManager
+
+    jm = client.app.state.jobs
+    conn = client.app.state.db.conn()
+    jid = uuid.uuid4().hex
+    old = "2000-01-01T00:00:00.000Z"
+    conn.execute(
+        "INSERT INTO jobs (id, kind, status, claimed_by, started_at, heartbeat_at) "
+        "VALUES (?, 'test_hung', 'running', 'worker-test', ?, ?)",
+        (jid, old, old),
+    )
+    caplog.set_level(logging.WARNING, logger="imagevault.jobs")
+
+    jm._check_stalled_jobs()
+    jm._check_stalled_jobs()
+    assert jm.get(jid)["status"] == "running"
+    assert caplog.text.count("has no heartbeat") == 1
+
+    # A fresh heartbeat clears the warning latch, allowing a later stall to warn.
+    from database.db import utcnow
+    conn.execute("UPDATE jobs SET heartbeat_at=? WHERE id=?", (utcnow(), jid))
+    jm._check_stalled_jobs()
+    conn.execute("UPDATE jobs SET heartbeat_at=? WHERE id=?", (old, jid))
+    jm._check_stalled_jobs()
+    assert caplog.text.count("has no heartbeat") == 2
+
+
+def test_job_manager_stops_heartbeat_watchdog(client):
+    jm = client.app.state.jobs
+    assert jm._watchdog_thread is not None and jm._watchdog_thread.is_alive()
+    assert jm.stop()
+    assert not jm._watchdog_thread.is_alive()
