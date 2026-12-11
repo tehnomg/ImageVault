@@ -1,0 +1,1505 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ImageVault — Prototype V2 (демонстрация интерфейса)</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#0f0f11; --panel:#141418; --panel2:#1a1a20; --line:#262630; --line2:#32323c;
+  --txt:#e2e2e6; --mut:#8a8a94; --mut2:#6a6a75;
+  --acc:#5da8ff; --pri:#3a7fd4; --ok:#6fdc8c; --warn:#ffc266; --err:#ff8a8a;
+}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--txt);font-size:13px;overflow:hidden;height:100vh;display:flex;flex-direction:column}
+button{font-family:inherit;cursor:pointer;border:none;background:none;color:inherit}
+input,select,textarea{font-family:inherit;font-size:13px}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-track{background:#141418}
+::-webkit-scrollbar-thumb{background:#33333d;border-radius:5px}
+.hidden{display:none!important}
+b{font-weight:600}
+
+/* ---------- buttons ---------- */
+.btn{background:#22222a;border:1px solid var(--line2);border-radius:6px;padding:6px 11px;color:var(--txt);font-size:12px;transition:.15s;white-space:nowrap}
+.btn:hover:not(:disabled){background:#2c2c36;border-color:#454551}
+.btn:disabled{opacity:.42;cursor:not-allowed}
+.btn.pri{background:var(--pri);border-color:var(--pri);color:#fff}
+.btn.pri:hover:not(:disabled){background:#4a8fe4}
+.btn.ghost{background:transparent;border-color:var(--line2)}
+.btn.sm{padding:4px 8px;font-size:11px;border-radius:5px}
+.btn.dgr{color:#ff9a9a;border-color:#4a2f2f}
+.btn.dgr:hover:not(:disabled){background:#331f1f}
+.btn.icon{padding:6px 8px;font-size:14px}
+.btn.on{background:#2a3a5a;border-color:#4a6a9a;color:#cfe1ff}
+body.demoTags [data-demo]::after{content:' · демо';opacity:.6;font-size:10px}
+body.demoTags [data-demo]:disabled::after{content:' · демо';opacity:.5;font-size:10px}
+.tag{font-size:10px;padding:2px 6px;border-radius:4px;background:#20202a;border:1px solid var(--line2);color:var(--mut)}
+.tag.ok{color:var(--ok);border-color:#2c4434}
+.tag.warn{color:var(--warn);border-color:#4a3d24}
+.tag.err{color:var(--err);border-color:#4a2f2f}
+.tag.info{color:var(--acc);border-color:#2c3a52}
+.hint{font-size:11px;color:var(--mut);line-height:1.45}
+.kbd{background:#22222a;border:1px solid var(--line2);border-radius:3px;padding:1px 5px;font:10px monospace;color:#a8a8b2}
+
+/* ---------- top bar ---------- */
+.top{min-height:54px;height:auto;flex-shrink:0;background:#16161a;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px;padding:7px 12px;position:relative;z-index:20;flex-wrap:wrap}
+.brand{font-weight:700;font-size:15px;color:var(--acc);letter-spacing:.3px;display:flex;align-items:center;gap:6px}
+.vtag{font:10px/1 inherit;padding:3px 6px;border-radius:4px;background:#2a2a38;color:#9fb8e8;border:1px solid #35354a}
+.libchip{display:flex;align-items:center;gap:8px;background:#1f1f27;border:1px solid #2f2f3a;border-radius:7px;padding:5px 10px;cursor:pointer;min-width:186px}
+.libchip:hover{border-color:#454551}
+.libchip .nm{font-weight:600;font-size:12.5px}
+.libchip .cr{color:var(--mut2);font-size:11px}
+.dot{width:7px;height:7px;border-radius:50%;flex-shrink:0;background:var(--ok)}
+.dot.offline{background:var(--err)} .dot.blocked{background:var(--warn)} .dot.online{background:var(--ok)}
+
+.searchbox{flex:1;max-width:560px;min-width:180px;background:#1f1f27;border:1px solid #2f2f3a;border-radius:8px;padding:4px 6px 4px 8px;display:flex;flex-direction:column;gap:3px}
+.searchbox:focus-within{border-color:var(--acc)}
+.modes{display:flex;gap:2px}
+.modes button{font-size:10.5px;padding:3px 8px;border-radius:4px;color:var(--mut);background:transparent}
+.modes button.on{background:#2a3a5a;color:#cfe1ff}
+.srow{display:flex;gap:6px;align-items:center}
+.srow input{background:transparent;border:none;outline:none;color:var(--txt);flex:1;min-width:40px;padding:4px 0}
+.srow input::placeholder{color:var(--mut2)}
+.shint{font-size:10.5px;color:var(--mut2);padding:0 2px 2px}
+
+.smp{display:flex;align-items:center;gap:6px}
+.smpbtn{border:1px solid #3a3a46;background:#1c1c22;color:#c8c8d2;border-radius:7px;padding:6px 10px;font-size:11.5px}
+.smpbtn.armed{background:#7a2222;border-color:#b03a3a;color:#ffdada;animation:armpulse 1.6s infinite}
+.smpbtn.armed:hover{background:#8f2828}
+@keyframes armpulse{0%,100%{box-shadow:0 0 0 0 rgba(190,60,60,.45)}50%{box-shadow:0 0 0 6px rgba(190,60,60,0)}}
+.smpchip{display:flex;align-items:center;gap:6px;background:#20262f;border:1px solid #2f4258;border-radius:7px;padding:3px 6px;font-size:11px;max-width:230px}
+.smpchip img{width:26px;height:26px;border-radius:3px;object-fit:cover;background:#0a0a0e}
+.smpchip .x{cursor:pointer;opacity:.65;font-size:13px}
+.smpchip .x:hover{opacity:1}
+.smpchip .meta{overflow:hidden}
+.smpchip .t{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px}
+.smpchip .src{display:block;font-size:9.5px;color:#9ab4d8}
+
+.caps{display:flex;gap:6px;align-items:center}
+.capchip{display:flex;align-items:center;gap:5px;font-size:10.5px;border-radius:6px;padding:4px 8px;border:1px solid var(--line2);background:#1c1c22;cursor:pointer;color:var(--mut)}
+.capchip:hover{border-color:#454551}
+.capchip.ok{color:var(--ok);border-color:#2c4434}
+.capchip.warn{color:var(--warn);border-color:#4a3d24}
+.capchip.err{color:var(--err);border-color:#4a2f2f}
+.capchip.busy{color:var(--acc);border-color:#2c3a52}
+.topright{margin-left:auto;display:flex;gap:6px;align-items:center}
+
+/* ---------- layout ---------- */
+.main{display:flex;flex:1;min-height:0}
+.nav{width:274px;background:#131317;border-right:1px solid var(--line);display:flex;flex-direction:column;flex-shrink:0;transition:width .18s}
+.nav.collapsed{width:44px}
+.nav.collapsed .navbody{display:none}
+.navhead{padding:9px 12px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.5px;font-weight:600}
+.navhead .collapse{margin-left:auto;font-size:12px;color:var(--mut2);padding:2px 4px;border-radius:4px}
+.navhead .collapse:hover{background:#22222a;color:var(--txt)}
+.navbody{flex:1;overflow-y:auto;padding:8px}
+.navtoggle{display:none}
+
+.seclabel{padding:8px 8px 4px;font-size:10px;text-transform:uppercase;color:var(--mut2);letter-spacing:.5px;display:flex;align-items:center;gap:6px}
+.seclabel .act{margin-left:auto;font-size:10.5px;text-transform:none;letter-spacing:0;color:var(--acc)}
+.seclabel .act:hover{text-decoration:underline}
+.ti{padding:5px 7px;border-radius:5px;cursor:pointer;display:flex;align-items:center;gap:6px;font-size:12.5px;user-select:none;position:relative}
+.ti:hover{background:#1c1c22}
+.ti.on{background:#25334e;color:#fff}
+.ti.off{opacity:.62}
+.ti .car{font-size:9px;color:var(--mut2);width:10px;flex-shrink:0;transition:transform .15s}
+.ti.exp .car{transform:rotate(90deg)}
+.ti .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ti .mic{display:flex;gap:4px;opacity:0;transition:.12s}
+.ti:hover .mic,.ti.openmenu .mic{opacity:1}
+.kids{margin-left:12px;border-left:1px solid #23232c;padding-left:2px}
+.stepline{display:flex;align-items:center;gap:6px;padding:5px 7px;border-radius:5px;font-size:11.5px;background:#1a1a20;border:1px solid var(--line);margin:4px 0;cursor:pointer}
+.stepline:hover{border-color:#3a3a46}
+.stepline .st{margin-left:auto;font-size:10px;color:var(--mut)}
+.stepline .st.done{color:var(--ok)}
+.stepline .st.now{color:var(--acc)}
+
+/* ---------- center ---------- */
+.center{flex:1;display:flex;flex-direction:column;min-width:0;background:var(--bg)}
+.ctxbar{min-height:40px;background:#16161a;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;padding:6px 14px;flex-wrap:wrap;flex-shrink:0}
+.crumb{display:flex;align-items:center;gap:3px;font-size:12px;flex-wrap:wrap}
+.crumb .c{color:var(--mut);cursor:pointer;padding:2px 5px;border-radius:4px}
+.crumb .c:hover{background:#22222a;color:var(--txt)}
+.crumb .c.cur{color:var(--txt);font-weight:600;cursor:default}
+.crumb .c.cur:hover{background:transparent}
+.crumb .s{color:#4a4a55}
+.ctxtools{margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.seg{display:flex;border:1px solid var(--line2);border-radius:6px;overflow:hidden}
+.seg button{padding:5px 9px;font-size:11.5px;color:var(--mut);background:transparent}
+.seg button+button{border-left:1px solid var(--line2)}
+.seg button.on{background:#25334e;color:#dfeaff}
+select.mini{background:#1c1c22;border:1px solid var(--line2);border-radius:6px;color:var(--txt);padding:5px 7px;font-size:11.5px;max-width:210px}
+
+.notice{display:flex;gap:10px;align-items:flex-start;background:#1b2230;border-bottom:1px solid #2b3a52;padding:8px 14px;font-size:12px;line-height:1.45;flex-shrink:0}
+.notice .ic{font-size:14px;line-height:1.2}
+.notice .tx{flex:1}
+.notice .tx .sub{color:var(--mut);font-size:11px;margin-top:3px}
+.notice.warn{background:#241f14;border-color:#4a3d24}
+.notice.err{background:#241616;border-color:#4a2f2f}
+.notice .x{color:var(--mut2);font-size:14px}
+.notice .x:hover{color:var(--txt)}
+
+.selbar{display:flex;gap:8px;align-items:center;background:#20262f;border-bottom:1px solid #2f4258;padding:7px 14px;font-size:12px;flex-wrap:wrap;flex-shrink:0}
+.selbar .n{font-weight:700;color:#a9c8ff}
+.selbar .sp{flex:1}
+
+.gwrap{flex:1;overflow-y:auto;padding:14px;position:relative}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(176px,1fr));gap:10px}
+.card{background:#16161b;border:1px solid #262630;border-radius:7px;overflow:hidden;cursor:pointer;position:relative;transition:.13s}
+.card:hover{border-color:#3f3f4b;transform:translateY(-1px)}
+.card.sel{border-color:var(--acc);box-shadow:0 0 0 2px rgba(93,168,255,.18)}
+.card.smp{border-color:#b03a3a;box-shadow:0 0 0 2px rgba(176,58,58,.2)}
+.thumb{width:100%;aspect-ratio:1;object-fit:cover;display:block;background:#0a0a0e}
+.thumb.ph{display:flex;align-items:center;justify-content:center;color:#3f3f4b;font-size:11px;text-align:center;aspect-ratio:1;background:linear-gradient(135deg,#141419,#1c1c24)}
+.chk{position:absolute;top:6px;left:6px;width:19px;height:19px;background:rgba(8,8,10,.66);border:1.5px solid #9a9aa4;border-radius:4px;display:none;align-items:center;justify-content:center;font-size:11px;color:#fff}
+.card:hover .chk,.card.sel .chk{display:flex}
+.card.sel .chk{background:var(--pri);border-color:var(--pri)}
+.badge{position:absolute;top:6px;right:6px;font-size:9.5px;padding:2px 6px;border-radius:4px;background:rgba(8,8,10,.78);color:var(--warn)}
+.badge.off{color:var(--err)}
+.badge.sc{color:var(--acc);font-weight:600}
+.badge.sm{position:static;display:inline-block;font-size:10px;background:#20202a;border:1px solid var(--line2);color:var(--mut)}
+.smpmark{position:absolute;bottom:44px;left:6px;font-size:9.5px;padding:2px 6px;border-radius:4px;background:rgba(122,34,34,.92);color:#ffdada}
+.cap{padding:6px 8px;border-top:1px solid #22222a}
+.nm1{font-size:11.5px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mt1{font-size:10px;color:var(--mut2);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.empty{padding:52px 20px;text-align:center;color:var(--mut2)}
+.empty .big{font-size:40px;margin-bottom:12px;opacity:.45}
+.empty .go{margin-top:14px}
+
+.folders{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+.ftile{background:#16161b;border:1px solid #262630;border-radius:7px;padding:10px;cursor:pointer;transition:.13s}
+.ftile:hover{border-color:#3f3f4b}
+.ftile .t{font-size:12.5px;font-weight:600;display:flex;gap:6px;align-items:center}
+.ftile .m{font-size:10.5px;color:var(--mut2);margin-top:6px;line-height:1.5}
+.ftile .strip{display:flex;gap:4px;margin-top:8px}
+.ftile .strip img{width:34px;height:34px;object-fit:cover;border-radius:4px;background:#0a0a0e}
+
+.pager{display:flex;align-items:center;gap:8px;padding:8px 14px;border-top:1px solid var(--line);background:#141418;font-size:11.5px;flex-shrink:0;flex-wrap:wrap}
+.pager .sp{flex:1}
+
+/* ---------- activity ---------- */
+.act{background:#16161a;border-top:1px solid var(--line);flex-shrink:0}
+.acthead{height:36px;padding:0 14px;display:flex;align-items:center;gap:10px;cursor:pointer;font-size:11.5px}
+.acthead:hover{background:#1c1c22}
+.acthead .lbl{color:var(--mut)}
+.acthead .cnt{font-weight:600}
+.acthead .q{display:flex;align-items:center;gap:5px;font-size:10.5px;color:var(--mut)}
+.acthead .ar{margin-left:auto;color:var(--mut2);transition:transform .18s}
+.act.exp .acthead .ar{transform:rotate(180deg)}
+.actbody{display:none;padding:8px 14px 12px;max-height:216px;overflow-y:auto;border-top:1px solid #20202a}
+.act.exp .actbody{display:block}
+.task{background:#1a1a20;border:1px solid #262630;border-radius:6px;padding:8px 10px;margin-bottom:6px}
+.task.done{border-color:#2c4434}
+.task.fail{border-color:#4a2f2f}
+.task.que{border-color:#2c3a52;border-style:dashed}
+.thead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.tname{font-size:12px;font-weight:600;flex:1;min-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.twhere{font-size:10.5px;color:var(--mut2)}
+.tbar{height:4px;background:#262630;border-radius:2px;overflow:hidden;margin:6px 0 4px}
+.tbar i{display:block;height:100%;background:linear-gradient(90deg,#3a7fd4,#5da8ff)}
+.tbar i.done{background:var(--ok)}
+.tfoot{display:flex;gap:8px;font-size:10.5px;color:var(--mut2)}
+.tfoot .sp{flex:1}
+
+/* ---------- inspector ---------- */
+.insp{width:326px;background:#131317;border-left:1px solid var(--line);flex-shrink:0;overflow-y:auto;display:flex;flex-direction:column}
+.insp.hidden{display:none}
+.ihead{padding:11px 13px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px}
+.ititle{font-size:11.5px;font-weight:600;text-transform:uppercase;letter-spacing:.4px;color:var(--mut);flex:1}
+.ix{font-size:15px;color:var(--mut);padding:2px 6px;border-radius:4px}
+.ix:hover{background:#22222a;color:var(--txt)}
+.iprev{background:#0a0a0e;display:flex;align-items:center;justify-content:center;padding:8px;min-height:96px}
+.iprev img{max-width:100%;max-height:196px;object-fit:contain;border-radius:4px}
+.isec{padding:11px 13px;border-bottom:1px solid var(--line)}
+.it2{font-size:10px;text-transform:uppercase;color:var(--mut2);letter-spacing:.5px;margin-bottom:7px;font-weight:600;display:flex;gap:6px;align-items:center}
+.row{display:flex;gap:8px;justify-content:space-between;padding:3px 0;font-size:12px}
+.row .l{color:var(--mut);flex-shrink:0}
+.row .v{text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:62%}
+.acts{padding:11px 13px;display:flex;flex-direction:column;gap:6px}
+.acts .btn{width:100%;text-align:left;padding:8px 10px}
+.acts .btn:disabled{text-align:left}
+.reason{font-size:10px;color:var(--mut2);margin:-3px 0 3px 2px;line-height:1.4}
+.raw{background:#0f0f13;border:1px solid var(--line);border-radius:5px;padding:8px;font:11px/1.5 monospace;color:#9ac0e8;white-space:pre-wrap;word-break:break-all;max-height:190px;overflow:auto}
+
+/* ---------- overlays ---------- */
+.ov{position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:150;display:none;align-items:flex-start;justify-content:center;padding:5vh 16px}
+.ov.vis{display:flex}
+.dlg{background:#17171c;border:1px solid #33333d;border-radius:10px;width:min(720px,100%);max-height:84vh;overflow:auto;box-shadow:0 24px 70px rgba(0,0,0,.6)}
+.dlg.sm{width:min(470px,100%)}
+.dhead{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
+.dhead h3{font-size:15px;flex:1}
+.dhead .x{font-size:16px;color:var(--mut)} .dhead .x:hover{color:var(--txt)}
+.dbody{padding:16px 18px;font-size:12.5px;line-height:1.55}
+.dbody p{margin-bottom:10px}
+.dfoot{padding:12px 18px;border-top:1px solid var(--line);display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
+.steps{display:flex;gap:6px;margin-bottom:14px;flex-wrap:wrap}
+.step{display:flex;align-items:center;gap:6px;font-size:11.5px;padding:5px 9px;border-radius:6px;border:1px solid var(--line2);background:#1c1c22;color:var(--mut);cursor:pointer}
+.step.on{border-color:#4a6a9a;background:#233049;color:#dfeaff}
+.step.dn{color:var(--ok);border-color:#2c4434}
+.field{margin-bottom:12px}
+.field label{display:block;font-size:11.5px;color:var(--mut);margin-bottom:5px}
+.field input[type=text]{width:100%;background:#1c1c22;border:1px solid var(--line2);border-radius:6px;padding:8px 10px;color:var(--txt);outline:none}
+.field input[type=text]:focus{border-color:var(--acc)}
+.field .hint{margin-top:4px}
+.opt{display:flex;gap:8px;align-items:flex-start;padding:9px 10px;border:1px solid var(--line2);border-radius:7px;margin-bottom:7px;cursor:pointer;background:#1a1a20}
+.opt:hover{border-color:#454551}
+.opt.on{border-color:#4a6a9a;background:#233049}
+.opt .tt{font-size:12.5px;font-weight:600;margin-bottom:2px}
+.opt .dd{font-size:11px;color:var(--mut);line-height:1.45}
+.callout{background:#1b2230;border:1px solid #2b3a52;border-radius:7px;padding:10px 12px;font-size:11.5px;line-height:1.5;margin:10px 0}
+.callout.warn{background:#241f14;border-color:#4a3d24}
+.callout.q{background:#1f1a26;border-color:#3d2f4a}
+.plist{display:flex;flex-direction:column;gap:6px;margin:8px 0}
+.pitem{display:flex;gap:8px;align-items:center;background:#1a1a20;border:1px solid var(--line);border-radius:6px;padding:7px 9px;font-size:11.5px}
+.pitem .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.menu{position:absolute;background:#1b1b21;border:1px solid #33333d;border-radius:8px;padding:5px;min-width:236px;box-shadow:0 12px 34px rgba(0,0,0,.55);z-index:220}
+.menu .mi{padding:7px 10px;border-radius:5px;font-size:12px;display:flex;gap:8px;align-items:center;cursor:pointer}
+.menu .mi:hover{background:#25334e}
+.menu .mi:disabled{opacity:.45;cursor:not-allowed}
+.menu .mi .sub{font-size:10px;color:var(--mut2);display:block;margin-top:2px}
+.menu hr{border:none;border-top:1px solid #262630;margin:4px 2px}
+.menu .hd{font-size:9.5px;text-transform:uppercase;color:var(--mut2);padding:6px 10px 3px;letter-spacing:.5px}
+
+/* viewer */
+.viewer{position:fixed;inset:0;background:rgba(0,0,0,.96);z-index:200;display:none;flex-direction:column}
+.viewer.vis{display:flex}
+.vtop{display:flex;align-items:center;gap:10px;padding:10px 14px;color:#c8c8d2;font-size:12px}
+.vtop .sp{flex:1}
+.vbody{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative;padding:0 60px}
+.vbody img{max-width:100%;max-height:100%;object-fit:contain}
+.vnote{position:absolute;bottom:8px;left:50%;transform:translateX(-50%);font-size:11px;color:var(--mut);background:rgba(20,20,26,.85);padding:6px 12px;border-radius:6px;border:1px solid var(--line2)}
+.vnav{position:absolute;top:50%;transform:translateY(-50%);width:42px;height:42px;border-radius:50%;background:rgba(255,255,255,.08);font-size:20px;color:#fff}
+.vnav:hover{background:rgba(255,255,255,.18)}
+.vnav.l{left:8px} .vnav.r{right:8px}
+.vmeta{padding:10px 14px 14px;display:flex;gap:18px;flex-wrap:wrap;font-size:11.5px;color:var(--mut);border-top:1px solid #20202a}
+.vmeta b{color:var(--txt)}
+
+/* command palette */
+.cmd{position:fixed;top:12%;left:50%;transform:translateX(-50%);width:600px;max-width:92vw;background:#1b1b21;border:1px solid #33333d;border-radius:10px;box-shadow:0 24px 66px rgba(0,0,0,.6);z-index:240;display:none;overflow:hidden}
+.cmd.vis{display:block}
+.cmd input{width:100%;padding:14px 16px;background:transparent;border:none;border-bottom:1px solid #262630;outline:none;color:var(--txt);font-size:15px}
+.cmdlist{max-height:340px;overflow-y:auto;padding:4px}
+.cm{padding:8px 14px;border-radius:5px;cursor:pointer;display:flex;align-items:center;gap:10px;font-size:12.5px}
+.cm:hover,.cm.on{background:#25334e}
+.cm .h{margin-left:auto;font-size:10.5px;color:var(--mut2)}
+.cm .grp{font-size:9.5px;color:var(--mut2);text-transform:uppercase;letter-spacing:.5px;padding:6px 14px 2px}
+
+/* toasts */
+#toasts{position:fixed;bottom:52px;left:50%;transform:translateX(-50%);z-index:320;display:flex;flex-direction:column;gap:6px;align-items:center;pointer-events:none}
+.toast{background:#202028;border:1px solid #3a3a46;padding:9px 14px;border-radius:7px;font-size:12px;opacity:0;transition:opacity .2s;max-width:min(560px,92vw);pointer-events:auto;box-shadow:0 10px 28px rgba(0,0,0,.5);display:flex;gap:10px;align-items:center}
+.toast.vis{opacity:1}
+.toast.ok{border-color:#2c4434;background:#16231c;color:#c7ecd4}
+.toast.err{border-color:#4a2f2f;background:#241616;color:#ffd2d2}
+.toast .go{color:var(--acc);font-size:11.5px;text-decoration:underline}
+
+/* responsive */
+@media(max-width:1240px){ .insp{position:fixed;right:0;top:54px;bottom:0;z-index:60;box-shadow:-14px 0 40px rgba(0,0,0,.55);border-left:1px solid #33333d} }
+@media(max-width:1080px){ .nav{width:232px} .searchbox{max-width:330px} .caps{display:none} }
+@media(max-width:860px){
+  .nav{position:fixed;left:0;top:54px;bottom:0;z-index:70;width:264px;transform:translateX(-100%);transition:transform .18s;box-shadow:14px 0 40px rgba(0,0,0,.55)}
+  .nav.open{transform:none}
+  .nav.collapsed{width:264px}
+  .navtoggle{display:inline-block}
+  .brand .vtag{display:none}
+  .grid{grid-template-columns:repeat(auto-fill,minmax(132px,1fr))}
+}
+@media(max-width:640px){
+  .searchbox{min-width:110px}
+  .top{gap:6px;padding:0 8px}
+  .libchip{min-width:118px;padding:5px 7px}
+  .ctxtools{width:100%}
+}
+</style>
+</head>
+<body>
+
+<!-- ================= ВЕРХНЯЯ ПАНЕЛЬ ================= -->
+<header class="top">
+  <button class="btn icon navtoggle" id="navToggle" title="Показать навигатор">☰</button>
+  <div class="brand">ImageVault <span class="vtag">V2 · прототип</span></div>
+
+  <div class="libchip" id="libChip" title="Сменить библиотеку">
+    <span class="dot online" id="libDot"></span>
+    <span class="nm" id="libName">—</span>
+    <span class="cr">▾</span>
+  </div>
+
+  <div class="searchbox">
+    <div class="modes" id="searchModes">
+      <button data-mode="text" class="on">Текст</button>
+      <button data-mode="semantic">Похожие по описанию</button>
+      <button data-mode="sample">По образцу</button>
+    </div>
+    <div class="srow">
+      <input id="qInput" placeholder="Опишите, что искать">
+      <button class="btn sm ghost" id="qClear" title="Очистить">✕</button>
+      <button class="btn sm pri" id="qGo" data-demo>Найти</button>
+    </div>
+    <div class="shint" id="qHint"></div>
+  </div>
+
+  <div class="caps" id="capChips"></div>
+
+  <div class="topright">
+    <div class="smp">
+      <div class="smpchip hidden" id="smpChip">
+        <img id="smpThumb" alt=""><span class="meta"><span class="t" id="smpName"></span><span class="src" id="smpSrc"></span></span>
+        <span class="x" id="smpClear" title="Убрать образец">✕</span>
+      </div>
+      <button class="smpbtn" id="smpBtn" title="Назначить образец поиска">Образец</button>
+    </div>
+    <button class="btn icon" id="btnCmd" title="Команды (Ctrl+K)">⌘K</button>
+    <button class="btn ghost sm" id="btnAbout" title="О прототипе и открытый вопросы">О прототипе</button>
+  </div>
+</header>
+
+<div class="main">
+
+  <!-- ================= НАВИГАТОР ================= -->
+  <aside class="nav" id="nav">
+    <div class="navhead">
+      <span>Навигатор</span>
+      <button class="collapse" id="navCollapse" title="Свернуть">◀</button>
+    </div>
+    <div class="navbody">
+      <div class="seclabel">
+        <span id="navLibLabel">Библиотека</span>
+        <button class="act" id="navAddDisk" data-demo>Добавить диск…</button>
+      </div>
+      <div id="navTree"></div>
+
+      <div class="seclabel" style="margin-top:10px">
+        <span>Подключение папок</span>
+        <button class="act" id="navWizard" data-demo>Открыть</button>
+      </div>
+      <div id="navSteps"></div>
+
+      <div class="seclabel" style="margin-top:10px"><span>Другие библиотеки</span></div>
+      <div id="navLibs"></div>
+    </div>
+  </aside>
+
+  <!-- ================= ЦЕНТР ================= -->
+  <main class="center">
+    <div class="ctxbar">
+      <div class="crumb" id="crumb"></div>
+      <div class="ctxtools">
+        <div class="seg" id="modeSeg" title="Что показывать в рабочей области">
+          <button data-m="images" class="on">Изображения</button>
+          <button data-m="folders">Только папки</button>
+        </div>
+        <select class="mini" id="fStatus" title="Показывать только изображения с таким состоянием">
+          <option value="">Все состояния</option>
+          <option value="ok">Обычные</option>
+          <option value="corrupt">Повреждённые</option>
+          <option value="missing">Не найденные</option>
+        </select>
+        <select class="mini" id="fSort" title="По какому признаку упорядочить">
+          <option value="name">По имени</option>
+          <option value="photo">По съёмке (EXIF)</option>
+          <option value="scanned">По дате добавления в каталог</option>
+          <option value="size">По размеру</option>
+        </select>
+        <button class="btn sm" id="fDir" title="Направление упорядочивания">↓</button>
+      </div>
+    </div>
+
+    <div id="noticeBar"></div>
+
+    <div class="selbar hidden" id="selBar">
+      <span>Выделено: <span class="n" id="selCount">0</span></span>
+      <span class="hint" id="selElig"></span>
+      <span class="sp"></span>
+      <button class="btn sm" id="selPage" data-demo>Выделить страницу</button>
+      <button class="btn sm" id="selClear" data-demo>Снять выделение</button>
+      <button class="btn sm pri" id="selOcr" data-demo>Распознать текст</button>
+      <button class="btn sm pri" id="selVec" data-demo>Подготовить поиск по сходству</button>
+    </div>
+
+    <div class="gwrap" id="gwrap">
+      <div class="grid" id="grid"></div>
+      <div class="folders hidden" id="folders"></div>
+    </div>
+
+    <div class="pager">
+      <button class="btn sm" id="pgPrev">← Назад</button>
+      <span id="pgInfo">—</span>
+      <button class="btn sm" id="pgNext">Вперёд →</button>
+      <span class="sp"></span>
+      <span class="hint" id="pgSize">На экране 24 изображения · размер страницы требует подтверждения (в приложении 60)</span>
+      <button class="btn sm ghost" id="pgExport" disabled title="Формат и назначение выгрузки обсуждаются">Скачать результаты (JSON)</button>
+    </div>
+
+    <!-- Фоновые задания -->
+    <section class="act" id="act">
+      <div class="acthead" id="actHead">
+        <span class="lbl">Фоновые задания</span>
+        <span class="cnt" id="actCount">—</span>
+        <span class="q" id="queueState"></span>
+        <span class="ar">▾</span>
+      </div>
+      <div class="actbody">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+          <button class="btn sm" id="qToggle" data-demo>Приостановить очередь</button>
+          <span class="hint">Пауза действует сразу на все задания во всех библиотеках — это не пауза отдельного задания.</span>
+          <span class="sp" style="flex:1"></span>
+          <button class="btn sm ghost" id="actClear" data-demo>Скрыть завершённые</button>
+        </div>
+        <div id="taskList"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ================= ПРАВАЯ ПАНЕЛЬ ================= -->
+  <aside class="insp hidden" id="insp"></aside>
+</div>
+
+<!-- ================= ПРОСМОТРЕЩИК ================= -->
+<div class="viewer" id="viewer">
+  <div class="vtop">
+    <span id="vCounter">— / —</span>
+    <span class="sp"></span>
+    <button class="btn sm ghost" id="vSample" data-demo>Назначить образцом</button>
+    <button class="btn sm ghost" id="vSimilar" data-demo>Найти похожие</button>
+    <button class="btn sm ghost" id="vFolder" data-demo>Открыть папку в каталоге</button>
+    <button class="btn sm" id="vClose">Закрыть (Esc)</button>
+  </div>
+  <div class="vbody">
+    <button class="vnav l" id="vPrev">‹</button>
+    <img id="vImg" alt="">
+    <div class="vnote hidden" id="vNote"></div>
+    <button class="vnav r" id="vNext">›</button>
+  </div>
+  <div class="vmeta" id="vMeta"></div>
+</div>
+
+<!-- ================= ДИАЛОГИ ================= -->
+<div class="ov" id="ovWizard"><div class="dlg">
+  <div class="dhead"><h3>Подключение папок к библиотеке</h3><button class="x" data-close>✕</button></div>
+  <div class="steps" id="wizSteps"></div>
+  <div class="dbody" id="wizBody"></div>
+  <div class="dfoot"><button class="btn ghost" data-close>Закрыть</button><button class="btn pri" id="wizNext" data-demo>Далее</button></div>
+</div></div>
+
+<div class="ov" id="ovCreate"><div class="dlg sm">
+  <div class="dhead"><h3>Новая библиотека</h3><button class="x" data-close>✕</button></div>
+  <div class="dbody">
+    <div class="field"><label>Название</label><input type="text" id="newLibName" placeholder="Например: Архив 2026"></div>
+    <div class="field"><label>Где хранить каталог (служебная папка ImageVault)</label><input type="text" id="newLibDir" placeholder="D:\ImageVaultData\arhiv-2026"><div class="hint">Оригинальные фотографии остаются там, где лежат. В этой папке будет только база миниатюр и индексов.</div></div>
+    <div class="callout">После создания приложение переключится на новую библиотеку. Это единый сценарий создания — в текущем интерфейсе таких диалога два, и они различаются подписями полей.</div>
+  </div>
+  <div class="dfoot"><button class="btn ghost" data-close>Отмена</button><button class="btn pri" id="createLib" data-demo>Создать и перейти</button></div>
+</div></div>
+
+<div class="ov" id="ovLibs"><div class="dlg sm">
+  <div class="dhead"><h3>Библиотеки</h3><button class="x" data-close>✕</button></div>
+  <div class="dbody" id="libsBody"></div>
+  <div class="dfoot">
+    <button class="btn ghost" id="libsManage" data-demo>Открыть окно управления библиотеками</button>
+    <button class="btn ghost" id="libsStop" disabled title="Остановка службы не реализована в интерфейсе — требует продуктового решения">Остановить службу</button>
+    <button class="btn pri" data-close>Готово</button>
+  </div>
+</div></div>
+
+<div class="ov" id="ovAbout"><div class="dlg">
+  <div class="dhead"><h3>О прототипе V2</h3><button class="x" data-close>✕</button></div>
+  <div class="dbody" id="aboutBody"></div>
+  <div class="dfoot"><button class="btn ghost" id="tglDemo" data-demo>Показать метки «демо»</button><button class="btn pri" data-close>Закрыть</button></div>
+</div></div>
+
+<div class="ov" id="ovConfirm"><div class="dlg sm">
+  <div class="dhead"><h3 id="cfTitle">Подтверждение</h3></div>
+  <div class="dbody" id="cfBody"></div>
+  <div class="dfoot"><button class="btn ghost" data-close>Отмена</button><button class="btn pri" id="cfOk">Продолжить</button></div>
+</div></div>
+
+<div class="cmd" id="cmd">
+  <input id="cmdInput" placeholder="Что нужно сделать?">
+  <div class="cmdlist" id="cmdList"></div>
+</div>
+
+<div id="toasts"></div>
+
+<script>
+'use strict';
+/* =========================================================
+   Демо-данные. Всё вымышлено, backend не используется.
+   ========================================================= */
+function rnd(seed){let t=seed+0x6d2b79f5;return function(){t=Math.imul(t^t>>>15,t|1);t^=t+Math.imul(t^t>>>7,t|61);return ((t^t>>>14)>>>0)/4294967296}}
+const CAMS=['Canon EOS R5','Sony A7 III','Nikon Z6','Fujifilm X-T4','Leica Q2','iPhone 15 Pro','Samsung S23'];
+const FOLDERS={
+  '2024/Март':{n:26,seed:11,base:['sunset_beach','forest_path','mountain_ridge','city_night','flower_macro','street_photo','portrait_anna','coffee_table','autumn_leaves','sea_view']},
+  '2024/Апрель':{n:18,seed:21,base:['spring_garden','rainy_street','blooming_apple','morning_fog','park_bench']},
+  '2024/Май':{n:14,seed:31,base:['may_flowers','river_bank','field_sunrise','kite_day']},
+  '2023/Январь':{n:16,seed:41,base:['snow_forest','winter_cabin','ice_river','frost_morning']},
+  '2023/Февраль':{n:12,seed:51,base:['frost_window','snowy_park','ski_day']},
+  'Семейные/Свадьбы':{n:22,seed:61,base:['wedding_couple','wedding_rings','wedding_dance','wedding_cake']},
+  'Семейные/Дети':{n:20,seed:71,base:['kids_park','kids_draw','kids_bath','first_steps']},
+  'Дизайн/Макеты':{n:15,seed:81,base:['ui_mockup_v2','landing_page','mobile_flow','dashboard_card']},
+  'Дизайн/Логотипы':{n:9,seed:91,base:['logo_draft_final','logo_dark','logo_mark']},
+  'Дизайн/Баннеры':{n:11,seed:101,base:['promo_winter','promo_spring','sale_banner']},
+  'Дизайн/Скриншоты':{n:24,seed:111,base:['screen_dashboard','screen_settings','screen_chat','screen_invoice']},
+  '2025/Путешествия':{n:28,seed:121,base:['bali_temple','bali_rice_fields','sea_cliff','old_town','night_market','boat_day']},
+  '2025/День рождения':{n:17,seed:131,base:['bd_table','bd_candles','bd_guests']}
+};
+let IMG_ID=1000;
+const IMAGES={};
+Object.keys(FOLDERS).forEach(f=>{
+  const meta=FOLDERS[f],R=rnd(meta.seed),arr=[];
+  for(let i=0;i<meta.n;i++){
+    const b=meta.base[i%meta.base.length];
+    const w=2400+Math.round(R()*2600),h=Math.round(w*(R()<.25?0.667:R()<.5?0.75:1));
+    let status='ok';const roll=R();if(roll>0.93)status='missing';else if(roll>0.87)status='corrupt';
+    arr.push({
+      id:++IMG_ID,
+      folder:f,
+      name:b+(i>=meta.base.length?'_'+(Math.floor(i/meta.base.length)+1):'')+'.jpg',
+      path:(f.startsWith('Дизайн')?'C:\\Проекты\\':'D:\\Фотоархив\\')+f.replace(/\//g,'\\'),
+      sizeMb:+(0.8+R()*7.4).toFixed(1),
+      dim:w+'×'+h,
+      camera:CAMS[Math.floor(R()*CAMS.length)],
+      photo:(2022+Math.floor(R()*4))+'-'+String(1+Math.floor(R()*12)).padStart(2,'0')+'-'+String(1+Math.floor(R()*28)).padStart(2,'0')+' '+String(Math.floor(R()*14)+7).padStart(2,'0')+':'+String(Math.floor(R()*60)).padStart(2,'0'),
+      scanned:(2025)+'-'+String(1+Math.floor(R()*11)).padStart(2,'0')+'-'+String(1+Math.floor(R()*28)).padStart(2,'0'),
+      status,
+      iso:[100,200,400,800,1600][Math.floor(R()*5)],
+      ocr:['ЧЕК 14 200 Р','RENAULT LOGAN 2019','INV-2024-118','отпуск 2025 бали',''][Math.floor(R()*5)]
+    });
+  }
+  IMAGES[f]=arr;
+});
+
+const LIBS={
+  arch:{name:'Архив',status:'online',disks:[
+    {id:'d1',name:'D:\\ Фотоархив',status:'online',roots:[
+      {id:'r1',path:'2024',children:['Март','Апрель','Май']},
+      {id:'r2',path:'2023',children:['Январь','Февраль']},
+      {id:'r3',path:'Семейные',children:['Свадьбы','Дети']}
+    ],scan:{'Март':'running:45','Апрель':'done','Май':'done','Январь':'done','Февраль':'done','Свадьбы':'done','Дети':'idle'}},
+    {id:'d2',name:'E:\\ Фото_Бэкап',status:'offline',roots:[{id:'r7',path:'Бэкап 2021',children:[]}],scan:{}},
+    {id:'d3',name:'C:\\ (системный диск)',status:'blocked',roots:[],scan:{}}
+  ]},
+  work:{name:'Работа',status:'online',disks:[
+    {id:'d4',name:'C:\\ Проекты',status:'online',roots:[
+      {id:'r4',path:'Дизайн',children:['Макеты','Логотипы','Баннеры']},
+      {id:'r5',path:'Скриншоты',children:[]}
+    ],scan:{'Макеты':'done','Логотипы':'done','Баннеры':'idle','Скриншоты':'done'}}
+  ]},
+  pers:{name:'Личное',status:'online',disks:[
+    {id:'d5',name:'D:\\ Личное',status:'online',roots:[{id:'r6',path:'2025',children:['Путешествия','День рождения']}],scan:{'Путешествия':'done','День рождения':'idle'}}
+  ]},
+  old:{name:'Архив 2019 (диск не найден)',status:'offline',disks:[]}
+};
+/* полные пути листовых папок: "root/child" -> ключ IMAGES */
+function leafKey(rootPath,child){return rootPath+'/'+child}
+
+const CAPS={ocr:{state:'notconfigured',note:'Не найден распознаватель текста на компьютере, где работает ImageVault'},
+            vec:{state:'ready',note:'Поиск по сходству работает'}};
+let TASKS=[
+  {id:1,kind:'scan',label:'Сканирование папки «2024 / Март»',lib:'arch',status:'running',progress:45,detail:'1 234 из 2 743 файлов'},
+  {id:2,kind:'thumb',label:'Создание миниатюр · «2024 / Март»',lib:'arch',status:'pending',progress:0,detail:'ожидает освобождения очереди'},
+  {id:3,kind:'vec',label:'Подготовка поиска по сходству · 50 изображений',lib:'work',status:'running',progress:80,detail:'40 из 50'},
+  {id:4,kind:'ocr',label:'Распознавание текста · «Свадьбы»',lib:'arch',status:'failed',progress:30,detail:'Не найден распознаватель текста (Tesseract)'}
+];
+
+/* ========================================================= СОСТОЯНИЕ ========================================================= */
+const state={
+  lib:'arch', perLib:{}, disk:null, root:null, folder:null,
+  mode:'images', status:'', sort:'name', dir:-1, page:1,
+  sel:new Set(), selBackup:null,
+  inspImg:null, inspMore:false,
+  sample:null, armed:false,
+  search:null, q:'', qMode:'text',
+  tasksOpen:false, queuePaused:false,
+  navCollapsed:false,
+  wiz:{open:false,step:0,path:'',whole:false,pick:'manual'},
+  viewer:{items:[],i:0}
+};
+const PAGE=24;
+
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+const lib=()=>LIBS[state.lib];
+const disk=()=>lib().disks.find(d=>d.id===state.disk)||null;
+const root=()=>disk()?disk().roots.find(r=>r.id===state.root):null;
+const ST_RU={ok:'Обычное',corrupt:'Повреждено',missing:'Не найдено'};
+function thumb(id){return 'https://picsum.photos/seed/ivx'+id+'/240/240'}
+function big(id){return 'https://picsum.photos/seed/ivx'+id+'/1280/960'}
+
+/* ---------- обратная связь ---------- */
+function toast(msg,kind,action){
+  const d=document.createElement('div');d.className='toast '+(kind||'');
+  d.innerHTML='<span>'+esc(msg)+'</span>'+(action?'<span class="go">'+esc(action.label)+'</span>':'');
+  if(action)d.querySelector('.go').onclick=()=>{action.fn();d.classList.remove('vis')};
+  $('#toasts').appendChild(d);
+  requestAnimationFrame(()=>d.classList.add('vis'));
+  setTimeout(()=>{d.classList.remove('vis');setTimeout(()=>d.remove(),300)},kind==='err'?5200:3200);
+}
+let noticeQueue=[];
+function notice(text,sub,kind,action){noticeQueue.push({text,sub,kind,action});renderNotices()}
+function renderNotices(){
+  $('#noticeBar').innerHTML=noticeQueue.map((n,i)=>
+    '<div class="notice '+(n.kind||'')+'"><span class="ic">'+(n.kind==='err'?'⚠':n.kind==='warn'?'!':'ℹ')+'</span>'+
+    '<div class="tx">'+esc(n.text)+(n.sub?'<div class="sub">'+esc(n.sub)+'</div>':'')+'</div>'+
+    (n.action?'<button class="btn sm" data-act="'+i+'">'+esc(n.action.label)+'</button>':'')+
+    '<button class="x" data-x="'+i+'">✕</button></div>').join('');
+  $('#noticeBar').querySelectorAll('[data-x]').forEach(b=>b.onclick=()=>{noticeQueue.splice(+b.dataset.x,1);renderNotices()});
+  $('#noticeBar').querySelectorAll('[data-act]').forEach(b=>b.onclick=()=>{const i=+b.dataset.act;const a=noticeQueue[i];if(a&&a.action){a.action.fn()}noticeQueue.splice(i,1);renderNotices()});
+}
+function confirmDlg(title,body,okLabel,fn){
+  $('#cfTitle').textContent=title;$('#cfBody').innerHTML=body;
+  $('#cfOk').textContent=okLabel||'Продолжить';
+  $('#ovConfirm').classList.add('vis');
+  $('#cfOk').onclick=()=>{$('#ovConfirm').classList.remove('vis');fn()};
+}
+$$('.ov').forEach(ov=>{
+  ov.addEventListener('click',e=>{if(e.target===ov||e.target.matches('[data-close]'))ov.classList.remove('vis')});
+});
+
+/* ========================================================= ВЕРХНЯЯ ПАНЕЛЬ ========================================================= */
+function renderLibChip(){
+  const L=lib();
+  $('#libName').textContent=L.name;
+  $('#libDot').className='dot '+(L.status==='online'?'online':'offline');
+}
+function renderCaps(){
+  const map={ocr:'Распознавание текста',vec:'Поиск по сходству'};
+  const label={ready:'доступно',notconfigured:'не настроено',busy:'выполняется',error:'ошибка',needaction:'нужно действие'};
+  $('#capChips').innerHTML=Object.keys(CAPS).map(k=>{
+    const c=CAPS[k];
+    const cls=c.state==='ready'?'ok':c.state==='notconfigured'?'warn':c.state==='busy'?'busy':'err';
+    return '<span class="capchip '+cls+'" data-cap="'+k+'" title="Открыть пояснение"><span class="dot '+(c.state==='ready'?'online':c.state==='notconfigured'?'blocked':'offline')+'"></span>'+map[k]+': '+label[c.state]+'</span>';
+  }).join('');
+  $('#capChips').querySelectorAll('[data-cap]').forEach(el=>el.onclick=e=>capMenu(el.dataset.cap,el));
+}
+function capMenu(k,el){
+  closeMenus();
+  const map={ocr:'Распознавание текста (OCR)',vec:'Поиск по сходству'};
+  const m=document.createElement('div');m.className='menu';m.style.left='auto';m.style.right='12px';m.style.top='58px';
+  const label={ready:'Доступно — можно запускать',notconfigured:'Не настроено — запускать нельзя',busy:'Выполняется сейчас',error:'Ошибка — нужна вашего действия',needaction:'Нужно ваше действие'};
+  const c=CAPS[k];
+  m.innerHTML='<div class="hd">'+map[k]+'</div>'+
+    '<div style="padding:6px 10px;font-size:11.5px;line-height:1.5;color:#c2c2cc">'+esc(c.note)+'</div>'+
+    '<div style="padding:0 10px 6px;font-size:10.5px;color:#8a8a94">Возможные состояния: '+Object.values(label).join(' · ')+'</div><hr>'+
+    (k==='ocr'?'<button class="mi" data-demo>Указать расположение распознавателя…<span class="sub">Настройки → Распознавание текста</span></button>':
+      '<button class="mi" data-demo>Открыть настройки поиска по сходству…<span class="sub">Только на этом компьютере</span></button>');
+  document.body.appendChild(m);
+  m.querySelectorAll('.mi').forEach(b=>b.onclick=()=>{closeMenus();toast('Настройки '+map[k].toLowerCase()+' — демонстрация','')});
+}
+function capGate(k){
+  if(CAPS[k].state==='ready')return {ok:true};
+  if(CAPS[k].state==='busy')return {ok:false,reason:'Сейчас выполняется другая задача этого типа'};
+  if(CAPS[k].state==='notconfigured')return {ok:false,reason:'Механизм не настроен на компьютере, где работает ImageVault'};
+  return {ok:false,reason:'Ошибка: '+CAPS[k].note};
+}
+
+/* ========================================================= НАВИГАТОР ========================================================= */
+function renderNav(){
+  $('#navLibLabel').textContent='Библиотека: '+lib().name;
+  let html='';
+  const L=lib();
+  if(L.status!=='online'){
+    html+='<div class="ti off"><span class="dot offline"></span><span class="nm">Диск этой библиотеки не найден</span></div>'+
+      '<div class="hint" style="padding:6px 8px">Оригиналы на съёмном диске. Подключите диск и нажмите «Обновить связь с диском».</div>'+
+      '<div style="padding:6px 8px"><button class="btn sm" data-demo>Обновить связь с диском</button></div>';
+  }
+  L.disks.forEach(d=>{
+    const active=state.disk===d.id&&!state.root;
+    html+='<div class="ti '+(d.status==='online'?'':'off')+' '+(active?'on':'')+'" data-act="disk" data-id="'+d.id+'">'+
+      '<span class="car">'+(d.roots.length?'▸':'')+'</span>'+
+      '<span class="dot '+d.status+'"></span>'+
+      '<span style="width:14px;text-align:center">'+(d.status==='blocked'?'🔒':'💾')+'</span>'+
+      '<span class="nm">'+esc(d.name)+'</span>'+
+      '<span class="mic"><button class="btn sm ghost" data-manage="'+d.id+'" title="Управление диском">⋯</button></span></div>';
+    if(d.roots.length&&(state.disk===d.id)){
+      html+='<div class="kids">';
+      d.roots.forEach(r=>{
+        const ract=state.root===r.id&&!state.folder;
+        html+='<div class="ti '+(ract?'on':'')+'" data-act="root" data-id="'+r.id+'">'+
+          '<span class="car">'+(r.children.length?'▸':'')+'</span><span style="width:14px;text-align:center">📁</span>'+
+          '<span class="nm">'+esc(r.path)+'</span></div>';
+        if(r.children.length&&state.root===r.id){
+          html+='<div class="kids">';
+          r.children.forEach(ch=>{
+            const key=leafKey(r.path,ch), st=(d.scan||{})[ch]||'idle';
+            const fact=state.folder===key;
+            html+='<div class="ti '+(fact?'on':'')+'" data-act="folder" data-id="'+esc(key)+'">'+
+              '<span style="width:10px"></span><span style="width:14px;text-align:center">🖼</span>'+
+              '<span class="nm">'+esc(ch)+'</span>'+
+              '<span class="tag '+(st.startsWith('running')?'info':st==='done'?'ok':'')+'">'+(st.startsWith('running')?'скан '+st.split(':')[1]+'%':st==='done'?'в каталоге':'не сканировано')+'</span></div>';
+          });
+          html+='</div>';
+        }
+      });
+      html+='</div>';
+    }
+  });
+  $('#navTree').innerHTML=html||'<div class="hint" style="padding:8px">В этой библиотеке пока нет подключённых дисков.</div>';
+  $('#navTree').querySelectorAll('[data-act]').forEach(el=>el.onclick=e=>{
+    if(e.target.closest('[data-manage]'))return;
+    navPick(el.dataset.act,el.dataset.id);
+  });
+  $('#navTree').querySelectorAll('[data-manage]').forEach(b=>b.onclick=e=>{e.stopPropagation();diskMenu(b.dataset.manage,b)});
+
+  /* шаги подключения */
+  const d=disk();
+  const steps=[
+    {t:'Диск',done:!!d&&d.status!=='blocked',now:!d,st:d?d.name:'не выбран'},
+    {t:'Папки',done:!!d&&d.roots.length>0,now:!!d&&!d.roots.length,st:d?(d.roots.length+' папк'+(d.roots.length===1?'а':'и')+' в каталоге'):'—'},
+    {t:'Сканирование',done:d&&Object.values(d.scan||{}).some(v=>v==='done'),now:!!d&&d.roots.length>0&&!Object.values(d.scan||{}).some(v=>v==='done'),st:d&&Object.keys(d.scan||{}).length?'часть папок обработана':'не запускалось'}
+  ];
+  $('#navSteps').innerHTML=steps.map((s,i)=>'<div class="stepline" data-step="'+i+'"><span class="dot '+(s.done?'online':s.now?'blocked':'offline')+'"></span><b>'+s.t+'</b><span class="st '+(s.done?'done':s.now?'now':'')+'">'+esc(s.st)+'</span></div>').join('')+
+    '<div class="hint" style="padding:6px 8px">Порядок действий: сначала диск, затем папки, затем сканирование. Кнопка «Сканировать» не найдёт папки, если они ещё не подключены.</div>';
+  $('#navSteps').querySelectorAll('[data-step]').forEach(el=>el.onclick=()=>openWizard(+el.dataset.step));
+
+  $('#navLibs').innerHTML=Object.keys(LIBS).filter(k=>k!==state.lib).map(k=>{
+    const L2=LIBS[k];
+    return '<div class="ti '+(L2.status==='online'?'':'off')+'" data-lib="'+k+'"><span style="width:10px"></span><span style="width:14px;text-align:center">📚</span><span class="nm">'+esc(L2.name)+'</span></div>';
+  }).join('');
+  $('#navLibs').querySelectorAll('[data-lib]').forEach(el=>el.onclick=()=>switchLib(el.dataset.lib));
+}
+function navPick(kind,id){
+  const d=disk();
+  const oldSel=state.sel.size?new Set(state.sel):null;
+  if(kind==='disk'){
+    const dd=lib().disks.find(x=>x.id===id);
+    if(dd.status==='blocked'){openWizard(0);return}
+    if(dd.status!=='online'){
+      toast('Диск «'+dd.name+'» сейчас не подключён. Каталог показывает записи из него, но открыть файлы нельзя.','err');
+    }
+    state.disk=id;state.root=null;state.folder=null;
+  } else if(kind==='root'){
+    const r=d.roots.find(x=>x.id===id);
+    state.root=id;state.folder=null;
+    state.mode='folders';syncModeSeg();
+  } else {
+    state.folder=id;state.page=1;state.mode='images';syncModeSeg();
+  }
+  state.search=null;state.q='';$('#qInput').value='';
+  dropSelection('вы перешли в другое место галереи',oldSel);
+  renderAll();
+}
+function diskMenu(id,btn){
+  closeMenus();
+  const d=lib().disks.find(x=>x.id===id);
+  const m=document.createElement('div');m.className='menu';
+  const r=btn.getBoundingClientRect();
+  m.style.left=Math.max(8,r.left-160)+'px';m.style.top=(r.bottom+6)+'px';
+  m.innerHTML='<div class="hd">Диск '+esc(d.name)+'</div>'+
+    '<button class="mi" data-a="scanall" '+(d.status!=='online'?'disabled':'')+'>Сканировать все папки<span class="sub">Проверить и обновить содержимое подключённых папок</span></button>'+
+    '<button class="mi" data-a="rebind" '+(d.status==='online'?'disabled':'')+'>Указать новое место диска…<span class="sub">Если диск переставили в другой разъём</span></button>'+
+    '<button class="mi" data-a="folders" '+(d.status==='blocked'?'disabled':'')+'>Подключить ещё папки…</button>'+
+    '<hr><button class="mi" data-a="unreg" style="color:#ff9a9a">Убрать диск из каталога…<span class="sub">Оригинальные файлы останутся на диске</span></button>';
+  document.body.appendChild(m);
+  m.querySelectorAll('.mi').forEach(b=>b.onclick=()=>{
+    closeMenus();const a=b.dataset.a;
+    if(a==='scanall'){startScanAll()}
+    if(a==='rebind'){confirmDlg('Указать новое место диска','Диск был переставлен? Укажите новый корень — каталог сохранит связи с уже найденными фотографиями.','Найти диск',()=>{toast('Место диска обновлено (демонстрация)','ok')})}
+    if(a==='folders'){openWizard(1)}
+    if(a==='unreg'){unregisterDisk(d)}
+  });
+}
+function unregisterDisk(d){
+  const n=lib().disks.reduce((s,x)=>s+x.roots.length,0);
+  confirmDlg('Убрать диск из каталога',
+    '<p>Библиотека «'+esc(lib().name)+'» перестанет видеть диск <b>'+esc(d.name)+'</b> и его папки в каталоге.</p>'+
+    '<p><b>Оригинальные фотографии не удаляются</b> — они останутся на диске. Убираются только записи каталога и миниатюры: примерно <b>'+n*340+'</b> записей.</p>'+
+    '<p class="hint">Семантика удаления регистрации тома обсуждается: неясно, что происходит с миниатюрами и результатами OCR. Здесь показан наиболее безопасный вариант — только записи каталога.</p>',
+    'Убрать диск',()=>{
+      lib().disks=lib().disks.filter(x=>x.id!==d.id);
+      if(state.disk===d.id){state.disk=null;state.root=null;state.folder=null}
+      renderAll();toast('Диск убран из каталога, файлы не тронуты','ok');
+    });
+}
+function startScanAll(){
+  const d=disk();if(!d){toast('Сначала выберите диск в навигаторе','err');return}
+  const todo=d.roots.flatMap(r=>r.children.filter(c=>(d.scan[c]||'idle')!=='done'));
+  if(!todo.length){toast('Все подключённые папки уже в каталоге','ok');return}
+  enqueue('scan','Сканирование папок · «'+d.name+'» ('+todo.length+')',state.lib,'idle');
+  toast('Сканирование поставлено в очередь: папок — '+todo.length,'ok');
+  renderNav();
+}
+function switchLib(id){
+  const L2=LIBS[id];
+  if(L2.status!=='online'){
+    toast('Библиотека «'+L2.name+'» недоступна: диск не найден. Подключите диск и обновите связь.','err');
+    return;
+  }
+  /* сохраняем состояние текущей библиотеки */
+  state.perLib[state.lib]={disk:state.disk,root:state.root,folder:state.folder,mode:state.mode,status:state.status,sort:state.sort,dir:state.dir,page:state.page,q:state.q,qMode:state.qMode,tab:'gallery'};
+  const oldSel=state.sel.size?new Set(state.sel):null;
+  state.lib=id;
+  const s=state.perLib[id];
+  state.disk=s?s.disk:null;state.root=s?s.root:null;state.folder=s?s.folder:null;
+  state.mode=s?s.mode:'images';state.status=s?s.status:'';state.sort=s?s.sort:'name';state.dir=s?s.dir:-1;state.page=1;
+  state.q=s?s.q:'';state.qMode=s?s.qMode:'text';
+  $('#qInput').value=state.q;setMode(state.qMode);syncModeSeg();
+  state.search=null;
+  dropSelection('вы перешли в библиотеку «'+L2.name+'»',oldSel);
+  renderAll();
+  if(s&&(s.folder||s.root)){
+    notice('Вы вернулись в прежнее место: '+(s.folder||'папку '+s.root)+' · сохранённое состояние библиотеки «'+L2.name+'»',
+      'Раньше в интерфейсе возврат был молча и иногда открывалась чужая вкладка.','ok',{label:'Начать заново',fn:()=>{state.disk=null;state.root=null;state.folder=null;renderAll();noticeQueue=[];renderNotices();toast('Начали с выбора диска','ok')}});
+  }
+}
+function dropSelection(reason,backup){
+  if(!backup){state.selBackup=null;updateSelBar();return}
+  state.sel.clear();state.selBackup=backup;updateSelBar();
+  toast('Выделение снято ('+backup.size+' изобр.): '+reason,'',{label:'Вернуть выделение',fn:()=>{state.sel=new Set(backup);state.selBackup=null;updateSelBar();renderGallery();toast('Вернули выделение: '+state.sel.size,'ok')}});
+}
+
+/* ========================================================= ХЛЕБНЫЕ КРОШКИ И КОНТЕКСТ ========================================================= */
+function renderCrumb(){
+  const parts=[lib().name];
+  const d=disk();
+  if(d)parts.push(d.name);
+  const r=root();
+  if(r)parts.push(r.path);
+  if(state.folder)parts.push(state.folder);
+  if(state.search)parts.push('Результаты поиска');
+  $('#crumb').innerHTML=parts.map((p,i)=>(i?'<span class="s">›</span>':'')+'<span class="c '+(i===parts.length-1?'cur':'')+'" data-i="'+i+'">'+esc(p)+'</span>').join('');
+  $('#crumb').querySelectorAll('.c:not(.cur)').forEach(c=>c.onclick=()=>{
+    const i=+c.dataset.i;
+    if(state.search){state.search=null;state.q='';$('#qInput').value='';setMode('text');renderAll();toast('Вернулись к папке','ok');return}
+    if(i<=0){state.disk=null;state.root=null;state.folder=null}
+    else if(i===1){state.root=null;state.folder=null}
+    else if(i===2){state.folder=null;state.mode='folders';syncModeSeg()}
+    renderAll();
+  });
+}
+function syncModeSeg(){$('#modeSeg').querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.m===state.mode))}
+function renderTools(){
+  $('#fStatus').value=state.status;$('#fSort').value=state.sort;
+  $('#fDir').textContent=state.dir<0?'↓':'↑';
+  $('#fDir').title='Направление: '+(state.dir<0?'по убыванию (сначала более новые/крупные)':'по возрастанию');
+}
+$('#modeSeg').onclick=e=>{const b=e.target.closest('button');if(!b)return;state.mode=b.dataset.m;state.page=1;renderCrumb();renderGallery();syncModeSeg()};
+$('#fStatus').onchange=()=>{state.status=$('#fStatus').value;state.page=1;renderGallery()};  /* фильтр применяется сразу, как и сортировка */
+$('#fSort').onchange=()=>{state.sort=$('#fSort').value;state.page=1;renderGallery()};
+$('#fDir').onclick=()=>{state.dir=-state.dir;state.page=1;renderTools();renderGallery()};
+$('#pgPrev').onclick=()=>{if(state.page>1){state.page--;renderGallery();$('#gwrap').scrollTop=0}};
+$('#pgNext').onclick=()=>{state.page++;renderGallery();$('#gwrap').scrollTop=0};
+
+/* ========================================================= ГАЛЕРЕЯ ========================================================= */
+function currentImages(){
+  if(state.search)return state.search.items;
+  if(state.folder)return (IMAGES[state.folder]||[]).map(o=>({...o,voff:disk()?disk().status!=='online':false}));
+  const d=disk();if(!d)return [];
+  const off=d.status!=='online';
+  const rs=root()?[root()]:d.roots;
+  let out=[];
+  rs.forEach(r=>r.children.forEach(ch=>{out=out.concat((IMAGES[leafKey(r.path,ch)]||[]).map(o=>({...o,voff:off})))}));
+  return out;
+}
+function currentFolders(){
+  const d=disk();if(!d)return [];
+  const rs=root()?[root()]:d.roots;
+  return rs.flatMap(r=>r.children.map(ch=>({key:leafKey(r.path,ch),root:r.path,name:ch})));
+}
+function prepList(items){
+  let out=items.filter(i=>!state.status||i.status===state.status);
+  const s=state.sort;
+  out.sort((a,b)=>{
+    let r=0;
+    if(s==='name')r=a.name.localeCompare(b.name,'ru');
+    else if(s==='photo')r=(a.photo||'').localeCompare(b.photo||'');
+    else if(s==='scanned')r=(a.scanned||'').localeCompare(b.scanned||'');
+    else r=a.sizeMb-b.sizeMb;
+    return r*state.dir;
+  });
+  return out;
+}
+function renderGallery(){
+  const grid=$('#grid'),fw=$('#folders');
+  const showFolders=state.mode==='folders'&&!state.search;
+  fw.classList.toggle('hidden',!showFolders);
+  grid.classList.toggle('hidden',showFolders);
+  if(showFolders){renderFolders();return}
+
+  if(!state.search&&!state.folder&&!state.disk){
+    grid.innerHTML='<div class="empty"><div class="big">📂</div><div>Выберите диск и папку слева — или начните подключение папок</div>'+
+      '<div class="go"><button class="btn pri sm" id="emptyWizard" data-demo>Подключить папки к библиотеке</button></div></div>';
+    $('#emptyWizard').onclick=()=>openWizard(0);
+    $('#pgInfo').textContent='место не выбрано';$('#pgSize').classList.add('hidden');$('#pgExport').disabled=true;return;
+  }
+  $('#pgSize').classList.remove('hidden');
+
+  const all=prepList(currentImages());
+  const pages=Math.max(1,Math.ceil(all.length/PAGE));
+  if(state.page>pages)state.page=pages;
+  const slice=all.slice((state.page-1)*PAGE,state.page*PAGE);
+
+  if(!all.length){
+    grid.innerHTML='<div class="empty"><div class="big">🖼</div><div>'+(state.search?'По этому запросу ничего не найдено. Попробуйте другое описание или снимите фильтр состояния.':'В этом месте пока нет изображений. Запустите сканирование папки.')+'</div>'+
+      '<div class="go"><button class="btn sm ghost" id="emptyBack" data-demo>Вернуться к папкам</button></div></div>';
+    $('#emptyBack').onclick=()=>{state.mode='folders';syncModeSeg();renderAll()};
+    $('#pgInfo').textContent='0 изображений';$('#pgExport').disabled=true;return;
+  }
+  const noMatch=state.status&&!slice.length;
+  grid.innerHTML=slice.map(cardHTML).join('')+(noMatch?'<div class="empty">Нет изображений с фильтром «'+esc(ST_RU[state.status]||state.status)+'» на этой странице</div>':'');
+  bindCards(slice);
+  $('#pgInfo').textContent='Страница '+state.page+' из '+pages+' · всего '+all.length+' '+plural(all.length,'изображение','изображения','изображений');
+  $('#pgExport').disabled=false;
+  $('#gwrap').scrollTop=0;
+}
+function plural(n,f1,f2,f5){const a=n%100,b=n%10;if(a>10&&a<20)return f5;if(b===1)return f1;if(b>1&&b<5)return f2;return f5}
+function cardHTML(img){
+  const sel=state.sel.has(img.id);
+  const isSmp=state.sample&&state.sample.imageId===img.id;
+  let badge='';
+  if(img.voff)badge='<span class="badge off">Диск не подключён</span>';
+  else if(img.status!=='ok')badge='<span class="badge '+(img.status==='missing'?'off':'')+'">'+ST_RU[img.status]+'</span>';
+  const score=state.search&&state.search.scores?state.search.scores[img.id]:null;
+  return '<div class="card '+(sel?'sel':'')+' '+(isSmp?'smp':'')+'" data-id="'+img.id+'">'+
+    '<button class="chk" title="Выделить для пакетной операции">'+(sel?'✓':'')+'</button>'+
+    (score!=null?'<span class="badge sc">'+Math.round(score*100)+'% похоже</span>':badge)+
+    '<img class="thumb" src="'+thumb(img.id)+'" alt="" loading="lazy" onerror="this.outerHTML=\'<div class=\\\'thumb ph\\\'>изображение недоступно в демо</div>\'">'+
+    (isSmp?'<span class="smpmark">образец</span>':'')+
+    '<div class="cap"><div class="nm1" title="'+esc(img.name)+'">'+esc(img.name)+'</div>'+
+    '<div class="mt1">'+img.sizeMb+' МБ · '+img.dim+(img.voff?' · нет диска':'')+'</div></div></div>';
+}
+function bindCards(list){
+  $('#grid').querySelectorAll('.card').forEach(card=>{
+    const id=+card.dataset.id, img=list.find(i=>i.id===id);
+    card.onclick=e=>{
+      if(e.target.closest('.chk')){toggleSel(id);return}
+      if(state.armed){assignSample(img);return}
+      if(e.ctrlKey||e.metaKey||e.shiftKey){toggleSel(id);return}
+      openInspector(img);
+    };
+    card.ondblclick=()=>openViewer(list,list.indexOf(img));
+  });
+}
+function renderFolders(){
+  const fs=currentFolders();
+  if(!fs.length){$('#folders').innerHTML='<div class="empty"><div class="big">📁</div><div>К этому месту ещё не подключены папки</div><div class="go"><button class="btn pri sm" data-w="1">Подключить папки…</button></div></div>';
+    $('#folders').querySelector('[data-w]').onclick=()=>openWizard(1);return}
+  $('#folders').innerHTML=fs.map(f=>{
+    const imgs=IMAGES[f.key]||[],d=disk();
+    const st=(d&&d.scan[f.name])||'idle';
+    const strip=imgs.slice(0,4).map(i=>'<img src="'+thumb(i.id)+'" alt="" loading="lazy" onerror="this.remove()">').join('');
+    return '<div class="ftile" data-key="'+esc(f.key)+'"><div class="t"><span>🖼</span><span>'+esc(f.name)+'</span></div>'+
+      '<div class="m">'+imgs.length+' '+plural(imgs.length,'файл','файла','файлов')+' · '+(f.root+'/'+f.name)+'<br>'+
+      (st.startsWith('running')?'выполняется сканирование '+st.split(':')[1]+'%':st==='done'?'каталог обновлён':'ещё не сканировано')+'</div>'+
+      '<div class="strip">'+strip+'</div></div>';
+  }).join('');
+  $('#folders').querySelectorAll('.ftile').forEach(el=>el.onclick=()=>navPick('folder',el.dataset.key));
+}
+
+/* ---------- выделение ---------- */
+function toggleSel(id){
+  if(state.sel.has(id))state.sel.delete(id);else state.sel.add(id);
+  state.selBackup=null;updateSelBar();renderGallery();renderInspector();
+}
+function eligible(){return currentImages().filter(i=>!i.voff&&i.status==='ok')}
+function updateSelBar(){
+  const n=state.sel.size;
+  $('#selBar').classList.toggle('hidden',n===0);
+  if(!n)return;
+  $('#selCount').textContent=n;
+  const el=eligible().filter(i=>state.sel.has(i.id)).length;
+  $('#selElig').textContent='из них готовых к обработке: '+el+(n>el?' (часть недоступна: диск не подключён или файл повреждён)':'');
+  const o=capGate('ocr'),v=capGate('vec');
+  $('#selOcr').disabled=!o.ok||el===0;$('#selVec').disabled=!v.ok||el===0;
+  $('#selOcr').title=o.ok?'Поставить распознавание текста в очередь для выделенных':'Недоступно: '+o.reason;
+  $('#selVec').title=v.ok?'Поставить подготовку поиска по сходству в очередь':'Недоступно: '+v.reason;
+  $('#selOcr').innerHTML='Распознавать текст'+(o.ok?'':' · недоступно');
+  $('#selVec').innerHTML='Подготовить поиск по сходству'+(v.ok?'':' · недоступно');
+}
+$('#selPage').onclick=()=>{prepList(currentImages()).slice((state.page-1)*PAGE,state.page*PAGE).filter(i=>!i.voff&&i.status==='ok').forEach(i=>state.sel.add(i.id));state.selBackup=null;updateSelBar();renderGallery();renderInspector()};
+$('#selClear').onclick=()=>{const b=new Set(state.sel);state.sel.clear();state.selBackup=null;updateSelBar();renderGallery();renderInspector();toast('Выделение снято (кнопка «Снять выделение»)','','Вернуть'.length?{label:'Вернуть выделение',fn:()=>{state.sel=b;updateSelBar();renderGallery();renderInspector()}}:null)};
+$('#selOcr').onclick=()=>{enqueue('ocr','Распознавание текста · '+state.sel.size+' изобр.',state.lib);toast('Распознавание текста поставлено в очередь','ok')};
+$('#selVec').onclick=()=>{enqueue('vec','Подготовка поиска по сходству · '+state.sel.size+' изобр.',state.lib);toast('Поиск по сходству поставлен в очередь','ok')};
+
+/* ========================================================= ПРАВАЯ ПАНЕЛЬ ========================================================= */
+function openInspector(img){state.inspImg=img;state.inspMore=false;renderInspector()}
+function renderInspector(){
+  const p=$('#insp');
+  if(state.sel.size>1){
+    const list=eligible().concat(currentImages().filter(i=>state.sel.has(i.id)&&!i.voff&&i.status==='ok')).filter((v,k,a)=>state.sel.has(v.id)&&a.indexOf(v)===k);
+    const mb=list.reduce((s,i)=>s+i.sizeMb,0);
+    p.innerHTML='<div class="ihead"><span class="ititle">Выделено: '+state.sel.size+'</span><button class="ix" data-close>✕</button></div>'+
+      '<div class="isec"><div class="it2">Что произойдёт</div>'+
+      '<div class="row"><span class="l">Готовых к обработке</span><span class="v">'+list.length+'</span></div>'+
+      '<div class="row"><span class="l">Недоступных</span><span class="v">'+(state.sel.size-list.length)+'</span></div>'+
+      '<div class="row"><span class="l">Общий размер</span><span class="v">'+mb.toFixed(1)+' МБ</span></div>'+
+      '<div class="row"><span class="l">Лимит одной пакетной задачи</span><span class="v">500 изобр.</span></div></div>'+
+      '<div class="acts">'+
+      '<button class="btn pri" id="iOcr" data-demo>Распознавать текст (OCR) на выделенных</button>'+
+      '<button class="btn pri" id="iVec" data-demo>Подготовить поиск по сходству</button>'+
+      '<button class="btn" id="iSample" data-demo>Первый выделенный — как образец…</button>'+
+      '<button class="btn dgr" id="iDrop" data-demo>Убрать выделенные из каталога…<span class="hint" style="display:block">Оригиналы останутся на диске</span></button>'+
+      '<button class="btn ghost" id="iClear" data-demo>Снять выделение</button></div>';
+    p.classList.remove('hidden');
+    p.querySelector('[data-close]').onclick=()=>{state.sel.clear();updateSelBar();renderGallery();p.classList.add('hidden')};
+    $('#iClear').onclick=()=>{state.sel.clear();updateSelBar();renderGallery();p.classList.add('hidden')};
+    $('#iOcr').onclick=()=>{enqueue('ocr','Распознавание текста · '+state.sel.size+' изобр.',state.lib);toast('Распознавание текста поставлено в очередь','ok')};
+    $('#iVec').onclick=()=>{enqueue('vec','Подготовка поиска по сходству · '+state.sel.size+' изобр.',state.lib);toast('Поиск по сходству поставлен в очередь','ok')};
+    $('#iSample').onclick=()=>{const first=currentImages().find(i=>state.sel.has(i.id));if(first)assignSample(first)};
+    $('#iDrop').onclick=()=>confirmDlg('Убрать выделенные из каталога','<p>Из каталога библиотеки будут удалены записи о '+state.sel.size+' изображениях и их миниатюры.</p><p><b>Оригинальные файлы останутся на диске.</b> Их можно вернуть обратно сканированием папки.</p>','Убрать из каталога',()=>{toast('Записи убраны из каталога, файлы не тронуты (демонстрация)','ok');state.sel.clear();updateSelBar();renderAll()});
+    return;
+  }
+  const img=state.inspImg;
+  if(!img){p.classList.add('hidden');return}
+  const o=capGate('ocr'),v=capGate('vec');
+  p.innerHTML='<div class="ihead"><span class="ititle">Изображение</span><button class="ix" id="iClose" title="Закрыть панель (образец поиска останется)">✕</button></div>'+
+    '<div class="iprev"><img src="'+thumb(img.id)+'" alt="" onerror="this.replaceWith(Object.assign(document.createElement(\'div\'),{className:\'hint\',textContent:\'Миниатюра недоступна в демонстрации\'})"></div>'+
+    '<div class="isec"><div class="it2">Основное</div>'+
+    '<div class="row"><span class="l">Файл</span><span class="v" title="'+esc(img.name)+'">'+esc(img.name)+'</span></div>'+
+    '<div class="row"><span class="l">Состояние</span><span class="v">'+(img.voff?'Диск не подключён':ST_RU[img.status])+'</span></div>'+
+    '<div class="row"><span class="l">Размер</span><span class="v">'+img.sizeMb+' МБ</span></div>'+
+    '<div class="row"><span class="l">Разрешение</span><span class="v">'+img.dim+'</span></div>'+
+    '<div class="row"><span class="l">Папка</span><span class="v" title="'+esc(img.path)+'">'+esc(img.folder)+'</span></div>'+
+    '<div class="row"><span class="l">В каталоге с</span><span class="v">'+esc(img.scanned)+'</span></div>'+
+    '<div class="row"><span class="l">Библиотека</span><span class="v">'+esc(lib().name)+'</span></div></div>'+
+    '<div class="acts">'+
+    '<button class="btn pri" id="iView" data-demo>Открыть в полноэкранном просмотре</button>'+
+    '<button class="btn" id="iFolder" data-demo>Показать папку с файлом</button>'+
+    '<button class="btn" id="iSim" data-demo>Найти похожие изображения</button>'+
+    '<button class="btn" id="iSmp" data-demo>Использовать как образец поиска</button>'+
+    '<button class="btn ghost sm" id="iMore">'+(state.inspMore?'Свернуть дополнительные действия':'Дополнительные действия ▾')+'</button>'+
+    '</div>'+
+    (state.inspMore?
+      '<div class="acts" style="border-top:1px solid var(--line)">'+
+      '<button class="btn" id="iOcr2" '+(o.ok?'':'disabled')+'>Распознавать текст (OCR)'+(o.ok?'':' · недоступно')+'</button>'+
+      (o.ok?'':'<div class="reason">'+esc(o.reason)+'. <span style="color:#5da8ff;cursor:pointer" id="iOcrFix">Что сделать</span></div>')+
+      '<button class="btn" id="iVec2" '+(v.ok?'':'disabled')+'>Обновить данные для поиска по сходству'+(v.ok?'':' · недоступно')+'</button>'+
+      (v.ok?'':'<div class="reason">'+esc(v.reason)+'</div>')+
+      '<button class="btn" id="iDup" disabled>Найти повторы этого файла · недоступно</button>'+
+      '<div class="reason">Поиск повторов и отпечатки файлов есть в приложении как API, но в интерфейсе они не показаны — правила вывода ещё не решены.</div>'+
+      '<button class="btn ghost" id="iRaw">'+(state.inspRaw?'Скрыть исходные данные':'Показать исходные данные (EXIF)')+'</button>'+
+      (state.inspRaw?'<div class="raw">'+esc(JSON.stringify({filename:img.name,width:img.dim.split('×')[0],height:img.dim.split('×')[1],camera:img.camera,photo_datetime:img.photo,iso:img.iso,ocr_text:img.ocr,scan_status:img.status,scanned_at:img.scanned},null,2))+'</div>':'')+
+      '</div>':'');
+  p.classList.remove('hidden');
+  $('#iClose').onclick=()=>{p.classList.add('hidden');state.inspImg=null;noticeQueue=noticeQueue.filter(n=>n.id!=='insp');renderNotices()};
+  $('#iView').onclick=()=>openViewer(currentImages(),currentImages().indexOf(img));
+  $('#iFolder').onclick=()=>{
+    const key=img.folder;
+    state.disk=diskForFolder(key)?.id||state.disk;
+    toast('Открыта папка «'+img.folder+'» с оригиналами','ok');
+    const d=lib().disks.find(dd=>dd.roots.some(r=>IMAGES[leafKey(r.path,shortName(key))]));
+    if(d){state.disk=d.id;const r=d.roots.find(rr=>IMAGES[leafKey(rr.path,shortName(key))]);state.root=r.id;state.folder=key;state.mode='images';state.page=1;renderAll()}
+  };
+  $('#iSim').onclick=()=>{assignSample(img,true)};
+  $('#iSmp').onclick=()=>assignSample(img);
+  $('#iMore').onclick=()=>{state.inspMore=true;renderInspector()};
+  if($('#iRaw'))$('#iRaw').onclick=()=>{state.inspRaw=!state.inspRaw;renderInspector()};
+  if($('#iOcrFix'))$('#iOcrFix').onclick=()=>toast('Нужно указать ImageVault, где лежит распознаватель текста. Настройка доступна только на компьютере, где работает ImageVault.','');
+  const b2=$('#iOcr2');if(b2&&o.ok)b2.onclick=()=>{CAPS.ocr.state='busy';renderCaps();enqueue('ocr','Распознавание текста · '+img.name,state.lib,'busy-ocr');toast('Распознавание текста начато','ok');renderInspector()};
+  const b3=$('#iVec2');if(b3&&v.ok)b3.onclick=()=>{enqueue('vec','Обновление данных поиска по сходству · '+img.name,state.lib);toast('Обновление поставлено в очередь','ok')};
+}
+function shortName(key){return key.split('/').pop()}
+function diskForFolder(key){return lib().disks.find(d=>d.roots.some(r=>!!IMAGES[leafKey(r.path,shortName(key))]))}
+
+/* ========================================================= ОБРАЗЕЦ ========================================================= */
+function renderSmpBtn(){
+  const b=$('#smpBtn');
+  b.classList.toggle('armed',state.armed);
+  b.textContent=state.armed?'Выберите изображение…':'Образец';
+  b.title=state.armed?'Кликните изображение в галерее, чтобы назначить его образцом. Esc — отменить':
+    (state.sample?'Образец назначен: '+state.sample.name:'Поиск по образцу: сначала назначьте образец');
+  const c=$('#smpChip');
+  if(!state.sample){c.classList.add('hidden');return}
+  c.classList.remove('hidden');
+  $('#smpThumb').src=thumb(state.sample.imageId)||'';
+  $('#smpName').textContent=state.sample.name;
+  $('#smpSrc').textContent='образец · '+state.sample.libName+(state.sample.lib!==state.lib?' (поиск в «'+lib().name+'»)':'');
+}
+$('#smpBtn').onclick=()=>{
+  state.armed=!state.armed;renderSmpBtn();
+  if(state.armed)toast('Кликните левой кнопкой любое изображение в галерее — оно станет образцом. Esc — отменить.','');
+};
+$('#smpClear').onclick=()=>{state.sample=null;state.armed=false;renderSmpBtn();if(state.search&&state.search.mode==='sample'){state.search=null}renderGallery();renderInspector();toast('Образец убран','')};
+function assignSample(img,silent){
+  state.armed=false;
+  state.sample={imageId:img.id,name:img.name,folder:img.folder,lib:state.lib,libName:lib().name};
+  renderSmpBtn();renderGallery();renderInspector();
+  toast('Образец назначен: '+img.name+' (библиотека «'+lib().name+'»). Он сохранится, даже если вы закроете панель или перейдёте в другую библиотеку.','ok',silent?null:{label:'Искать похожие',fn:()=>{setMode('sample');runSearch()}});
+}
+
+/* ========================================================= ПОИСК ========================================================= */
+function setMode(m){
+  state.qMode=m;
+  $('#searchModes').querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.mode===m));
+  const ph={text:'Имя файла или распознанный текст',semantic:'Опишите, что на фотографии: «закат на море, люди»',sample:'Образец: '+ (state.sample?state.sample.name:'не назначен')};
+  $('#qInput').placeholder=ph[m];
+  $('#qInput').disabled=m==='sample';
+  $('#qHint').textContent={
+    text:'Ищет совпадение слов в названии файла и в распознанном тексте. Нужны слова, не смысл.',
+    semantic:'Ищет по смыслу: подбирает изображения, похожие по содержанию на ваше описание. Работает, когда подготовлены данные поиска по сходству.',
+    sample:'Сравнивает картинки с образцом и показывает наиболее похожие. Образец можно взять из любой библиотеки — поиск идёт по текущей.'
+  }[m];
+  $('#qGo').textContent=m==='sample'?'Найти похожие':'Найти';
+}
+$('#searchModes').onclick=e=>{const b=e.target.closest('button');if(b){setMode(b.dataset.mode);$('#qInput').focus()}};
+$('#qClear').onclick=()=>{$('#qInput').value='';state.q='';state.search=null;renderCrumb();renderGallery()};
+$('#qGo').onclick=runSearch;
+$('#qInput').onkeydown=e=>{if(e.key==='Enter')runSearch()};
+function runSearch(){
+  const mode=state.qMode,q=$('#qInput').value.trim();
+  if(mode==='sample'&&!state.sample){
+    toast('Сначала назначьте образец: нажмите «Образец» и кликните изображение в галерее.','err',{label:'Назначить текущее',fn:()=>{if(state.inspImg)assignSample(state.inspImg)}});
+    $('#smpBtn').classList.add('armed');state.armed=true;renderSmpBtn();return;
+  }
+  if(mode!=='sample'&&!q){toast('Введите запрос','err');return}
+  const all=[];lib().disks.forEach(d=>d.roots.forEach(r=>r.children.forEach(ch=>all.push(...(IMAGES[leafKey(r.path,ch)]||[]).map(o=>({...o,voff:d.status!=='online'}))))));
+  let out=[],scores=null;
+  if(mode==='text'){
+    const t=q.toLowerCase();
+    out=all.filter(i=>i.name.toLowerCase().includes(t)||(i.ocr||'').toLowerCase().includes(t));
+  } else {
+    const seed=(mode==='sample'?state.sample.imageId:q.length*7)+state.lib.length;
+    const R=rnd(seed);
+    scores={};
+    out=all.map(i=>({...i}));
+    out.forEach(i=>{scores[i.id]=0.42+R()*0.57});
+    out.sort((a,b)=>scores[b.id]-scores[a.id]);
+    out=out.slice(0,mode==='sample'?18:14);
+  }
+  if(!out.length){state.search={items:[],mode,scores};renderCrumb();renderGallery();toast('Ничего не найдено','err');return}
+  state.search={items:out,mode,scores,label:mode==='text'?'Текст: «'+q+'»':mode==='semantic'?'По описанию: «'+q+'»':'По образцу: «'+state.sample.name+'» ('+state.sample.libName+')'};
+  state.page=1;
+  renderCrumb();renderGallery();renderSmpBtn();
+  const cross=state.sample&&mode==='sample'&&state.sample.lib!==state.lib;
+  notice('Поиск выполнен по библиотеке «'+lib().name+'» · '+(mode==='sample'?'образец — «'+state.sample.name+'»':'запрос — «'+q+'»')+' · найдено '+out.length,
+    cross?'Образец взят из другой библиотеки («'+state.sample.libName+'»), но сравниваются изображения текущей библиотеки. Нужда в поиске сразу по всем библиотекам — открытый вопрос.':'Результаты отсортированы по степени сходства, не по имени.','ok');
+  if(mode==='text'&&!CAPS.ocr.ready&&CAPS.ocr.state!=='ready')
+    notice('Распознавание текста не настроено, поэтому поиск идёт только по названиям файлов. Часть результатов может отсутствовать.','Механизм распознавания: не настроено','warn');
+}
+
+/* ========================================================= ЗАДАНИЯ И ОЧЕРЕДЬ ========================================================= */
+const KIND_RU={scan:'Сканирование папки',thumb:'Создание миниатюр',ocr:'Распознавание текста (OCR)',vec:'Поиск по сходству',dup:'Поиск повторов'};
+const ST_RU2={pending:'в очереди',running:'выполняется',completed:'готово',failed:'ошибка',cancelled:'отменено'};
+function enqueue(kind,label,libId,after){
+  TASKS.unshift({id:Date.now(),kind,label,lib:libId,status:state.queuePaused?'pending':'running',progress:0,detail:state.queuePaused?'очередь приостановлена':'подготовка…',after});
+  renderTasks();renderActHead();
+}
+function renderTasks(){
+  const f=$('#taskFilter')?$('#taskFilter').value:'all';
+  const list=TASKS.filter(t=>f==='all'||(f==='active'&&(t.status==='pending'||t.status==='running'))||(f==='done'&&t.status==='completed')||(f==='fail'&&t.status==='failed'));
+  $('#taskList').innerHTML=list.map(t=>{
+    const cls=t.status==='completed'?'done':t.status==='failed'?'fail':t.status==='pending'?'que':'';
+    return '<div class="task '+cls+'">'+
+      '<div class="thead"><span>'+({scan:'🔄',thumb:'🖼',ocr:'🔤',vec:'🎯',dup:'🔁'}[t.kind]||'⚙')+'</span>'+
+      '<span class="tname">'+esc(t.label)+'</span>'+
+      '<span class="tag '+(t.status==='completed'?'ok':t.status==='failed'?'err':t.status==='pending'?'info':'info')+'">'+ST_RU2[t.status]+'</span>'+
+      (t.status==='pending'||t.status==='running'?'<button class="btn sm dgr" data-cancel="'+t.id+'">Отменить</button>':'')+
+      '</div>'+
+      '<div class="twhere">'+KIND_RU[t.kind]+' · библиотека «'+esc((LIBS[t.lib]||{}).name||'—')+'»</div>'+
+      '<div class="tbar"><i class="'+(t.status==='completed'?'done':'')+'" style="width:'+(t.status==='completed'?100:t.progress)+'%"></i></div>'+
+      '<div class="tfoot"><span>'+esc(t.detail)+'</span><span class="sp"></span><span>'+(t.status==='running'?Math.round(t.progress)+'%':t.status==='completed'?'100%':'')+'</span></div></div>';
+  }).join('')||'<div class="hint">Заданий нет</div>';
+  $('#taskList').querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>{
+    const t=TASKS.find(x=>x.id===+b.dataset.cancel);
+    t.status='cancelled';t.detail='отменено пользователем';
+    if(t.after&&CAPS[t.after])CAPS[t.after]='idle';
+    renderTasks();renderActHead();renderCaps();renderInspector();updateSelBar();
+    toast('Задание «'+t.label+'» отменено','');
+  });
+}
+function renderActHead(){
+  const run=TASKS.filter(t=>t.status==='running').length, pend=TASKS.filter(t=>t.status==='pending').length,
+        fail=TASKS.filter(t=>t.status==='failed').length;
+  const c=$('#actCount');
+  c.textContent='работает '+run+', в очереди '+pend+(fail?' · с ошибкой '+fail:'');
+  c.style.color=run?'#5da8ff':pend?'#ffc266':fail?'#ff8a8a':'#6fdc8c';
+  $('#queueState').innerHTML=(state.queuePaused?'<span class="tag warn">очередь приостановлена</span>':'<span class="tag ok">очередь работает</span>')+
+    '<button class="btn sm ghost" id="actOpen">Показать список</button>';
+  $('#actOpen').onclick=e=>{e.stopPropagation();toggleAct(true)};
+  $('#qToggle').textContent=state.queuePaused?'Продолжить очередь':'Приостановить очередь';
+  $('#qToggle').classList.toggle('on',state.queuePaused);
+  if(CAPS.ocr.state==='busy'&&!TASKS.some(t=>t.kind==='ocr'&&t.status==='running')){CAPS.ocr.state='notconfigured';renderCaps()}
+}
+function toggleAct(force){
+  const a=$('#act');const open=force===true?true:force===false?false:!a.classList.contains('exp');
+  a.classList.toggle('exp',open);$('#act').dataset.open=open?'1':'';
+}
+$('#actHead').onclick=e=>{if(e.target.closest('#actOpen'))return;toggleAct()};
+$('#qToggle').onclick=()=>{
+  state.queuePaused=!state.queuePaused;
+  if(state.queuePaused){TASKS.forEach(t=>{if(t.status==='running'){t.status='pending';t.detail='остановлено: очередь приостановлена'}})}
+  else{const n=TASKS.find(t=>t.status==='pending');if(n){n.status='running';n.detail='продолжаем'}}
+  renderTasks();renderActHead();
+  toast(state.queuePaused?'Очередь приостановлена: ни одно задание не запускается, ни в этой, ни в других библиотеках. Выполняемые прерваны.':'Очередь продолжена: задания снова запускаются по очереди','');
+};
+$('#actClear').onclick=()=>{TASKS=TASKS.filter(t=>t.status==='running'||t.status==='pending');renderTasks();renderActHead();toast('Список очищен от завершённых','')};
+
+/* симуляция прогресса */
+setInterval(()=>{
+  let ch=false;
+  TASKS.forEach(t=>{
+    if(t.status!=='running')return;
+    if(state.queuePaused)return;
+    t.progress=Math.min(100,t.progress+4+Math.random()*7);
+    t.detail=t.kind==='scan'?Math.round(t.progress*27)+' из 2 743 файлов':t.kind==='ocr'?'обработка страницы '+Math.max(1,Math.round(t.progress/25))+' из 4':'готово '+Math.round(t.progress)+'%';
+    if(t.progress>=100){
+      t.status='completed';t.detail=t.kind==='scan'?'всего 2 743 файла, новых 412, изменённых 33':t.kind==='ocr'?'текст найден в 3 файлах':'готово';
+      if(t.after==='busy-ocr'){CAPS.ocr.state='notconfigured';CAPS.ocr.note='Не найден распознаватель текста на компьютере, где работает ImageVault';renderCaps();renderInspector();updateSelBar()}
+      if(t.after==='busy')renderCaps();
+      toast('Задание завершено: '+t.label,'ok',{label:'Показать список',fn:()=>toggleAct(true)});
+    }
+    ch=true;
+  });
+  if(ch){renderTasks();renderActHead()}
+},2600);
+
+/* ========================================================= МАСТЕР ПОДКЛЮЧЕНИЯ ПАПОК (B1, B2, B4) ========================================================= */
+function openWizard(step){state.wiz.open=true;state.wiz.step=step===undefined?0:step;renderWizard();$('#ovWizard').classList.add('vis')}
+function renderWizard(){
+  const d=disk()||lib().disks.find(x=>x.id===state.wiz.disk)||disk();
+  const names=['Диск','Папки','Сканирование'];
+  $('#wizSteps').innerHTML=names.map((n,i)=>'<div class="step '+(i===state.wiz.step?'on':'')+'" data-s="'+i+'">'+(i<state.wiz.step?'✓ ':'')+n+'</div>').join('');
+  $('#wizSteps').querySelectorAll('[data-s]').forEach(el=>el.onclick=()=>{state.wiz.step=+el.dataset.s;renderWizard()});
+  const b=$('#wizBody');
+  if(state.wiz.step===0){
+    b.innerHTML='<p>Шаг 1. Выберите диск, на котором лежат фотографии. Регистрация диска ничего не копирует — ImageVault запоминает только, где искать.</p>'+
+      '<div class="field"><label>Доступные диски на этом компьютере (демонстрация)</label>'+
+      '<div class="plist">'+['E:\\ Фото_Бэкап (внешний диск)','F:\\ Снимки с камеры (SD-карта)','G:\\ Видео и фото'].map(x=>'<div class="pitem"><span>💾</span><span class="nm">'+esc(x)+'</span><button class="btn sm pri" data-reg="'+esc(x)+'">Зарегистрировать</button></div>').join('')+'</div></div>'+
+      '<div class="opt '+(state.wiz.marker?'on':'')+'" data-mk="1"><span class="meta"><span class="tt">Записать служебную метку в корень диска</span>'+
+      '<span class="dd">Рекомендуется для съёмных дисков: по метке ImageVault узнаёт диск, если его переставили в другой разъём.</span></span></div>'+
+      '<div class="callout warn"><b>Системный диск (например C:\\) требует отдельного разрешения.</b><br>'+
+      'Сейчас приложение не получает такое разрешение из интерфейса, поэтому регистрация системного диска завершается отказом — причём служебным сообщением на английском. '+
+      '<b>Политика такого разрешения ещё не решена</b>, поэтому здесь она не предлагается: решение нужно принимать отдельно от оформления.</div>'+
+      '<div class="callout q"><b>Открытый вопрос:</b> показывать ли в интерфейсе разрешение на регистрацию системного диска, и если да — кто его подтверждает.</div>';
+    b.querySelectorAll('[data-reg]').forEach(el=>el.onclick=()=>{
+      const id='d'+(Math.random()*1000|0);
+      lib().disks.push({id,name:el.dataset.reg,status:'online',roots:[],scan:{}});
+      state.disk=id;state.wiz.disk=id;state.wiz.step=1;renderNav();renderWizard();renderCrumb();renderGallery();
+      toast('Диск зарегистрирован. Следующий шаг — указать папки.','ok');
+    });
+    $('#wizNext').textContent='К шагу «Папки»';
+  }
+  if(state.wiz.step===1){
+    const dd=disk();
+    b.innerHTML='<p>Шаг 2. Укажите, какие папки этого диска нужно вести в каталоге. Можно указать несколько папок, в том числе далёкие друг от друга.</p>'+
+      (dd&&dd.roots.length?'<div class="plist">'+dd.roots.map(r=>'<div class="pitem"><span>📁</span><span class="nm">'+esc(r.path)+' · папок: '+r.children.length+'</span><span class="tag">в каталоге</span></div>').join('')+'</div>':'')+
+      '<div class="opt '+(state.wiz.pick==='manual'?'on':'')+'" data-pick="manual"><span class="meta"><span class="tt">Указать путь к папке (рекомендуется)</span>'+
+      '<span class="dd">Работает из любого браузера, в том числе когда вы открыли ImageVault с другого компьютера. Наберите путь к папке с фотографиями.</span></span></div>'+
+      '<div class="opt '+(state.wiz.pick==='server'?'on':'')+'" data-pick="server"><span class="meta"><span class="tt">Выбрать папку в окне этого компьютера</span>'+
+      '<span class="dd">Открывает системное окно выбора папки. Оно доступно только там, где запущен ImageVault. В браузере с другого компьютера (по сети) этот способ не сработает.</span></span></div>'+
+      (state.wiz.pick==='server'?'<div class="callout warn">Вы открыли прототип в браузере: окно выбора папки на сервере здесь не откроется. В реальном приложении по сети это кнопка 403 «выбор папок доступен только на Windows / только на компьютере, где запущен ImageVault». Поэтому основным сделан ввод пути.</div>':'')+
+      '<div class="field"><label>Путь к папке с фотографиями</label><input type="text" id="wizPath" placeholder="D:\\Фотоархив\\2026" value="'+esc(state.wiz.path)+'"><div class="hint">Можно указать папку, которая лежит внутри уже зарегистрированного диска.</div></div>'+
+      '<div class="opt '+(state.wiz.whole?'on':'')+'" data-who="1"><span class="meta"><span class="tt">Добавить весь диск целиком</span><span class="dd">ImageVault подключит все папки диска. Долго на больших дисках и включает служебные папки.</span></span></div>';
+    b.querySelectorAll('[data-pick]').forEach(el=>el.onclick=()=>{state.wiz.pick=el.dataset.pick;renderWizard()});
+    b.querySelectorAll('[data-who]')[0].onclick=()=>{state.wiz.whole=!state.wiz.whole;renderWizard()};
+    $('#wizPath').oninput=e=>state.wiz.path=e.target.value;
+    $('#wizNext').textContent='Добавить папки';
+  }
+  if(state.wiz.step===2){
+    const dd=disk();
+    const folders=dd?dd.roots.flatMap(r=>r.children.map(c=>({r:r.path,c,st:dd.scan[c]||'idle'}))):[];
+    b.innerHTML='<p>Шаг 3. Сканирование: ImageVault читает подключённые папки, составляет список файлов и создаёт миниатюры. Оригиналы не перемещаются и не изменяются.</p>'+
+      (folders.length?'<div class="plist">'+folders.map(f=>'<div class="pitem"><span>🖼</span><span class="nm">'+esc(f.r+' / '+f.c)+'</span><span class="tag '+(f.st.startsWith('running')?'info':f.st==='done'?'ok':'warn')+'">'+(f.st.startsWith('running')?'сканирование '+f.st.split(':')[1]+'%':f.st==='done'?'в каталоге':'нужно сканировать')+'</span>'+
+      (f.st==='done'?'<button class="btn sm ghost" data-rescan="'+esc(f.c)+'">Сканировать снова</button>':'<button class="btn sm pri" data-scan="'+esc(f.c)+'">Сканировать</button>')+
+      '<button class="btn sm ghost" data-ocrf="'+esc(f.c)+'">Распознать текст</button></div>').join('')+'</div>':
+      '<div class="callout warn">Нет подключённых папок. Вернитесь к шагу 2 — кнопка «Сканировать» без подключённых папок не работает.</div>');
+    b.querySelectorAll('[data-scan]').forEach(el=>el.onclick=()=>{
+      const dd2=disk();dd2.scan[el.dataset.scan]='running:0';
+      const t={id:Date.now(),kind:'scan',label:'Сканирование папки «'+(root()?root().path+'/':'')+el.dataset.scan+'»',lib:state.lib,status:state.queuePaused?'pending':'running',progress:0,detail:state.queuePaused?'очередь приостановлена':'подготовка…',scanFor:el.dataset.scan};
+      TASKS.unshift(t);renderTasks();renderActHead();renderNav();
+      $('#ovWizard').classList.remove('vis');toggleAct(true);
+      toast('Сканирование начато. Прогресс — в нижней панели.','ok');
+    });
+    b.querySelectorAll('[data-rescan]').forEach(el=>el.onclick=()=>{const dd2=disk();delete dd2.scan[el.dataset.rescan];el.closest('.pitem').querySelector('.btn').textContent='Сканировать';toast('Папку нужно сканировать заново','')});
+    b.querySelectorAll('[data-ocrf]').forEach(el=>el.onclick=()=>{
+      const g=capGate('ocr');
+      if(!g.ok){toast('Распознавание текста недоступно: '+g.reason,'err');return}
+      CAPS.ocr.state='busy';renderCaps();enqueue('ocr','Распознавание текста · «'+el.dataset.ocrf+'»',state.lib,'busy-ocr');toggleAct(true);
+    });
+    $('#wizNext').textContent='Готово';
+  }
+}
+$('#navWizard').onclick=()=>openWizard(state.wiz.step);
+$('#navAddDisk').onclick=()=>openWizard(0);
+$('#wizNext').onclick=()=>{
+  if(state.wiz.step===1){
+    const p=state.wiz.path.trim();
+    const dd=disk();
+    if(!dd){toast('Сначала зарегистрируйте диск (шаг 1)','err');state.wiz.step=0;renderWizard();return}
+    if(!p&&!state.wiz.whole){toast('Укажите путь к папке или выберите «весь диск целиком»','err');return}
+    const name=state.wiz.whole?'Весь диск':p.replace(/^.*[\\\/]/,'');
+    const leaf=state.wiz.whole?'Весь диск':name;
+    const key=name+'/Скан';
+    dd.roots.push({id:'r'+(Math.random()*1000|0),path:name,children:[]});
+    dd.scan[name]='idle';
+    toast('Папка «'+name+'» добавлена в каталог. Теперь её нужно сканировать (шаг 3).','ok',{label:'Сканировать',fn:()=>{state.wiz.step=2;renderWizard()}});
+    state.wiz.step=2;state.wiz.path='';renderNav();renderWizard();renderCrumb();renderGallery();
+    return;
+  }
+  if(state.wiz.step===0){state.wiz.step=1;renderWizard();return}
+  $('#ovWizard').classList.remove('vis');renderNav();renderCrumb();renderGallery();
+};
+
+/* ========================================================= БИБЛИОТЕКИ (B17, B18) ========================================================= */
+$('#libChip').onclick=()=>{
+  $('#libsBody').innerHTML='<p class="hint">В интерфейсе worker’а видно только текущую библиотеку. Здесь собраны все, чтобы переход был понятным.</p><div class="plist">'+
+    Object.keys(LIBS).map(k=>{
+      const L=LIBS[k],cur=k===state.lib;
+      return '<div class="pitem"><span class="dot '+(L.status==='online'?'online':'offline')+'"></span><span class="nm"><b>'+esc(L.name)+'</b><br><span class="hint">'+L.disks.length+' диск(ов) · '+(cur?'открыта сейчас':L.status==='online'?'доступна':'диск не найден')+'</span></span>'+
+      (cur?'<span class="tag ok">текущая</span>':'<button class="btn sm pri" data-go="'+k+'">Открыть</button>')+'</div>';
+    }).join('')+'</div>'+
+    '<div class="callout">Служебная строка «Менеджер не подключён» означает, что приложение запущено без окна управления библиотеками. Тогда список библиотек недоступен, и работает только та, что открыта. '+
+    'Остановка службы в интерфейсе не реализована — это отдельное продуктовое решение.</div>'+
+    '<div style="margin-top:10px"><button class="btn sm pri" data-new data-demo>Создать новую библиотеку…</button></div>';
+  $('#ovLibs').classList.add('vis');
+  $('#libsBody').querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>{$('#ovLibs').classList.remove('vis');switchLib(b.dataset.go)});
+  $('#libsBody').querySelector('[data-new]').onclick=()=>{$('#ovLibs').classList.remove('vis');$('#ovCreate').classList.add('vis')};
+};
+$('#createLib').onclick=()=>{
+  const n=$('#newLibName').value.trim()||'Новая библиотека';
+  const id='n'+(Math.random()*1000|0);
+  LIBS[id]={name:n,status:'online',disks:[]};
+  $('#ovCreate').classList.remove('vis');
+  switchLib(id);
+  toast('Библиотека «'+n+'» создана. Следующий шаг — зарегистрировать диск.','ok',{label:'Подключить диск',fn:()=>openWizard(0)});
+  $('#navWizard').disabled=false;
+};
+
+
+/* ========================================================= ПРОСМОТРЕЩИК ========================================================= */
+function openViewer(items,i){
+  if(!items||!items.length)return;
+  state.viewer={items,i:Math.max(0,i)};renderViewer();$('#viewer').classList.add('vis');
+}
+function renderViewer(){
+  const {items,i}=state.viewer,it=items[i];if(!it)return;
+  $('#vCounter').textContent=(i+1)+' из '+items.length+' · '+it.name;
+  const img=$('#vImg'),note=$('#vNote');
+  note.classList.add('hidden');
+  if(it.voff){img.removeAttribute('src');note.textContent='Диск не подключён — файл недоступен. Каталог сохранил запись и миниатюру из прошлого сканирования.';note.classList.remove('hidden')}
+  else if(it.status==='missing'){img.removeAttribute('src');note.textContent='Файл не найден по сохранённому пути. Проверьте, куда перемещён диск.';note.classList.remove('hidden')}
+  else if(it.status==='corrupt'){img.removeAttribute('src');note.textContent='Файл повреждён или браузер не умеет его показывать. Показываем миниатюру.';note.classList.remove('hidden');img.src=thumb(it.id)}
+  else img.src=big(it.id);
+  $('#vMeta').innerHTML='<span><b>Папка:</b> '+esc(it.path)+'</span><span><b>Съёмка:</b> '+esc(it.photo)+'</span><span><b>Камера:</b> '+esc(it.camera)+'</span><span><b>Размер:</b> '+it.dim+', '+it.sizeMb+' МБ</span><span><b>Состояние:</b> '+(it.voff?'диск не подключён':ST_RU[it.status])+'</span>';
+}
+$('#vClose').onclick=()=>{$('#viewer').classList.remove('vis')};
+$('#vPrev').onclick=()=>{if(state.viewer.i>0){state.viewer.i--;renderViewer()}};
+$('#vNext').onclick=()=>{if(state.viewer.i<state.viewer.items.length-1){state.viewer.i++;renderViewer()}};
+$('#vSample').onclick=()=>{const it=state.viewer.items[state.viewer.i];if(it)assignSample(it)};
+$('#vSimilar').onclick=()=>{const it=state.viewer.items[state.viewer.i];if(!it)return;assignSample(it);setMode('sample');runSearch();$('#viewer').classList.remove('vis')};
+$('#vFolder').onclick=()=>{const it=state.viewer.items[state.viewer.i];if(it)$('#iFolder')&&$('#iFolder').click();toast('Открыта папка «'+(it?it.folder:'—')+'» с оригиналами (переход в галерее)','ok')};
+
+/* ========================================================= КОМАНДЫ (Ctrl+K) ========================================================= */
+const CMDS=[
+  {g:'Библиотеки',t:'Открыть: Архив',f:()=>switchLib('arch')},
+  {g:'Библиотеки',t:'Открыть: Работа',f:()=>switchLib('work')},
+  {g:'Библиотеки',t:'Открыть: Личное',f:()=>switchLib('pers')},
+  {g:'Библиотеки',t:'Создать новую библиотеку',f:()=>$('#ovCreate').classList.add('vis')},
+  {g:'Библиотеки',t:'Все библиотеки',f:()=>$('#libChip').click()},
+  {g:'Подключение',t:'Подключить папки к библиотеке (мастер)',f:()=>openWizard(0)},
+  {g:'Подключение',t:'Сканировать все папки выбранного диска',f:startScanAll},
+  {g:'Подключение',t:'Убрать диск из каталога (файлы останутся)',f:()=>{const d=disk();if(d)unregisterDisk(d);else toast('Сначала выберите диск','err')}},
+  {g:'Галерея',t:'Показать только папки',f:()=>{state.mode='folders';syncModeSeg();renderAll()}},
+  {g:'Галерея',t:'Показать все изображения',f:()=>{state.mode='images';syncModeSeg();renderAll()}},
+  {g:'Галерея',t:'Упорядочить: по съёмке (EXIF)',f:()=>{state.sort='photo';renderTools();renderGallery()}},
+  {g:'Галерея',t:'Упорядочить: по дате добавления в каталог',f:()=>{state.sort='scanned';renderTools();renderGallery()}},
+  {g:'Галерея',t:'Сменить направление упорядочивания',f:()=>$('#fDir').click()},
+  {g:'Галерея',t:'Показывать только повреждённые',f:()=>{state.status='corrupt';renderTools();renderGallery()}},
+  {g:'Галерея',t:'Сбросить фильтр состояния',f:()=>{state.status='';renderTools();renderGallery()}},
+  {g:'Поиск',t:'Поиск по тексту (имя файла, OCR)',f:()=>{setMode('text');$('#qInput').focus()}},
+  {g:'Поиск',t:'Поиск по описанию (похожие по смыслу)',f:()=>{setMode('semantic');$('#qInput').focus()}},
+  {g:'Поиск',t:'Поиск по образцу',f:()=>{setMode('sample');$('#qInput').focus()}},
+  {g:'Поиск',t:'Назначить образец (клик по изображению)',f:()=>$('#smpBtn').click()},
+  {g:'Поиск',t:'Убрать образец',f:()=>$('#smpClear').click()},
+  {g:'Выделение',t:'Выделить страницу',f:()=>$('#selPage').click()},
+  {g:'Выделение',t:'Снять выделение',f:()=>$('#selClear').click()},
+  {g:'Задания',t:'Показать список заданий',f:()=>toggleAct(true)},
+  {g:'Задания',t:'Свернуть список заданий',f:()=>toggleAct(false)},
+  {g:'Задания',t:'Приостановить очередь (все библиотеки)',f:()=>$('#qToggle').click()},
+  {g:'Панели',t:'Свернуть / развернуть навигатор',f:()=>{$('#nav').classList.toggle('collapsed');state.navCollapsed=!state.navCollapsed}},
+  {g:'Панели',t:'Закрыть правую панель',f:()=>{$('#insp').classList.add('hidden')}},
+  {g:'Панели',t:'Показать правую панель выбранного изображения',f:()=>{if(state.inspImg)renderInspector();else toast('Сначала кликните изображение','err')}}
+];
+function openCmd(){$('#cmd').classList.add('vis');$('#cmdInput').value='';renderCmd('');setTimeout(()=>$('#cmdInput').focus(),40)}
+function closeCmd(){$('#cmd').classList.remove('vis')}
+function renderCmd(q){
+  const f=CMDS.filter(c=>c.t.toLowerCase().includes(q.toLowerCase()));
+  let last='';
+  $('#cmdList').innerHTML=f.map((c,i)=>{
+    const hd=c.g!==last?'<div class="grp">'+esc(c.g)+'</div>':'';last=c.g;
+    return hd+'<div class="cm '+(i===0?'on':'')+'" data-i="'+i+'">'+esc(c.t)+'</div>';
+  }).join('')||'<div class="cm" style="color:#8a8a94">Нет совпадений</div>';
+  $('#cmdList').querySelectorAll('[data-i]').forEach(el=>el.onclick=()=>{f[+el.dataset.i].f();closeCmd()});
+  window._cmdf=f;
+}
+$('#btnCmd').onclick=openCmd;
+$('#cmdInput').oninput=e=>renderCmd(e.target.value);
+$('#cmdInput').onkeydown=e=>{
+  const f=window._cmdf||[];const q=e.target.value;
+  const items=[...$('#cmdList').querySelectorAll('[data-i]')];
+  let cur=items.findIndex(x=>x.classList.contains('on'));
+  if(e.key==='ArrowDown'){e.preventDefault();items[cur]?.classList.remove('on');cur=Math.min(items.length-1,cur+1);items[cur]?.classList.add('on');items[cur]?.scrollIntoView({block:'nearest'})}
+  else if(e.key==='ArrowUp'){e.preventDefault();items[cur]?.classList.remove('on');cur=Math.max(0,cur-1);items[cur]?.classList.add('on');items[cur]?.scrollIntoView({block:'nearest'})}
+  else if(e.key==='Enter'){e.preventDefault();const el=items[cur];if(el){f[+el.dataset.i].f();closeCmd()}}
+  else if(e.key==='Escape')closeCmd();
+};
+$('#cmd').addEventListener('click',e=>{if(e.target.id==='cmd')closeCmd()});
+
+/* ========================================================= О ПРОТОТИПЕ ========================================================= */
+$('#btnAbout').onclick=()=>{
+  $('#aboutBody').innerHTML=
+    '<p><b>Это демонстрация интерфейса, не рабочее приложение.</b> Все данные вымышлены, подключения к ImageVault нет. Нажатия кнопок показывают, как будет выглядеть действие: создают записи в демонстрационном списке заданий, меняют состояние панелей. Настоящие OCR, поиск по сходству и сканирование не запускаются.</p>'+
+    '<p class="hint">Метки «демо» показывают, где действие симулируется. Метки «· недоступно» на кнопках — отражение реальных ограничений приложения, а не заглушки.</p>'+
+    '<div class="it2" style="margin:14px 0 6px">Что изменилось относительно прототипа V1</div>'+
+    '<ul style="margin:0 0 12px 18px;line-height:1.75;font-size:12px">'+
+    '<li>Поиск разделён на три отдельных режима с пояснением каждого.</li>'+
+    '<li>Образец — самостоятельное состояние: кнопка «Образец» → клик по изображению; образец живёт в верхней панели и переживает закрытие правой панели и смену библиотеки.</li>'+
+    '<li>Мастер подключения папок: диск → папки → сканирование, с текущим состоянием каждого шага.</li>'+
+    '<li>Пояснение про окно выбора папки на сервере и про системный диск.</li>'+
+    '<li>Управление диском: сканирование всех папок, новое место диска, убирание диска из каталога.</li>'+
+    '<li>Состояния распознавания текста и поиска по сходству видны заранее, до нажатия кнопки.</li>'+
+    '<li>Сортировка с направлением и вариантом «по дате добавления в каталог».</li>'+
+    '<li>Задания названы человеческими словами, очередь показывает паузу явно.</li>'+
+    '<li>Снятие выделения и возврат состояния библиотеки больше не происходят молча.</li>'+
+    '<li>Состояния файлов и сообщения — на русском; все объяснения собраны в одном месте (всплывающие сообщения + панель объявления), а не в трёх каналах.</li></ul>'+
+    '<div class="it2" style="margin:14px 0 6px">Решения, которые нужны от вас</div>'+
+    '<ul style="margin:0 0 12px 18px;line-height:1.7;font-size:12px">'+
+    '<li>Регистрация системного диска: разрешать ли из интерфейса и кто подтверждает.</li>'+
+    '<li>Что именно делает «убрать диск из каталога» с миниатюрами и OCR-текстами.</li>'+
+    '<li>Нужна ли в интерфейсе кнопка остановки службы и переход к списку библиотек.</li>'+
+    '<li>Показывать ли повторы и отпечатки файлов, и где.</li>'+
+    '<li>Окончательный список вариантов упорядочивания (в приложении нет направления и нет «по дате сканирования»).</li>'+
+    '<li>Размер страницы галереи (в приложении 60, здесь 24 для проверки сетки).</li>'+
+    '<li>Кому нужна выгрузка результатов в JSON и в каком формате.</li>'+
+    '<li>Искать по образцу только в текущей библиотеке или сразу во всех.</li>'+
+    '<li>Служебные сообщения приложения — переводить на русский и где.</li></ul>'+
+    '<div class="it2" style="margin:14px 0 6px">Клавиши</div>'+
+    '<div class="hint"><span class="kbd">Ctrl+K</span> команды · <span class="kbd">Esc</span> закрыть окно / отменить выбор образца · <span class="kbd">Ctrl</span>+клик — выделение · двойной клик — просмотр · <span class="kbd">←</span><span class="kbd">→</span> в просмотре.</div>';
+  $('#ovAbout').classList.add('vis');
+};
+$('#tglDemo').onclick=()=>{document.body.classList.toggle('demoTags');$('#tglDemo').textContent=document.body.classList.contains('demoTags')?'Скрыть метки «демо»':'Показать метки «демо»'};
+
+/* ========================================================= ПРОЧИЕ КЛАВИШИ ========================================================= */
+document.addEventListener('keydown',e=>{
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();openCmd();return}
+  if(e.key==='Escape'){
+    if(state.armed){state.armed=false;renderSmpBtn();toast('Выбор образца отменён','');return}
+    if($('#cmd').classList.contains('vis')){closeCmd();return}
+    if($('#viewer').classList.contains('vis')){$('#vClose').click();return}
+    const open=$$('.ov.vis');if(open.length){open[open.length-1].classList.remove('vis');return}
+  }
+  if($('#viewer').classList.contains('vis')){if(e.key==='ArrowLeft')$('#vPrev').click();if(e.key==='ArrowRight')$('#vNext').click();return}
+  if(document.activeElement&&/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName))return;
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='a'){e.preventDefault();$('#selPage').click()}
+});
+function closeMenus(){$$('.menu').forEach(m=>m.remove())}
+document.addEventListener('click',e=>{if(!e.target.closest('.menu')&&!e.target.closest('[data-manage]'))closeMenus()},true);
+
+/* ========================================================= СБОРКА ========================================================= */
+function renderAll(){renderLibChip();renderCaps();renderNav();renderCrumb();renderTools();renderGallery();updateSelBar();renderInspector();renderSmpBtn();renderTasks();renderActHead()}
+$('#navCollapse').onclick=()=>{$('#nav').classList.toggle('collapsed');state.navCollapsed=!state.navCollapsed;$('#navCollapse').textContent=state.navCollapsed?'▶':'◀'};
+$('#navToggle').onclick=()=>$('#nav').classList.toggle('open');
+$('#pgExport').onclick=()=>toast('Выгрузка результатов обсуждается: формат и назначение не решены','');
+$('#libsManage').onclick=()=>toast('Окно управления библиотеками — отдельная страница приложения (порт 8764). Здесь она не открывается.','');
+$('#libsStop').disabled=true;
+
+setMode('text');
+renderAll();
+toggleAct(false);
+notice('Прототип V2 открыт. Данные демонстрационные, подключения к ImageVault нет.','Нажмите «О прототипе» вверху справа — там описание изменений и открытые вопросы. Метки «демо»: «О прототипе» → «Показать метки «демо»».','ok');
+setTimeout(()=>{
+  notice('Проверьте три сценария: «Образец» → клик по картинке; «Подключить папки…» в навигаторе; «Фоновые задания» внизу.','Каждая кнопка либо выполняет демонстрационное действие, либо помечена как недоступная с причиной.','');
+},1200);
+</script>
+</body>
+</html>
