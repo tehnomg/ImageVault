@@ -493,6 +493,170 @@ async function main() {
   assert.strictEqual(SEARCH.sample, null);
   console.log("ok - saved criteria restore without searching; missing sample is dropped");
 
+  // ---------- D9. Метка «образец» берётся из снимка, а не из живого образца ----------
+
+  SEARCH.withSample = true;
+  SEARCH.sample = { image_id: "smpX", name: "smpX.png" };
+  run("SEARCH.snapshot = {" +
+      " items: [" +
+      "  { id: 'x1', filename: 'x1.png', relative_path: '', score: null," +
+      "    source_verified: true, ocr_text: '', hits: new Set(['name']) }," +
+      "  { id: 'x2', filename: 'x2.png', relative_path: '', score: null," +
+      "    source_verified: true, ocr_text: '', hits: new Set(['name']) }" +
+      " ]," +
+      " label: 'Тест', snapshot: { mode: 'text', q: 't', withSample: true," +
+      " sampleId: 'x2', sampleName: 'x2.png', limit: 10 }, warning: '' }");
+  const grid9 = $("#grid");
+  const taggedCells = () => grid9.children
+    .filter(c => typeof c.innerHTML === "string" && c.innerHTML.includes("tag is-sample"));
+  grid9.children.length = 0; context.renderSearchResults();
+  let tagged = taggedCells();
+  assert.strictEqual(tagged.length, 1, "the snapshot's sample gets exactly one «образец» tag");
+  assert.match(tagged[0].innerHTML, /x2\.png/);
+  // Живой образец заменён на другой — метка обязана остаться на x2 (снимок).
+  SEARCH.sample = { image_id: "x1", name: "x1.png" };
+  grid9.children.length = 0; context.renderSearchResults();
+  tagged = taggedCells();
+  assert.strictEqual(tagged.length, 1);
+  assert.match(tagged[tagged.length - 1].innerHTML, /x2\.png/,
+    "replacing the live sample must not repaint the shown cards");
+  // Образец снят — метка всё равно описывает условия того поиска.
+  SEARCH.sample = null; SEARCH.withSample = false;
+  grid9.children.length = 0; context.renderSearchResults();
+  tagged = taggedCells();
+  assert.strictEqual(tagged.length, 1);
+  assert.match(tagged[tagged.length - 1].innerHTML, /x2\.png/,
+    "clearing the sample must not repaint the shown cards");
+  console.log("ok - «образец» tag follows the search snapshot, not the live sample");
+
+  // ---------- D10. Частичный отказ имени/OCR показывается пользователю ----------
+
+  context.api = async p => {
+    if (String(p).startsWith("/api/ocr/search")) throw new Error("OCR down");
+    return { items: [{ image_id: "a1", filename: "a1.png", relative_path: "p/a1.png", source_verified: true }], total: 1 };
+  };
+  run("SEARCH.mode = 'text'"); SEARCH.q = "a"; SEARCH.snapshot = null;
+  context.runSearch();
+  await settleSearch();
+  assert.match(SEARCH.partialWarning, /OCR/, "OCR failure is reported");
+  assert.match($("#semantic-status").textContent, /Частичный результат/);
+
+  context.api = async p => {
+    if (String(p).startsWith("/api/images?")) throw new Error("name search down");
+    return { items: [{ image_id: "b1", filename: "b1.png", relative_path: "p/b1.png",
+                       source_verified: true, text_content: "hi" }] };
+  };
+  context.runSearch();
+  await settleSearch();
+  assert.match(SEARCH.partialWarning, /имени/, "name failure is reported");
+
+  context.api = async () => ({ items: [{ image_id: "a1", filename: "a1.png", relative_path: "", source_verified: true }], total: 1 });
+  context.runSearch();
+  await settleSearch();
+  assert.strictEqual(SEARCH.partialWarning, "", "a full success leaves no warning");
+  assert.doesNotMatch($("#semantic-status").textContent, /Частичный/);
+  console.log("ok - partial text/OCR failure surfaces as an explicit warning");
+
+  // ---------- D11. Конкурирующие поиски: запоздавший ответ не перекрывает новый ----------
+
+  const racePending = [];
+  context.api = p => new Promise((resolve, reject) => {
+    racePending.push({ p: String(p), resolve, reject });
+  });
+  run("SEARCH.mode = 'text'");
+  $("#qInput").value = "first";
+  context.runSearch();
+  $("#qInput").value = "second";
+  context.runSearch();
+  const secondReqs = racePending.filter(x => x.p.includes("q=second"));
+  secondReqs.forEach(x => x.resolve({ items: [{ image_id: "n1", filename: "n1.png", relative_path: "", source_verified: true }], total: 1 }));
+  await settleSearch();
+  const firstReqs = racePending.filter(x => x.p.includes("q=first"));
+  firstReqs.forEach(x => x.resolve({ items: [{ image_id: "o1", filename: "o1.png", relative_path: "", source_verified: true }], total: 1 }));
+  await settleSearch();
+  assert.strictEqual(SEARCH.snapshot.snapshot.q, "second",
+    "the stale response must not overwrite newer results");
+  assert.ok(SEARCH.snapshot.items.every(it => it.id === "n1"));
+  assert.strictEqual($("#qGo").disabled, false,
+    "no search button stays locked after concurrent searches");
+  console.log("ok - concurrent searches: stale response never overwrites newer results");
+
+  // ---------- D12. Гонка проверки восстановленного образца ----------
+
+  const racePending2 = [];
+  context.api = p => new Promise((resolve, reject) => {
+    racePending2.push({ p: String(p), resolve, reject });
+  });
+  context.applySearchCriteria({ search_mode: "text", search_q: "", search_with_sample: false,
+                                 sample: { image_id: "slow", name: "slow.png" } });
+  assert.strictEqual(SEARCH.sample.image_id, "slow");
+  // Пока проверка «slow» летит, пользователь назначает другой образец.
+  SEARCH.sample = { image_id: "fresh", name: "fresh.png" };
+  SEARCH.withSample = false;
+  racePending2.find(x => x.p === "/api/images/slow").reject(new Error("404"));
+  await settleSearch();
+  assert.strictEqual(SEARCH.sample.image_id, "fresh",
+    "a stale 404 must not drop the freshly assigned sample");
+  // Образец снят до завершения проверки — старый ответ не ломает состояние.
+  context.applySearchCriteria({ search_mode: "text", search_q: "", search_with_sample: false,
+                                 sample: { image_id: "slow2", name: "slow2.png" } });
+  const slow2 = racePending2.find(x => x.p === "/api/images/slow2");
+  context.clearSample();
+  slow2.reject(new Error("404"));
+  await settleSearch();
+  assert.strictEqual(SEARCH.sample, null, "clearing before the check completes stays clear");
+  console.log("ok - sample restore race: stale check never touches newer sample state");
+
+  // ---------- D13. Глобальный образец: назначение, поиск, снятие, восстановление ----------
+
+  // Назначение образца грузит исходник и кладёт копию в общее хранилище.
+  const posted = [];
+  context.api = async (p, opts) => {
+    const method = (opts && opts.method) || "GET";
+    if (String(p).startsWith("/api/sample") && method === "GET") return { sample: null };
+    posted.push({ p: String(p), method });
+    return { sample: { name: "pic.png", source_library: "Lib A" } };
+  };
+  const realFetch = context.fetch;
+  context.fetch = async () => ({ ok: true, status: 200, blob: async () => ({ type: "image/png" }) });
+  await context.assignSample({ id: "img-7", filename: "pic.png" }, "Образец: ");
+  assert.ok(posted.some(x => x.p.startsWith("/api/sample?name=pic.png") && x.method === "POST"),
+    "assignment uploads a copy to the global store");
+  assert.strictEqual(SEARCH.sample.global, true);
+  assert.strictEqual(SEARCH.sample.source, "Lib A");
+  context.fetch = realFetch;
+
+  // Поиск по глобальному образцу идёт через /api/sample/similar.
+  const similarUrls = [];
+  context.api = async p => {
+    similarUrls.push(String(p));
+    return { items: [{ image_id: "r1", filename: "r1.png", relative_path: "", score: 0.9, source_verified: true }] };
+  };
+  SEARCH.mode = "sample";
+  SEARCH.sample = { image_id: null, name: "pic.png", global: true };
+  context.runSearch();
+  await settleSearch();
+  assert.ok(similarUrls.some(u => u.startsWith("/api/sample/similar")),
+    "global sample search uses the shared-store endpoint");
+  assert.strictEqual(SEARCH.snapshot.items.length, 1);
+
+  // Снятие глобального образца удаляет его и из общего хранилища.
+  const deleted = [];
+  context.api = async (p, opts) => {
+    if ((opts && opts.method) === "DELETE") deleted.push(String(p));
+    return { sample: null };
+  };
+  context.clearSample();
+  await settleSearch();
+  assert.ok(deleted.includes("/api/sample"), "clearing removes the global sample too");
+
+  // Восстановление при запуске: глобальный образец подтягивается из хранилища.
+  context.api = async () => ({ sample: { name: "from-lib-a.png", source_library: "Lib A" } });
+  await context.loadGlobalSample();
+  assert.ok(SEARCH.sample && SEARCH.sample.global && SEARCH.sample.name === "from-lib-a.png");
+  assert.strictEqual(SEARCH.sample.source, "Lib A");
+  console.log("ok - global sample: upload on assign, shared search endpoint, delete on clear, restore");
+
   // ---------- E. «Открыть папку» uses the viewer's own item ----------
 
   const apiCalls = [];

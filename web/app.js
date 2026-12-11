@@ -1093,8 +1093,10 @@ async function runGalleryRestore(token) {
   //     образец восстанавливаются на библиотеку. Результаты поиска не
   //     хранятся: отображается галерея, запуск поиска — явный. Образец
   //     проверяется по каталогу асинхронно: если изображения больше нет,
-  //     чип образца снимается (это не ломает галерею).
+  //     чип образца снимается (это не ломает галерею). Глобальный образец
+  //     подтягивается из общего хранилища параллельно (loadGlobalSample).
   applySearchCriteria(saved);
+  loadGlobalSample();
 
   // 5. Якорь прокрутки: ранг считается для той же выборки, что и список
   //    (один COUNT на сервере; изображения до якоря не перечисляются).
@@ -1280,6 +1282,8 @@ const SEARCH = {
   seq: 0,              // токен последнего запущенного поиска
   snapshot: null,      // {items, label, snapshot:{mode,q,withSample,sampleId,sampleName,limit}}
   lastExport: null,
+  restoreGen: 0,       // поколение восстановления образца (защита от гонки)
+  partialWarning: "",  // предупреждение о частичном отказе источника
 };
 
 const SEARCH_PLACEHOLDERS = {
@@ -1301,6 +1305,9 @@ function liveConditions() {
     withSample: !!(SEARCH.withSample && SEARCH.sample),
     sampleId: SEARCH.sample ? SEARCH.sample.image_id : null,
     sampleName: SEARCH.sample ? SEARCH.sample.name : "",
+    // Глобальный образец: хранится вне библиотеки, поиск идёт через
+    // /api/sample/similar и работает в любой библиотеке.
+    sampleGlobal: !!(SEARCH.sample && SEARCH.sample.global),
   };
 }
 
@@ -1313,7 +1320,8 @@ function updateStaleTag() {
   const live = liveConditions();
   const snap = s.snapshot;
   const stale = live.mode !== snap.mode || live.q !== snap.q ||
-    live.withSample !== snap.withSample || live.sampleId !== snap.sampleId;
+    live.withSample !== snap.withSample || live.sampleId !== snap.sampleId ||
+    (!!live.sampleGlobal !== !!snap.sampleGlobal);
   tag.hidden = !stale;
 }
 
@@ -1355,16 +1363,36 @@ function applySearchCriteria(saved) {
   SEARCH.q = input.value;
   SEARCH.withSample = saved.search_with_sample === true;
   const sample = saved.sample;
-  if (sample && typeof sample === "object" && typeof sample.image_id === "string" && sample.image_id) {
-    SEARCH.sample = { image_id: sample.image_id,
-                      name: typeof sample.name === "string" && sample.name ? sample.name : sample.image_id };
+  const hasLocalId = !!(sample && typeof sample === "object" &&
+                        typeof sample.image_id === "string" && sample.image_id);
+  const hasGlobalName = !!(sample && typeof sample === "object" &&
+                           typeof sample.name === "string" && sample.name);
+  if (hasLocalId || hasGlobalName) {
+    SEARCH.sample = {
+      image_id: hasLocalId ? sample.image_id : null,
+      name: hasLocalId ? (typeof sample.name === "string" && sample.name ? sample.name : sample.image_id)
+                       : sample.name,
+      // Образец без локального идентификатора — глобальный (из общего
+      // хранилища); его existence-проверка по каталогу не нужна.
+      global: !hasLocalId,
+    };
     renderSampleThumb();
+    if (!hasLocalId) { updateSearchUi(); return; }
     // Проверка существования асинхронная: при 404 чип снимается. Это не
     // запускает и не отменяет поиск — снимок результатов в этот момент пуст.
-    api("/api/images/" + encodeURIComponent(SEARCH.sample.image_id))
-      .then(() => updateSearchUi())
+    // Защита от гонки: пока запрос летит, пользователь мог сменить библиотеку
+    // или назначить другой образец — снимаем чип, только если живой образец
+    // всё ещё тот же самый и поколение восстановления не сменилось.
+    const gen = ++SEARCH.restoreGen;
+    const checkedId = SEARCH.sample.image_id;
+    api("/api/images/" + encodeURIComponent(checkedId))
+      .then(() => {
+        if (gen !== SEARCH.restoreGen) return;
+        updateSearchUi();
+      })
       .catch(() => {
-        if (!SEARCH.sample) return;
+        if (gen !== SEARCH.restoreGen) return;
+        if (!SEARCH.sample || SEARCH.sample.image_id !== checkedId) return;
         SEARCH.sample = null; SEARCH.withSample = false;
         renderSampleThumb(); updateSearchUi();
       });
@@ -1377,14 +1405,29 @@ function applySearchCriteria(saved) {
 function renderSampleThumb() {
   const img = $("#smpThumb");
   if (!SEARCH.sample) { img.removeAttribute("src"); return; }
+  $("#smpName").textContent = SEARCH.sample.name;
+  if (SEARCH.sample.global && !SEARCH.sample.image_id) {
+    // Глобальный образец из другой библиотеки: миниатюры в текущем
+    // каталоге может не быть — показываем происхождение образца.
+    img.removeAttribute("src");
+    img.style.visibility = "hidden";
+    $("#smpSrc").textContent = "Глобальный образец" +
+      (SEARCH.sample.source ? " (из библиотеки: " + SEARCH.sample.source + ")" : "");
+    return;
+  }
   img.onerror = () => { img.style.visibility = "hidden"; };
   img.style.visibility = "";
   img.src = "/api/images/" + encodeURIComponent(SEARCH.sample.image_id) + "/thumbnail";
-  $("#smpName").textContent = SEARCH.sample.name;
-  $("#smpSrc").textContent = "Библиотека: " + (searchLibraryLabel() || "—");
+  $("#smpSrc").textContent = SEARCH.sample.global
+    ? "Глобальный образец" + (SEARCH.sample.source ? " (из библиотеки: " + SEARCH.sample.source + ")" : "")
+    : "Библиотека: " + (searchLibraryLabel() || "—");
 }
 
-function assignSample(it, note) {
+// Назначение образца: локальный чип ставится сразу, затем копия изображения
+// сохраняется в ГЛОБАЛЬНОЕ хранилище (общее для всех библиотек). Если
+// хранилище недоступно, образец остаётся локальным для текущей библиотеки —
+// это честно показывается в статусе.
+async function assignSample(it, note) {
   if (!it || !it.id) return;
   SEARCH.sample = { image_id: it.id, name: it.filename || it.id };
   SEARCH.armed = false;
@@ -1393,11 +1436,35 @@ function assignSample(it, note) {
   scheduleGallerySave();
   updateStaleTag();
   $("#semantic-status").textContent = (note || "Образец: ") + SEARCH.sample.name;
+  const name = SEARCH.sample.name;
+  try {
+    const resp = await fetch("/api/images/" + encodeURIComponent(it.id) + "/original");
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const blob = await resp.blob();
+    const meta = (await api("/api/sample?name=" + encodeURIComponent(name), {
+      method: "POST", headers: { "Content-Type": blob.type || "image/*" }, body: blob,
+    })).sample;
+    if (SEARCH.sample && SEARCH.sample.image_id === it.id) {
+      SEARCH.sample.global = true;
+      SEARCH.sample.source = (meta && meta.source_library) || "";
+      renderSampleThumb();
+      scheduleGallerySave();
+      $("#semantic-status").textContent = "Глобальный образец сохранён: " + name +
+        " — доступен во всех библиотеках";
+    }
+  } catch (e) {
+    if (SEARCH.sample && SEARCH.sample.image_id === it.id) {
+      $("#semantic-status").textContent = "Образец сохранён только для текущей библиотеки: " +
+        ((e && e.message) || "глобальное хранилище недоступно");
+    }
+  }
 }
 
 // Модель C: снятие образца НЕ уничтожает показанные результаты — исчезает
-// только условие; результаты остаются снимком прошлого запуска.
+// только условие; результаты остаются снимком прошлого запуска. Глобальный
+// образец удаляется и из общего хранилища (он больше не доступен нигде).
 function clearSample() {
+  const wasGlobal = !!(SEARCH.sample && SEARCH.sample.global);
   SEARCH.sample = null;
   SEARCH.withSample = false;
   SEARCH.armed = false;
@@ -1405,6 +1472,26 @@ function clearSample() {
   updateSearchUi();
   scheduleGallerySave();
   $("#semantic-status").textContent = "Образец убран; показанные результаты сохранены до следующего поиска";
+  if (wasGlobal) api("/api/sample", { method: "DELETE" }).catch(() => {});
+}
+
+// Глобальный образец при запуске/переключении библиотеки: если в общем
+// хранилище есть образец, чип восстанавливается из него и в любой библиотеке
+// (локально сохранённый образец остаётся запасным вариантом).
+async function loadGlobalSample() {
+  try {
+    const data = await api("/api/sample");
+    const meta = data && data.sample;
+    if (meta && typeof meta.name === "string" && meta.name) {
+      SEARCH.sample = { image_id: null, name: meta.name, global: true,
+                        source: (typeof meta.source_library === "string" && meta.source_library) || "" };
+      renderSampleThumb();
+      updateSearchUi();
+      updateStaleTag();
+    }
+  } catch (e) {
+    // Глобальное хранилище недоступно — остаётся локальный образец.
+  }
 }
 
 function toggleArmed() {
@@ -1444,6 +1531,15 @@ async function fetchTextAndOcr(q, limit) {
     api("/api/ocr/search?" + ocrParams),
   ]);
   if (nameRes.status === "rejected" && ocrRes.status === "rejected") throw nameRes.reason;
+  // Частичный отказ честно показывается пользователю: неполная выдача
+  // не должна выглядеть как полная.
+  if (nameRes.status === "rejected")
+    SEARCH.partialWarning = "Поиск по имени не выполнен, показаны только совпадения по OCR (" +
+      ((nameRes.reason && nameRes.reason.message) || "источник недоступен") + ")";
+  else if (ocrRes.status === "rejected")
+    SEARCH.partialWarning = "Поиск по OCR не выполнен, показаны только совпадения по имени (" +
+      ((ocrRes.reason && ocrRes.reason.message) || "источник недоступен") + ")";
+  else SEARCH.partialWarning = "";
   const byId = new Map();
   const out = [];
   const add = (item, hit) => {
@@ -1467,9 +1563,14 @@ async function fetchTextAndOcr(q, limit) {
   return out;
 }
 
-async function fetchSimilar(sampleId, limit) {
-  const data = await api(`/api/images/${encodeURIComponent(sampleId)}/similar?` +
-    new URLSearchParams({ limit: String(limit) }));
+// Поиск похожих: глобальный образец ищется через /api/sample/similar
+// (работает в любой библиотеке), локальный — через каталог текущей.
+async function fetchSimilar(cond, limit) {
+  const url = cond.sampleGlobal
+    ? "/api/sample/similar?" + new URLSearchParams({ limit: String(limit) })
+    : `/api/images/${encodeURIComponent(cond.sampleId)}/similar?` +
+      new URLSearchParams({ limit: String(limit) });
+  const data = await api(url);
   return (data.items || []).filter(x => x.image_id).map(x => normalizeHit(x, "similar"));
 }
 
@@ -1513,6 +1614,7 @@ function renderSearchResults() {
   document.querySelector(".pager").hidden = true;
   grid.innerHTML = "";
   const items = snap ? snap.items : [];
+  const snapSampleId = snap && snap.snapshot ? snap.snapshot.sampleId : null;
   if (!items.length) {
     grid.innerHTML = '<div class="empty-state">Совпадений не найдено. Измените условия и выполните поиск заново.</div>';
     return;
@@ -1531,7 +1633,10 @@ function renderSearchResults() {
       if (h === "similar" && it.score != null && Number.isFinite(it.score)) return;
       tags.push('<span class="tag hit">' + SEARCH_HIT_LABELS[h] + "</span>");
     });
-    if (SEARCH.sample && it.id === SEARCH.sample.image_id) tags.push('<span class="tag is-sample">образец</span>');
+    // Метка «образец» описывает условия ТОГО поиска, которым получены
+    // результаты, поэтому берётся из снимка, а не из живого SEARCH.sample:
+    // замена или снятие образца не должна перекрашивать показанные карточки.
+    if (snapSampleId && it.id === snapSampleId) tags.push('<span class="tag is-sample">образец</span>');
     if (it.score != null && Number.isFinite(it.score)) tags.push('<span class="tag score">сходство ' + Math.round(it.score * 100) + "%</span>");
     if (!it.source_verified) tags.push('<span class="tag">источник недоступен</span>');
     const preview = it.ocr_text
@@ -1582,7 +1687,10 @@ function setSearchExport(snapshot) {
     search_type: cond.mode,
     query: cond.q,
     with_sample: cond.withSample,
-    sample: cond.sampleId ? { image_id: cond.sampleId, name: cond.sampleName } : null,
+    sample: (cond.sampleId || cond.sampleGlobal)
+      ? { image_id: cond.sampleId || null, name: cond.sampleName,
+          global: !!cond.sampleGlobal }
+      : null,
     limit: cond.limit,
     exported_at: new Date().toISOString(),
     total: snapshot.items.length,
@@ -1638,11 +1746,12 @@ async function runSearch() {
     $("#qInput").focus();
     return;
   }
-  if (cond.mode === "sample" && !cond.sampleId) {
+  if (cond.mode === "sample" && !cond.sampleId && !cond.sampleGlobal) {
     $("#semantic-status").textContent = "Нет образца: нажмите «Образец» и кликните изображение или «Использовать как образец» в просмотрщике";
     return;
   }
   const seq = ++SEARCH.seq;
+  SEARCH.partialWarning = "";
   const button = $("#qGo");
   button.disabled = true;
   $("#search-export").disabled = true;
@@ -1650,7 +1759,7 @@ async function runSearch() {
   try {
     let items, label;
     if (cond.mode === "sample") {
-      items = await fetchSimilar(cond.sampleId, limit);
+      items = await fetchSimilar(cond, limit);
       label = "Похожие на образец «" + cond.sampleName + "»";
     } else {
       // Основной запрос и (при участии образца) поиск похожих стартуют
@@ -1658,7 +1767,7 @@ async function runSearch() {
       const primaryPromise = cond.mode === "semantic"
         ? fetchSemantic(cond.q, limit)
         : fetchTextAndOcr(cond.q, limit);
-      const simPromise = cond.withSample ? fetchSimilar(cond.sampleId, limit) : null;
+      const simPromise = cond.withSample ? fetchSimilar(cond, limit) : null;
       const [primary, sim] = await Promise.all([primaryPromise, simPromise]);
       items = primary;
       label = (cond.mode === "semantic" ? "По смыслу: " : "Текст: ") + "«" + cond.q + "»";
@@ -1672,14 +1781,16 @@ async function runSearch() {
       items,
       label,
       snapshot: { mode: cond.mode, q: cond.q, withSample: cond.withSample,
-                  sampleId: cond.sampleId, sampleName: cond.sampleName, limit },
+                  sampleId: cond.sampleId, sampleName: cond.sampleName,
+                  sampleGlobal: cond.sampleGlobal, limit },
     };
     $("#searchBar").hidden = false;
     $("#searchLabel").textContent = "Результаты · " + label + " · " + items.length;
     setSearchExport(SEARCH.snapshot);
     renderSearchResults();
     updateStaleTag();
-    $("#semantic-status").textContent = "Результатов: " + items.length;
+    $("#semantic-status").textContent = "Результатов: " + items.length +
+      (SEARCH.partialWarning ? ". Частичный результат: " + SEARCH.partialWarning : "");
   } catch (e) {
     if (seq !== SEARCH.seq) return;
     $("#semantic-status").textContent = "Ошибка поиска";

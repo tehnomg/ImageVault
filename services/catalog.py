@@ -4,6 +4,7 @@ from pathlib import Path
 
 from PIL import Image
 from core import image_loader, scanner, volume_manager as vm, fingerprints, duplicate_finder, duplicate_confirmation, ocr, embeddings
+from core import global_sample
 from core.errors import ServiceError
 from core.paths import safe_join, path_key
 from database import repository as repo
@@ -136,16 +137,19 @@ def _validate_gallery_state(conn, payload, base):
     if "sample" in payload:
         sample = payload["sample"]
         if sample is not None:
+            # image_id может быть null: глобальный образец хранится вне
+            # библиотеки и может не иметь локального идентификатора.
+            image_id = sample.get("image_id") if isinstance(sample, dict) else None
             if not isinstance(sample, dict) \
-                    or not isinstance(sample.get("image_id"), str) \
-                    or not sample.get("image_id") \
+                    or (image_id is not None and (not isinstance(image_id, str) or not image_id)) \
                     or not isinstance(sample.get("name"), str) \
+                    or not sample.get("name") \
                     or len(sample["name"]) > _GALLERY_MAX_SAMPLE_NAME:
                 raise ServiceError("bad_request", "sample must be null or an object "
-                                   "with non-empty image_id and a name of at most "
+                                   "with an optional image_id and a non-empty name of at most "
                                    f"{_GALLERY_MAX_SAMPLE_NAME} characters")
             # Сохраняем только известные поля, отбрасывая лишнее.
-            sample = {"image_id": sample["image_id"], "name": sample["name"]}
+            sample = {"image_id": image_id, "name": sample["name"]}
         state["sample"] = sample
 
     vid, rid = state["volume_id"], state["root_id"]
@@ -1330,6 +1334,31 @@ class CatalogService:
             raise ServiceError("bad_request", f"Unsupported or invalid image: {exc}") from exc
         result = self._search_embedding_vector(vector, limit=limit)
         result["query_source"] = "upload"
+        return result
+
+    # --- Глобальный образец (общий для всех библиотек) ---
+
+    def global_sample_status(self):
+        """Метаданные глобального образца или None."""
+        return global_sample.load_meta()
+
+    def search_sample_similar(self, limit: int = 24):
+        """Похожие в ЭТОЙ библиотеке на глобальный образец.
+
+        Образец хранится вне библиотек (общий конфиг-каталог), поэтому его
+        можно применить в любой библиотеке: байты читаются из общего
+        хранилища и эмбеддинг строится в модели текущей конфигурации.
+        """
+        meta = global_sample.load_meta()
+        if meta is None:
+            raise ServiceError("conflict", "No global sample is set; assign one first.")
+        data = global_sample.load_bytes()
+        if not data:
+            raise ServiceError("conflict",
+                               "Global sample file is missing; reassign the sample.")
+        result = self.search_similar_image_bytes(data, limit=limit)
+        result["query_source"] = "global_sample"
+        result["sample_name"] = meta.get("name")
         return result
 
     def embedding_status(self):

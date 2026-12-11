@@ -255,6 +255,24 @@ def test_gallery_state_sample_roundtrip_strips_extra_keys(client):
     assert saved["search_mode"] == "semantic" and saved["search_q"] == "cat"
 
 
+def test_gallery_state_global_sample_without_image_id(client):
+    # Глобальный образец хранится вне библиотеки и может не иметь локального
+    # идентификатора: image_id допустимо null, имя обязательно.
+    r = client.put("/api/gallery/state", json={
+        "search_mode": "sample", "search_with_sample": True,
+        "sample": {"image_id": None, "name": "global.png"},
+    })
+    assert r.status_code == 200, r.text
+    saved = client.get("/api/gallery/state").json()
+    assert saved["sample"] == {"image_id": None, "name": "global.png"}
+    # Пустая строка — по-прежнему ошибка: это не «нет идентификатора».
+    r = client.put("/api/gallery/state", json={"sample": {"image_id": "", "name": "x"}})
+    assert r.status_code == 400, r.text
+    # Образец без имени не принимается ни при каком image_id.
+    r = client.put("/api/gallery/state", json={"sample": {"image_id": None}})
+    assert r.status_code == 400, r.text
+
+
 def test_gallery_state_search_criteria_partial_update_keeps_rest(client):
     r = client.put("/api/gallery/state", json={
         "search_mode": "sample", "search_q": "keep me", "search_with_sample": True,
@@ -286,7 +304,6 @@ def test_gallery_state_search_criteria_partial_update_keeps_rest(client):
     ("sample", {"image_id": 7, "name": "x"}),
     ("sample", {"image_id": "a", "name": 5}),
     ("sample", {"image_id": "a"}),
-    ("sample", {"name": "x"}),
     ("sample", {"image_id": "a", "name": "n" * 201}),
 ])
 def test_gallery_state_rejects_bad_search_field(client, field, value):
