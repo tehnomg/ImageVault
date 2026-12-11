@@ -867,8 +867,9 @@ async function main() {
     documentStub.querySelectorAll = realQSA;
   }
 
-  // ---------- K. переключение библиотек: гонка восстановления (A1) и
-  //            гарантированное сохранение перед переключением (B1) ----------
+  // ---------- K. переключение библиотек: гонка восстановления (A1),
+  //            гарантированное сохранение перед переключением (B1) и
+  //            блокировка изменений галереи на время переключения (B2) ----------
   {
     const settle = async (n = 12) => { for (let i = 0; i < n; i++) await tick(); };
     const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -881,11 +882,12 @@ async function main() {
     $("#f-status").options = [{ value: "" }, { value: "ok" }, { value: "corrupt" }, { value: "missing" }];
 
     const resetGallery = () => {
-      run("activeTab = 'gallery'; G.pageSize = 60; G.page = 1;");
+      run("activeTab = 'gallery'; G.pageSize = 60; G.page = 1; G.viewMode = 'all';");
       run("G.volumeId = ''; G.rootId = ''; G.rootPath = ''; G.prefix = ''; G.direction = 'asc';");
       run("galleryRestored = false; gallerySaveReady = false; galleryRestoreRunning = false;" +
           " galleryRestorePromise = null; galleryTransitionDone = false; gallerySwitching = false;");
       run("galleryAnchor = { imageId: null, offsetPx: 0 };");
+      run("galleryNavInFlight.clear();");
       $("#f-volume").value = ""; $("#f-q").value = ""; $("#f-order").value = "name";
       $("#f-status").value = "";
       $("#grid").children.length = 0;
@@ -911,13 +913,13 @@ async function main() {
     context.api = async (p, opts) => {
       const url = String(p);
       const method = (opts && opts.method) || "GET";
+      apiCalls.push({ url, method, json: opts && opts.json });
       if (url === "/api/gallery/state" && method === "GET") {
         if (stateGate) await stateGate.promise;
         return savedState;
       }
       if (url === "/api/gallery/state" && method === "PUT") {
         events.push({ kind: "put", json: opts.json });
-        apiCalls.push({ url, method, json: opts.json });
         if (failPut) throw new Error("disk offline");
         if (deferredPut) return deferredPut.promise;
         return {};
@@ -1105,7 +1107,8 @@ async function main() {
     //     остаётся активной, UI разблокирован.
     resetGallery();
     events.length = 0; apiCalls = []; managerCalls.length = 0;
-    run("galleryRestored = true; gallerySaveReady = true; G.volumeId = 'vol-user';");
+    run("galleryRestored = true; gallerySaveReady = true; G.volumeId = 'vol-user';" +
+        " G.rootId = 'root-1'; G.rootPath = ''; G.prefix = 'sub'; G.total = 200; G.page = 2;");
     windowStub.location.href = "";
     $("#library-select").value = "lib-B";
     deferredPut = null;
@@ -1124,6 +1127,18 @@ async function main() {
     assert.strictEqual(run("gallerySwitching"), false);
     assert.strictEqual(run("galleryTransitionDone"), false);
     assert.strictEqual(run("libraryOperationInProgress"), false);
+    // Блокировка снята со всех путей изменения галереи: контролы снова
+    // доступны (f-up и пагинация — по фактическому состоянию: есть корень,
+    // страница не крайняя), старая библиотека продолжает работать.
+    assert.strictEqual($("#library-select").disabled, false,
+      "после сбоя выбор библиотеки снова доступен");
+    for (const id of ["f-volume", "f-root", "f-folder", "f-up", "f-apply",
+        "f-view-all", "f-view-folders", "f-order", "f-status", "f-q", "pg-prev", "pg-next"]) {
+      assert.strictEqual($("#" + id).disabled, false, "контрол " + id + " разблокирован после сбоя");
+    }
+    assert.strictEqual(run("G.volumeId"), "vol-user",
+      "состояние старой библиотеки не повреждено сбоем");
+    assert.strictEqual($("#f-volume").value, "", "селектор тома прежней библиотеки не тронут");
     console.log("ok - a failed pre-save cancels the switch (B1)");
 
     // K5: после успешного перехода pagehide не шлёт повторный PUT: порт
@@ -1146,8 +1161,9 @@ async function main() {
       "pagehide после подготовленного перехода не должен слать PUT новому worker'у");
     console.log("ok - pagehide after the transition stays silent (B1)");
 
-    // K6: создание новой библиотеки — тот же порядок: создание -> сохранение
-    //     текущей галереи -> переключение.
+    // K6: создание новой библиотеки — порядок: гарантированное сохранение
+    //     текущей галереи -> создание записи -> переключение. Если сохранение
+    //     не удалось, новая запись не создаётся вовсе (см. K7).
     resetGallery();
     events.length = 0; apiCalls = []; managerCalls.length = 0;
     run("galleryRestored = true; gallerySaveReady = true; G.volumeId = 'vol-user';");
@@ -1158,25 +1174,27 @@ async function main() {
     run("scheduleGallerySave()"); // изменение всё ещё висит в debounce
     const creating = $("#library-form").onsubmit({ preventDefault() {} });
     await settle();
-    assert.strictEqual(events.some(e => e.kind === "create"), true);
     assert.strictEqual(events.some(e => e.kind === "put"), true,
-      "поток создания обязан сохранить галерею до переключения");
+      "галерея сохраняется до создания записи");
+    assert.strictEqual(events.some(e => e.kind === "create"), false,
+      "создание ждёт ответа на сохранение: при сбое лишней записи не остаётся");
     assert.strictEqual(events.some(e => e.kind === "switch"), false,
       "переключение ждёт ответа на сохранение");
     deferredPut.resolve({});
     await creating;
     await settle();
-    assert.deepStrictEqual(events.map(e => e.kind), ["create", "put", "switch"]);
+    assert.deepStrictEqual(events.map(e => e.kind), ["put", "create", "switch"]);
     assert.strictEqual(windowStub.location.href, "http://127.0.0.1:8765/");
     assert.strictEqual(run("galleryTransitionDone"), true);
     await wait(500);
     await settle();
     assert.strictEqual(events.filter(e => e.kind === "put").length, 1,
       "отменённый debounce не дублирует flush-сохранение");
-    console.log("ok - creating a library saves the old gallery before the switch (B1)");
+    console.log("ok - creating a library saves the old gallery before creating the record (B1)");
 
-    // K7: тот же сбой в потоке создания отменяет переключение и оставляет
-    //     ошибку на форме.
+    // K7: тот же сбой в потоке создания: переключение отменяется, ошибка
+    //     остаётся на форме, и лишней зарегистрированной библиотеки не
+    //     остаётся — запись создаётся только после успешного сохранения.
     resetGallery();
     events.length = 0; apiCalls = []; managerCalls.length = 0;
     run("galleryRestored = true; gallerySaveReady = true; G.volumeId = 'vol-user';");
@@ -1189,14 +1207,159 @@ async function main() {
     await failingCreate;
     await settle();
     failPut = false;
-    assert.strictEqual(events.some(e => e.kind === "create"), true);
+    assert.strictEqual(events.some(e => e.kind === "put"), true,
+      "сохранение обязано было отправиться до отмены");
+    assert.strictEqual(events.some(e => e.kind === "create"), false,
+      "при сбое предварительного сохранения новая запись не создаётся");
     assert.strictEqual(events.some(e => e.kind === "switch"), false,
       "сбой сохранения отменяет переключение и в потоке создания");
     assert.match($("#library-error").textContent, /не удалось сохранить состояние галереи/);
     assert.strictEqual(windowStub.location.href, "");
     assert.strictEqual(run("gallerySwitching"), false);
     assert.strictEqual(run("libraryOperationInProgress"), false);
-    console.log("ok - a failed pre-save cancels the creation switch too (B1)");
+    assert.strictEqual($("#f-volume").disabled, false,
+      "контролы галереи разблокированы после сбоя создания");
+    assert.strictEqual(run("G.volumeId"), "vol-user",
+      "старая библиотека продолжает работать");
+    console.log("ok - a failed pre-save leaves no stray library record (B1)");
+
+    // K8: отложенный PUT + изменение фильтра во время ожидания: под
+    //     блокировкой контролы отключены, обработчики не пропускают
+    //     изменение, а уже отправленный PUT содержит состояние на момент
+    //     отправки — промежуточное состояние не сохраняется.
+    resetGallery();
+    events.length = 0; apiCalls = []; managerCalls.length = 0;
+    run("galleryRestored = true; gallerySaveReady = true; G.volumeId = 'vol-user';");
+    windowStub.location.href = "";
+    $("#library-select").value = "lib-B";
+    deferredPut = deferred();
+    run("G.page = 2;"); // f-apply под блокировкой обязан оставить страницу нетронутой
+    const delayedSwitch = $("#library-select").onchange();
+    await settle();
+    assert.strictEqual(events.some(e => e.kind === "put"), true,
+      "принудительное сохранение отправлено сразу");
+    assert.strictEqual(events[0].json.order, "name",
+      "payload сформирован на момент отправки");
+    // Пользователь пытается изменить фильтр, папку и сортировку, пока PUT ждёт.
+    assert.strictEqual($("#f-volume").disabled, true,
+      "контролы галереи отключены на время переключения");
+    assert.strictEqual($("#f-order").disabled, true);
+    assert.strictEqual($("#f-apply").disabled, true);
+    $("#f-order").value = "size"; // DOM-изменение «мимо обработчика»
+    const blockedNav = $("#f-volume").onchange();
+    await blockedNav;
+    await settle();
+    const blockedApply = $("#f-apply").onclick();
+    await blockedApply;
+    await settle();
+    assert.strictEqual(run("G.page"), 2, "f-apply под блокировкой не сдвинул страницу");
+    assert.strictEqual(apiCalls.filter(c => c.url.startsWith("/api/images?")).length, 0,
+      "блокировка запрещает новую загрузку и сохранение");
+    assert.strictEqual(events.filter(e => e.kind === "put").length, 1,
+      "изменение во время ожидания не породило второе сохранение");
+    assert.strictEqual(events[0].json.order, "name",
+      "уже отправленный PUT не содержит промежуточное состояние");
+    assert.strictEqual(run("gallerySwitching"), true,
+      "блокировка действует до конца операции");
+    deferredPut.resolve({});
+    await delayedSwitch;
+    await settle();
+    assert.strictEqual(events[1].kind, "switch");
+    assert.strictEqual(windowStub.location.href, "http://127.0.0.1:8765/");
+    console.log("ok - user changes during a delayed PUT are blocked (B2)");
+
+    // K9: переключение во время незавершённой загрузки изображений: flush
+    //     дожидается идущей навигационной цепочки, и final-PUT содержит
+    //     состояние уже завершившейся навигации.
+    resetGallery();
+    events.length = 0; apiCalls = []; managerCalls.length = 0;
+    run("galleryRestored = true; gallerySaveReady = true; G.volumeId = 'vol-user';");
+    windowStub.location.href = "";
+    $("#library-select").value = "lib-B";
+    imagesGate = deferred();
+    $("#f-order").value = "mtime";
+    // Пользователь меняет носитель; images ещё грузятся.
+    $("#f-volume").value = "vol-user";
+    const volNav = $("#f-volume").onchange();
+    await settle();
+    assert.strictEqual(apiCalls.filter(c => c.url.startsWith("/api/images?")).length, 1,
+      "загрузка изображений идёт");
+    assert.strictEqual(run("galleryNavInFlight.size"), 1,
+      "идущая навигация зарегистрирована для flush");
+    // Переключение стартует, пока загрузка не завершена.
+    deferredPut = deferred();
+    const navSwitching = $("#library-select").onchange();
+    await settle();
+    assert.strictEqual(events.some(e => e.kind === "put"), false,
+      "flush дожидается завершения идущей навигации");
+    assert.strictEqual(events.some(e => e.kind === "switch"), false);
+    assert.strictEqual(run("gallerySwitching"), true,
+      "блокировка действует на всю операцию переключения");
+    // Навигация завершается: хук обновляет якорь, debounced-сохранение
+    // блокировано, flush продолжает ожидание.
+    imagesGate.resolve(null);
+    await volNav;
+    await settle();
+    assert.strictEqual(run("galleryNavInFlight.size"), 0,
+      "цепочка навигации завершена и снята с учёта");
+    assert.strictEqual(events.some(e => e.kind === "put"), true,
+      "после завершения навигации flush отправляет сохранение");
+    assert.strictEqual(events[0].json.order, "mtime");
+    assert.strictEqual(events[0].json.volume_id, "vol-user",
+      "payload содержит последнее полностью согласованное состояние");
+    deferredPut.resolve({});
+    await navSwitching;
+    await settle();
+    assert.strictEqual(events[1].kind, "switch");
+    assert.strictEqual(windowStub.location.href, "http://127.0.0.1:8765/");
+    imagesGate = null;
+    console.log("ok - switching waits for an in-flight navigation before flushing (B2)");
+
+    // K10: переключение во время первоначального восстановления: flush ждёт
+    //      восстановления, payload содержит восстановленное состояние, а
+    //      повторное сохранение под блокировкой не происходит.
+    resetGallery();
+    events.length = 0; apiCalls = []; managerCalls.length = 0;
+    savedState = {
+      version: 1, volume_id: "vol-user", root_id: null, prefix: "",
+      view_mode: "all", order: "mtime", direction: "desc", status: "",
+      q: "", anchor_image_id: null, anchor_offset_px: 0,
+    };
+    stateGate = deferred();
+    imagesGate = null;
+    windowStub.location.href = "";
+    $("#library-select").value = "lib-B";
+    const initialRestore = run("restoreGalleryState()");
+    await settle();
+    assert.strictEqual(run("galleryRestoreRunning"), true);
+    deferredPut = deferred();
+    const restoreSwitching = $("#library-select").onchange();
+    await settle();
+    assert.strictEqual(events.some(e => e.kind === "put"), false,
+      "flush дожидается завершения первоначального восстановления");
+    assert.strictEqual(events.some(e => e.kind === "switch"), false);
+    assert.strictEqual(run("gallerySwitching"), true);
+    // Восстановление завершается под блокировкой: состояние применено.
+    stateGate.resolve(savedState);
+    await initialRestore;
+    await settle();
+    assert.strictEqual(run("galleryRestored"), true);
+    assert.strictEqual(run("gallerySaveReady"), true);
+    assert.strictEqual(run("galleryRestorePromise"), null);
+    assert.strictEqual(events.some(e => e.kind === "put"), true,
+      "после восстановления flush отправляет сохранение");
+    assert.strictEqual(events[0].json.volume_id, "vol-user",
+      "payload содержит восстановленное состояние");
+    assert.strictEqual(events[0].json.order, "mtime");
+    assert.strictEqual(events[0].json.direction, "desc");
+    deferredPut.resolve({});
+    await restoreSwitching;
+    await settle();
+    assert.strictEqual(events[1].kind, "switch");
+    assert.strictEqual(events.filter(e => e.kind === "put").length, 1,
+      "восстановление под блокировкой не дублирует flush-сохранение");
+    stateGate = null;
+    console.log("ok - switching waits for the initial restore before flushing (B2)");
 
     // Восстанавливаем стабы.
     context.api = realApi;
