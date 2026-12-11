@@ -29,6 +29,10 @@ _GALLERY_VIEW_MODES = ("all", "folders")
 _GALLERY_DIRECTIONS = ("asc", "desc")
 _GALLERY_STATUSES = ("", "ok", "corrupt", "missing")  # scan_status values plus "no filter"
 _GALLERY_MAX_Q = 200
+_GALLERY_MAX_SEARCH_Q = 200
+_GALLERY_MAX_SAMPLE_NAME = 200
+# Режимы поиска «модель C»: три взаимоисключающих режима в одном поле.
+_GALLERY_SEARCH_MODES = ("text", "semantic", "sample")
 # Вкладки интерфейса, которые можно сохранить как активную для библиотеки.
 _GALLERY_TABS = ("volumes", "gallery", "jobs")
 
@@ -36,7 +40,13 @@ def _gallery_default_state():
     return {"version": _GALLERY_STATE_VERSION, "volume_id": None, "root_id": None,
             "prefix": "", "view_mode": "all", "order": "name", "direction": "asc",
             "status": "", "q": "", "active_tab": "volumes", "anchor_image_id": None,
-            "anchor_offset_px": 0, "updated_at": None}
+            "anchor_offset_px": 0, "updated_at": None,
+            # Состояние поиска «модель C»: режим, текст запроса, участие
+            # образца и сам образец {image_id, name}. Хранится на библиотеку
+            # вместе с остальным состоянием галереи; сам факт запуска поиска
+            # не хранится — результаты всегда пересобираются явным запуском.
+            "search_mode": "text", "search_q": "", "search_with_sample": False,
+            "sample": None}
 
 def _gallery_choice(value, allowed, name):
     if not isinstance(value, str) or value not in allowed:
@@ -109,6 +119,34 @@ def _validate_gallery_state(conn, payload, base):
             raise ServiceError("bad_request",
                                "anchor_offset_px must be a finite number")
         state["anchor_offset_px"] = offset
+    if "search_mode" in payload:
+        state["search_mode"] = _gallery_choice(payload["search_mode"],
+                                               _GALLERY_SEARCH_MODES, "search_mode")
+    if "search_q" in payload:
+        sq = payload["search_q"]
+        if not isinstance(sq, str) or len(sq) > _GALLERY_MAX_SEARCH_Q:
+            raise ServiceError("bad_request", "search_q must be a string of at most "
+                               f"{_GALLERY_MAX_SEARCH_Q} characters")
+        state["search_q"] = sq
+    if "search_with_sample" in payload:
+        with_sample = payload["search_with_sample"]
+        if not isinstance(with_sample, bool):
+            raise ServiceError("bad_request", "search_with_sample must be a boolean")
+        state["search_with_sample"] = with_sample
+    if "sample" in payload:
+        sample = payload["sample"]
+        if sample is not None:
+            if not isinstance(sample, dict) \
+                    or not isinstance(sample.get("image_id"), str) \
+                    or not sample.get("image_id") \
+                    or not isinstance(sample.get("name"), str) \
+                    or len(sample["name"]) > _GALLERY_MAX_SAMPLE_NAME:
+                raise ServiceError("bad_request", "sample must be null or an object "
+                                   "with non-empty image_id and a name of at most "
+                                   f"{_GALLERY_MAX_SAMPLE_NAME} characters")
+            # Сохраняем только известные поля, отбрасывая лишнее.
+            sample = {"image_id": sample["image_id"], "name": sample["name"]}
+        state["sample"] = sample
 
     vid, rid = state["volume_id"], state["root_id"]
     if vid is not None and repo.get_volume(conn, vid) is None:

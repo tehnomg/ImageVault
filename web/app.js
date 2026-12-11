@@ -112,7 +112,8 @@ function setLibraryControlsBusy(busy) {
 // обработчика» — обёртки onGalleryChange — второй уровень на случай
 // программных изменений и уже запущенных асинхронных цепочек.
 const GALLERY_CONTROL_IDS = ["f-volume", "f-root", "f-folder", "f-up", "f-apply",
-  "f-view-all", "f-view-folders", "f-order", "f-status", "f-q", "pg-prev", "pg-next"];
+  "f-view-all", "f-view-folders", "f-order", "f-status", "f-q", "pg-prev", "pg-next",
+  "qInput", "qClear", "qGo", "withSample", "smpBtn", "image-query-btn"];
 function setGalleryControlsBusy(busy) {
   for (const id of GALLERY_CONTROL_IDS) {
     const el = $("#" + id);
@@ -858,6 +859,12 @@ function galleryPayload() {
     q: ($("#f-q").value || "").trim().slice(0, GALLERY_MAX_Q),
     anchor_image_id: galleryAnchor.imageId,
     anchor_offset_px: galleryAnchor.offsetPx,
+    // Состояние поиска «модель C» (режим, запрос, участие образца, образец).
+    // Снимок результатов поиска сюда не входит: он пересобирается запуском.
+    search_mode: SEARCH.mode,
+    search_q: (SEARCH.q || "").trim().slice(0, 200),
+    search_with_sample: !!(SEARCH.withSample && SEARCH.sample),
+    sample: SEARCH.sample ? { image_id: SEARCH.sample.image_id, name: SEARCH.sample.name } : null,
   };
   // Активная вкладка включается только когда она достоверно относится к
   // этой сессии: восстановление завершено либо пользователь явно переключил
@@ -1082,6 +1089,13 @@ async function runGalleryRestore(token) {
   if (typeof saved.q === "string") qEl.value = saved.q.slice(0, GALLERY_MAX_Q);
   G.direction = saved.direction === "desc" ? "desc" : "asc";
 
+  // 4b. Условия поиска «модель C»: режим, запрос, участие образца и сам
+  //     образец восстанавливаются на библиотеку. Результаты поиска не
+  //     хранятся: отображается галерея, запуск поиска — явный. Образец
+  //     проверяется по каталогу асинхронно: если изображения больше нет,
+  //     чип образца снимается (это не ломает галерею).
+  applySearchCriteria(saved);
+
   // 5. Якорь прокрутки: ранг считается для той же выборки, что и список
   //    (один COUNT на сервере; изображения до якоря не перечисляются).
   //    Ранг null (изображения нет или оно не входит в выборку) — якорь
@@ -1171,7 +1185,12 @@ async function loadImages(token) {
       (G.selection.has(it.id) ? "checked " : "") +
       (it.volume_status !== "online" || it.scan_status !== "ok" ? "disabled " : "") + '>' +
       '<img loading="lazy" src="' + thumb + '" alt="">' +
-      statusBadge + '<div class="cap" title="' + esc(it.relative_path) + '"><span>' + esc(it.filename) +
+      statusBadge +
+      '<div class="cardacts">' +
+      '<button type="button" data-act="similar" title="Найти похожие на это изображение">Похожие</button>' +
+      '<button type="button" data-act="sample" title="Использовать как образец">Образец</button>' +
+      "</div>" +
+      '<div class="cap" title="' + esc(it.relative_path) + '"><span>' + esc(it.filename) +
       "</span>" + (parent ? "<small>" + esc(parent) + "</small>" : "") + "</div>";
     const selector = cell.querySelector(".sel");
     selector.onclick = event => event.stopPropagation();
@@ -1181,13 +1200,25 @@ async function loadImages(token) {
       else G.selection.delete(it.id);
       updateBulkActions();
     };
+    cell.querySelectorAll(".cardacts button").forEach(btn => {
+      btn.onclick = event => {
+        event.stopPropagation();
+        assignSample(it, "Образец: ");
+        if (btn.dataset.act === "similar") { setMode("sample"); runSearch(); }
+      };
+    });
     const preview = cell.querySelector("img");
     preview.onerror = () => {
       const placeholder = document.createElement("div");
       placeholder.className = "thumb-placeholder";
       preview.replaceWith(placeholder);
     };
-    cell.onclick = () => openViewer(G.items[i], i, G.items);
+    cell.onclick = () => {
+      // Режим назначения образца: клик по карточке назначает образец
+      // вместо открытия просмотрщика.
+      if (SEARCH.armed) { assignSample(it, "Образец: "); return; }
+      openViewer(G.items[i], i, G.items);
+    };
     grid.appendChild(cell);
   }
   const pages = Math.max(1, Math.ceil(G.total / G.pageSize));
@@ -1229,77 +1260,357 @@ $("#f-q").addEventListener("keydown", e => {
   if (e.key === "Enter") { e.preventDefault(); $("#f-apply").click(); }
 });
 
-// Each search type keeps its own latest-request token for its button state,
-// while `seq` marks the latest started search of any type so a stale response
-// from one type can never overwrite the newer results of another.
-const SEMANTIC = { seq: 0, ids: { semantic: 0, image: 0, ocr: 0 }, lastExport: null, mode: "semantic" };
+// ===== Поиск «модель C» =====
+//
+// Разделяются три вещи:
+//  - живые условия (режим, запрос, участие образца, образец);
+//  - снимок фактически использованных условий (SEARCH.snapshot.snapshot);
+//  - показанные результаты — всегда снимок последнего runSearch.
+// Изменения живых условий НЕ запускают поиск автоматически: они лишь помечают
+// результаты маркером «условия изменены». Удаление образца или очистка запроса
+// не уничтожают показанные результаты. Единственная точка входа в поиск —
+// runSearch (кнопка «Найти» или Enter); явный запуск разрешён и для
+// «Найти похожие» из просмотрщика.
+const SEARCH = {
+  mode: "text",
+  q: "",
+  withSample: false,
+  sample: null,        // {image_id, name} — изображение текущей библиотеки
+  armed: false,        // режим назначения образца кликом по изображению
+  seq: 0,              // токен последнего запущенного поиска
+  snapshot: null,      // {items, label, snapshot:{mode,q,withSample,sampleId,sampleName,limit}}
+  lastExport: null,
+};
 
-function renderSearchResults(items, mode) {
-  const box = $("#semantic-results");
-  if (!items.length) {
-    box.innerHTML = '<div class="muted semantic-empty">Совпадений не найдено.</div>';
-    return;
-  }
-  box.innerHTML = '<div class="semantic-grid">' + items.map(item => {
-    const id = encodeURIComponent(item.image_id);
-    const image = `<img loading="lazy" src="/api/images/${id}/thumbnail" alt="" onerror="this.hidden=true">`;
-    const name = esc(item.filename);
-    const path = esc(item.relative_path);
-    const score = Number(item.score);
-    const confidenceValue = Number(item.confidence);
-    const confidence = Number.isFinite(confidenceValue) && confidenceValue >= 0
-      ? Math.round(confidenceValue <= 1 ? confidenceValue * 100 : confidenceValue) + "%"
-      : "—";
-    const detail = mode === "semantic" || mode === "image"
-      ? `<span class="semantic-score">Сходство: ${Number.isFinite(score) ? Math.round(score * 100) + "%" : "—"}</span>`
-      : `<span class="ocr-preview">${esc((item.text_content || "").slice(0, 360))}</span>
-         <span class="muted">OCR: ${esc(item.engine || "?")} · ${esc(item.language || "?")} · уверенность: ${confidence}</span>`;
-    const body = `${image}<div class="semantic-card-info"><b title="${name}">${name}</b><span class="muted" title="${path}">${path}</span>${detail}</div>`;
-    return item.source_verified
-      ? `<button type="button" class="semantic-card semantic-open" data-image-id="${id}">${body}</button>`
-      : `<div class="semantic-card semantic-offline">${body}<div class="muted">Источник сейчас недоступен</div></div>`;
-  }).join("") + "</div>";
-  box.querySelectorAll(".semantic-open").forEach(card => {
-    card.onclick = () => {
-      const index = items.findIndex(x => x.image_id === decodeURIComponent(card.dataset.imageId));
-      if (index < 0) return;
-      // The viewer item must be the very object stored in the list, so the
-      // meta backfill in openViewer (guard: V.items[V.idx] === it) applies.
-      const list = items.map(x => ({
-        id: x.image_id, filename: x.filename,
-        relative_path: x.relative_path || "",
-        volume_id: x.volume_id || null, scan_status: "ok",
-        volume_status: x.source_verified ? "online" : "offline"
-      }));
-      openViewer(list[index], index, list);
-    };
-  });
+const SEARCH_PLACEHOLDERS = {
+  text: "Имя файла или текст на изображении (OCR)…",
+  semantic: "Опишите, что искать (поиск по смыслу)…",
+  sample: "Поиск по образцу — текст запроса здесь не участвует",
+};
+
+function searchLibraryLabel() {
+  const sel = $("#library-select");
+  const opt = sel && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
+  return opt ? opt.textContent : "";
 }
 
-function setSearchExport(mode, query, limit, data) {
-  SEMANTIC.mode = mode;
-  SEMANTIC.lastExport = {
-    schema_version: 1,
-    search_type: mode,
-    query,
-    limit: Number(limit),
-    exported_at: new Date().toISOString(),
-    total: data.total ?? (data.items || []).length,
-    items: data.items || []
+function liveConditions() {
+  return {
+    mode: SEARCH.mode,
+    q: (SEARCH.q || "").trim(),
+    withSample: !!(SEARCH.withSample && SEARCH.sample),
+    sampleId: SEARCH.sample ? SEARCH.sample.image_id : null,
+    sampleName: SEARCH.sample ? SEARCH.sample.name : "",
   };
-  $("#search-export").disabled = !(data.items || []).length;
+}
+
+// Живые условия против снимка последнего запуска — маркер «условия изменены».
+// Снимок поиска по файлу («Файл…») условия не имеет: его маркер всегда скрыт.
+function updateStaleTag() {
+  const s = SEARCH.snapshot;
+  const tag = $("#staleTag");
+  if (!s || s.snapshot.mode === "image") { tag.hidden = true; return; }
+  const live = liveConditions();
+  const snap = s.snapshot;
+  const stale = live.mode !== snap.mode || live.q !== snap.q ||
+    live.withSample !== snap.withSample || live.sampleId !== snap.sampleId;
+  tag.hidden = !stale;
+}
+
+// Подсказка о том, какие условия участвуют в следующем запуске.
+function updateSearchHint() {
+  const parts = [];
+  if (SEARCH.mode === "text") parts.push("текст «" + (SEARCH.q || "…") + "» (имя + OCR)");
+  else if (SEARCH.mode === "semantic") parts.push("описание «" + (SEARCH.q || "…") + "»");
+  else parts.push("образец «" + (SEARCH.sample ? SEARCH.sample.name : "…") + "»");
+  if (SEARCH.mode !== "sample" && SEARCH.withSample && SEARCH.sample)
+    parts.push("образец «" + SEARCH.sample.name + "»");
+  if (SEARCH.mode === "sample" && (SEARCH.q || "").trim())
+    parts.push("текст «" + SEARCH.q.trim() + "» сохранён, но не участвует");
+  $("#qHint").textContent = "Участвуют: " + parts.join(" + ");
+}
+
+function updateSearchUi() {
+  document.querySelectorAll("#searchModes button").forEach(b =>
+    b.classList.toggle("on", b.dataset.mode === SEARCH.mode));
+  const input = $("#qInput");
+  input.placeholder = SEARCH_PLACEHOLDERS[SEARCH.mode];
+  input.readOnly = SEARCH.mode === "sample";
+  // Образец: чип и кнопка назначения.
+  $("#smpChip").hidden = !SEARCH.sample;
+  $("#smpBtn").classList.toggle("armed", SEARCH.armed);
+  $("#withSampleWrap").hidden = !(SEARCH.sample && SEARCH.mode !== "sample");
+  $("#withSample").checked = !!(SEARCH.withSample && SEARCH.sample);
+  $("#withSample").disabled = !SEARCH.sample;
+  $("#grid").classList.toggle("armed", SEARCH.armed);
+  updateSearchHint();
+  updateStaleTag();
+}
+
+// Восстановление условий поиска из сохранённого состояния библиотеки.
+function applySearchCriteria(saved) {
+  SEARCH.mode = ["text", "semantic", "sample"].includes(saved.search_mode) ? saved.search_mode : "text";
+  const input = $("#qInput");
+  input.value = typeof saved.search_q === "string" ? saved.search_q.slice(0, 200) : "";
+  SEARCH.q = input.value;
+  SEARCH.withSample = saved.search_with_sample === true;
+  const sample = saved.sample;
+  if (sample && typeof sample === "object" && typeof sample.image_id === "string" && sample.image_id) {
+    SEARCH.sample = { image_id: sample.image_id,
+                      name: typeof sample.name === "string" && sample.name ? sample.name : sample.image_id };
+    renderSampleThumb();
+    // Проверка существования асинхронная: при 404 чип снимается. Это не
+    // запускает и не отменяет поиск — снимок результатов в этот момент пуст.
+    api("/api/images/" + encodeURIComponent(SEARCH.sample.image_id))
+      .then(() => updateSearchUi())
+      .catch(() => {
+        if (!SEARCH.sample) return;
+        SEARCH.sample = null; SEARCH.withSample = false;
+        renderSampleThumb(); updateSearchUi();
+      });
+  } else {
+    SEARCH.sample = null; SEARCH.withSample = false;
+  }
+  updateSearchUi();
+}
+
+function renderSampleThumb() {
+  const img = $("#smpThumb");
+  if (!SEARCH.sample) { img.removeAttribute("src"); return; }
+  img.onerror = () => { img.style.visibility = "hidden"; };
+  img.style.visibility = "";
+  img.src = "/api/images/" + encodeURIComponent(SEARCH.sample.image_id) + "/thumbnail";
+  $("#smpName").textContent = SEARCH.sample.name;
+  $("#smpSrc").textContent = "Библиотека: " + (searchLibraryLabel() || "—");
+}
+
+function assignSample(it, note) {
+  if (!it || !it.id) return;
+  SEARCH.sample = { image_id: it.id, name: it.filename || it.id };
+  SEARCH.armed = false;
+  renderSampleThumb();
+  updateSearchUi();
+  scheduleGallerySave();
+  updateStaleTag();
+  $("#semantic-status").textContent = (note || "Образец: ") + SEARCH.sample.name;
+}
+
+// Модель C: снятие образца НЕ уничтожает показанные результаты — исчезает
+// только условие; результаты остаются снимком прошлого запуска.
+function clearSample() {
+  SEARCH.sample = null;
+  SEARCH.withSample = false;
+  SEARCH.armed = false;
+  renderSampleThumb();
+  updateSearchUi();
+  scheduleGallerySave();
+  $("#semantic-status").textContent = "Образец убран; показанные результаты сохранены до следующего поиска";
+}
+
+function toggleArmed() {
+  SEARCH.armed = !SEARCH.armed;
+  updateSearchUi();
+  $("#semantic-status").textContent = SEARCH.armed
+    ? "Кликните по изображению в галерее или результатах, чтобы сделать его образцом"
+    : "";
+}
+
+// ---- Запросы к реальным API ----
+
+function normalizeHit(x, source) {
+  return {
+    id: x.image_id,
+    filename: x.filename || "",
+    relative_path: x.relative_path || "",
+    score: Number.isFinite(Number(x.score)) ? Number(x.score) : undefined,
+    source_verified: x.source_verified !== false,
+    ocr_text: x.text_content || "",
+    hits: new Set([source]),
+  };
+}
+
+async function fetchSemantic(q, limit) {
+  const data = await api("/api/semantic/search?" + new URLSearchParams({ q, limit: String(limit) }));
+  return (data.items || []).filter(x => x.image_id).map(x => normalizeHit(x, "semantic"));
+}
+
+// Текстовый режим объединяет два реальных источника: подстрока по имени
+// (GET /api/images?q=) и полнотекстовый OCR (GET /api/ocr/search?q=).
+async function fetchTextAndOcr(q, limit) {
+  const nameParams = new URLSearchParams({ q, page: "1", page_size: String(Math.min(200, limit)) });
+  const ocrParams = new URLSearchParams({ q, limit: String(limit) });
+  const [nameRes, ocrRes] = await Promise.allSettled([
+    api("/api/images?" + nameParams),
+    api("/api/ocr/search?" + ocrParams),
+  ]);
+  if (nameRes.status === "rejected" && ocrRes.status === "rejected") throw nameRes.reason;
+  const byId = new Map();
+  const out = [];
+  const add = (item, hit) => {
+    if (!item.id) return;
+    let it = byId.get(item.id);
+    if (!it) { it = Object.assign({ hits: new Set() }, item); byId.set(item.id, it); out.push(it); }
+    it.hits.add(hit);
+  };
+  if (nameRes.status === "fulfilled") {
+    for (const raw of (nameRes.value.items || [])) {
+      add({ id: raw.id, filename: raw.filename || "", relative_path: raw.relative_path || "",
+            source_verified: raw.volume_status !== "offline" && raw.scan_status === "ok" }, "name");
+    }
+  }
+  if (ocrRes.status === "fulfilled") {
+    for (const raw of (ocrRes.value.items || [])) {
+      add({ id: raw.image_id, filename: raw.filename || "", relative_path: raw.relative_path || "",
+            source_verified: raw.source_verified !== false, ocr_text: raw.text_content || "" }, "ocr");
+    }
+  }
+  return out;
+}
+
+async function fetchSimilar(sampleId, limit) {
+  const data = await api(`/api/images/${encodeURIComponent(sampleId)}/similar?` +
+    new URLSearchParams({ limit: String(limit) }));
+  return (data.items || []).filter(x => x.image_id).map(x => normalizeHit(x, "similar"));
+}
+
+// Комбинация «текст/смысл + образец»: два упорядоченных списка сливаются
+// рекурсивным ранговым объединением (RRF, K=60). Изменений бэкенда нет:
+// объединение клиентское, честная метка «сходство» показывается только там,
+// где его вернул сервер.
+function rrfMerge(listA, listB, cap) {
+  const K = 60;
+  const byId = new Map();
+  const ensure = it => {
+    let out = byId.get(it.id);
+    if (!out) {
+      out = { id: it.id, filename: it.filename, relative_path: it.relative_path,
+              source_verified: true, score: undefined, ocr_text: "", hits: new Set(), rrf: 0 };
+      byId.set(it.id, out);
+    }
+    return out;
+  };
+  const feed = (list, weight) => list.forEach((it, rank) => {
+    const o = ensure(it);
+    it.hits.forEach(h => o.hits.add(h));
+    o.rrf += weight / (K + rank + 1);
+    if (o.score == null && it.score != null) o.score = it.score;
+    if (!o.ocr_text && it.ocr_text) o.ocr_text = it.ocr_text;
+    o.source_verified = o.source_verified && it.source_verified !== false;
+  });
+  feed(listA, 1);
+  feed(listB, 1);
+  return Array.from(byId.values()).sort((a, b) => b.rrf - a.rrf).slice(0, cap);
+}
+
+// ---- Отрисовка результатов в общую сетку ----
+
+const SEARCH_HIT_LABELS = { name: "имя", ocr: "OCR", semantic: "смысл", similar: "сходство" };
+
+function renderSearchResults() {
+  const snap = SEARCH.snapshot;
+  const grid = $("#grid");
+  grid.hidden = false;
+  document.querySelector(".pager").hidden = true;
+  grid.innerHTML = "";
+  const items = snap ? snap.items : [];
+  if (!items.length) {
+    grid.innerHTML = '<div class="empty-state">Совпадений не найдено. Измените условия и выполните поиск заново.</div>';
+    return;
+  }
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const cell = document.createElement("div");
+    cell.className = "cell";
+    cell.dataset.id = it.id;
+    const thumb = "/api/images/" + encodeURIComponent(it.id) + "/thumbnail";
+    const tags = [];
+    // «сходство» как метка источника не дублируется, когда сервер уже дал
+    // процент — тогда достаточно чипа «сходство NN%».
+    it.hits.forEach(h => {
+      if (!SEARCH_HIT_LABELS[h]) return;
+      if (h === "similar" && it.score != null && Number.isFinite(it.score)) return;
+      tags.push('<span class="tag hit">' + SEARCH_HIT_LABELS[h] + "</span>");
+    });
+    if (SEARCH.sample && it.id === SEARCH.sample.image_id) tags.push('<span class="tag is-sample">образец</span>');
+    if (it.score != null && Number.isFinite(it.score)) tags.push('<span class="tag score">сходство ' + Math.round(it.score * 100) + "%</span>");
+    if (!it.source_verified) tags.push('<span class="tag">источник недоступен</span>');
+    const preview = it.ocr_text
+      ? '<small class="ocr-preview" title="' + esc(it.ocr_text.slice(0, 360)) + '">' + esc(it.ocr_text.slice(0, 120)) + "</small>"
+      : (it.relative_path ? "<small>" + esc(it.relative_path) + "</small>" : "");
+    cell.innerHTML =
+      '<img loading="lazy" src="' + thumb + '" alt="">' +
+      (tags.length ? '<div class="tags">' + tags.join("") + "</div>" : "") +
+      '<div class="cardacts">' +
+      '<button type="button" data-act="similar" title="Найти похожие на это изображение">Похожие</button>' +
+      '<button type="button" data-act="sample" title="Использовать как образец">Образец</button>' +
+      "</div>" +
+      '<div class="cap" title="' + esc(it.relative_path || it.filename) + '"><span>' + esc(it.filename) + "</span>" + preview + "</div>";
+    const img = cell.querySelector("img");
+    img.onerror = () => {
+      const placeholder = document.createElement("div");
+      placeholder.className = "thumb-placeholder";
+      img.replaceWith(placeholder);
+    };
+    cell.querySelectorAll(".cardacts button").forEach(btn => {
+      btn.onclick = event => {
+        event.stopPropagation();
+        assignSample(it, "Образец: ");
+        if (btn.dataset.act === "similar") { setMode("sample"); runSearch(); }
+      };
+    });
+    cell.onclick = () => {
+      if (SEARCH.armed) { assignSample(it, "Образец: "); return; }
+      const list = items.slice();
+      const galleryLike = list.map(x => ({
+        id: x.id, filename: x.filename, relative_path: x.relative_path || "",
+        volume_id: null, scan_status: "ok",
+        volume_status: x.source_verified ? "online" : "offline",
+      }));
+      const target = galleryLike[i];
+      openViewer(target, i, galleryLike);
+    };
+    grid.appendChild(cell);
+  }
+}
+
+// ---- Экспорт снимка результатов ----
+
+function setSearchExport(snapshot) {
+  const cond = snapshot.snapshot;
+  SEARCH.lastExport = {
+    schema_version: 2,
+    search_type: cond.mode,
+    query: cond.q,
+    with_sample: cond.withSample,
+    sample: cond.sampleId ? { image_id: cond.sampleId, name: cond.sampleName } : null,
+    limit: cond.limit,
+    exported_at: new Date().toISOString(),
+    total: snapshot.items.length,
+    items: snapshot.items.map(it => ({
+      image_id: it.id,
+      filename: it.filename,
+      relative_path: it.relative_path,
+      matches: Array.from(it.hits),
+      score: it.score != null ? it.score : null,
+      source_verified: it.source_verified !== false,
+      ocr_text: it.ocr_text || "",
+    })),
+  };
+  $("#search-export").disabled = !snapshot.items.length;
 }
 
 function downloadSearchJSON() {
-  if (!SEMANTIC.lastExport) return;
-  const payload = JSON.stringify(SEMANTIC.lastExport, null, 2);
+  if (!SEARCH.lastExport) return;
+  const payload = JSON.stringify(SEARCH.lastExport, null, 2);
   const blob = new Blob([payload], { type: "application/json;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
-  const safeQuery = SEMANTIC.lastExport.query.toLowerCase()
-    .replace(/[^\p{L}\p{N}-]+/gu, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "query";
+  const safeQuery = (SEARCH.lastExport.query || "").toLowerCase()
+    .replace(/[^\p{L}\p{N}-]+/gu, "_").replace(/^_+|_+$/g, "").slice(0, 40) ||
+    (SEARCH.lastExport.sample ? SEARCH.lastExport.sample.name.toLowerCase()
+      .replace(/[^\p{L}\p{N}-]+/gu, "_").replace(/^_+|_+$/g, "").slice(0, 40) : "") || "query";
   a.href = url;
-  a.download = `imagevault-${SEMANTIC.lastExport.search_type}-${safeQuery}.json`;
+  a.download = `imagevault-${SEARCH.lastExport.search_type}-${safeQuery}.json`;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -1307,48 +1618,116 @@ function downloadSearchJSON() {
 }
 $("#search-export").onclick = downloadSearchJSON;
 
-async function runSemanticSearch() {
-  const query = $("#semantic-q").value.trim();
-  if (!query) {
+// ---- Единственная точка входа в поиск ----
+
+function setMode(mode) {
+  if (!["text", "semantic", "sample"].includes(mode)) return;
+  SEARCH.mode = mode;
+  // Модель C: смена режима не запускает поиск и не сбрасывает текст.
+  updateSearchUi();
+  scheduleGallerySave();
+}
+
+async function runSearch() {
+  const q = ($("#qInput").value || "").trim();
+  SEARCH.q = q;
+  const limit = Number($("#semantic-limit").value) || 10;
+  const cond = liveConditions();
+  if (cond.mode !== "sample" && !cond.q) {
     $("#semantic-status").textContent = "Введите поисковый запрос";
+    $("#qInput").focus();
     return;
   }
-  const requestId = ++SEMANTIC.ids.semantic;
-  const seq = ++SEMANTIC.seq;
-  const button = $("#semantic-search");
+  if (cond.mode === "sample" && !cond.sampleId) {
+    $("#semantic-status").textContent = "Нет образца: нажмите «Образец» и кликните изображение или «Использовать как образец» в просмотрщике";
+    return;
+  }
+  const seq = ++SEARCH.seq;
+  const button = $("#qGo");
   button.disabled = true;
   $("#search-export").disabled = true;
-  $("#semantic-status").textContent = "Ищу по изображениям…";
-  $("#semantic-results").hidden = false;
-  $("#semantic-results").innerHTML = '<div class="muted semantic-empty">Выполняется семантический поиск…</div>';
-  $("#grid").hidden = true;
-  document.querySelector(".pager").hidden = true;
+  $("#semantic-status").textContent = "Идёт поиск…";
   try {
-    const limit = $("#semantic-limit").value;
-    const params = new URLSearchParams({ q: query, limit });
-    const data = await api("/api/semantic/search?" + params);
-    if (seq !== SEMANTIC.seq) return;
-    setSearchExport("semantic", query, limit, data);
-    $("#semantic-status").textContent = `Семантический поиск · результатов: ${data.items?.length || 0}`;
-    renderSearchResults(data.items || [], "semantic");
+    let items, label;
+    if (cond.mode === "sample") {
+      items = await fetchSimilar(cond.sampleId, limit);
+      label = "Похожие на образец «" + cond.sampleName + "»";
+    } else {
+      // Основной запрос и (при участии образца) поиск похожих стартуют
+      // одновременно — комбинированный поиск не ждёт два раунда.
+      const primaryPromise = cond.mode === "semantic"
+        ? fetchSemantic(cond.q, limit)
+        : fetchTextAndOcr(cond.q, limit);
+      const simPromise = cond.withSample ? fetchSimilar(cond.sampleId, limit) : null;
+      const [primary, sim] = await Promise.all([primaryPromise, simPromise]);
+      items = primary;
+      label = (cond.mode === "semantic" ? "По смыслу: " : "Текст: ") + "«" + cond.q + "»";
+      if (sim) {
+        items = rrfMerge(primary, sim, limit * 2);
+        label += " + образец «" + cond.sampleName + "»";
+      }
+    }
+    if (seq !== SEARCH.seq) return;
+    SEARCH.snapshot = {
+      items,
+      label,
+      snapshot: { mode: cond.mode, q: cond.q, withSample: cond.withSample,
+                  sampleId: cond.sampleId, sampleName: cond.sampleName, limit },
+    };
+    $("#searchBar").hidden = false;
+    $("#searchLabel").textContent = "Результаты · " + label + " · " + items.length;
+    setSearchExport(SEARCH.snapshot);
+    renderSearchResults();
+    updateStaleTag();
+    $("#semantic-status").textContent = "Результатов: " + items.length;
   } catch (e) {
-    if (seq !== SEMANTIC.seq) return;
-    $("#semantic-status").textContent = "Ошибка семантического поиска";
-    $("#semantic-results").innerHTML = `<div class="err semantic-empty">${esc(e.message)}</div>`;
+    if (seq !== SEARCH.seq) return;
+    $("#semantic-status").textContent = "Ошибка поиска";
+    $("#searchBar").hidden = false;
+    $("#grid").innerHTML = '<div class="empty-state err">' + esc(e.message) + "</div>";
   } finally {
-    if (requestId === SEMANTIC.ids.semantic) button.disabled = false;
+    if (seq === SEARCH.seq) button.disabled = false;
   }
 }
 
-async function showImageSearchResults(data, label) {
-  setSearchExport("image", label, $("#semantic-limit").value, data);
-  const warning = data.verification_window_exhausted ? " · выдача ограничена окном проверки" : "";
-  $("#semantic-status").textContent = `Поиск по изображению · результатов: ${data.items?.length || 0}${warning}`;
-  $("#semantic-results").hidden = false;
-  $("#grid").hidden = true;
-  document.querySelector(".pager").hidden = true;
-  renderSearchResults(data.items || [], "image");
-}
+$("#qGo").onclick = () => { runSearch(); };
+$("#qInput").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); runSearch(); } });
+$("#qInput").addEventListener("input", () => {
+  // Модель C: набор текста не запускает поиск — только обновляет условия,
+  // подсказку и маркер «условия изменены».
+  SEARCH.q = $("#qInput").value;
+  updateSearchHint();
+  updateStaleTag();
+  scheduleGallerySave();
+});
+$("#qClear").onclick = () => {
+  $("#qInput").value = "";
+  SEARCH.q = "";
+  updateSearchHint();
+  updateStaleTag();
+  scheduleGallerySave();
+  $("#semantic-status").textContent = "Запрос очищен; показанные результаты сохранены до следующего поиска";
+};
+document.querySelectorAll("#searchModes button").forEach(b => {
+  b.onclick = () => setMode(b.dataset.mode);
+});
+$("#withSample").onchange = () => {
+  SEARCH.withSample = $("#withSample").checked;
+  updateSearchHint();
+  updateStaleTag();
+  scheduleGallerySave();
+};
+$("#smpBtn").onclick = toggleArmed;
+$("#smpClear").onclick = clearSample;
+$("#smpClear").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); clearSample(); } };
+$("#search-close").onclick = onGalleryChange(async () => {
+  // Возврат к галерее: снимок результатов не уничтожается, просто скрывается.
+  $("#searchBar").hidden = true;
+  $("#semantic-status").textContent = "";
+  await loadImages();
+});
+
+// ---- Поиск по загруженному файлу (существующая возможность) ----
 
 async function runUploadedImageSearch() {
   const file = $("#image-query-file").files[0];
@@ -1356,92 +1735,43 @@ async function runUploadedImageSearch() {
     $("#semantic-status").textContent = "Сначала выберите файл изображения";
     return;
   }
-  const button = $("#image-query-search");
-  const requestId = ++SEMANTIC.ids.image;
-  const seq = ++SEMANTIC.seq;
-  button.disabled = true;
+  const seq = ++SEARCH.seq;
+  const limit = Number($("#semantic-limit").value) || 10;
   $("#search-export").disabled = true;
   $("#semantic-status").textContent = "Создаю вектор изображения и ищу похожие…";
-  $("#semantic-results").hidden = false;
-  $("#semantic-results").innerHTML = '<div class="muted semantic-empty">Обработка изображения…</div>';
-  $("#grid").hidden = true;
-  document.querySelector(".pager").hidden = true;
   try {
-    const limit = $("#semantic-limit").value;
-    const params = new URLSearchParams({ limit });
+    const params = new URLSearchParams({ limit: String(limit) });
     const data = await api("/api/semantic/by-image?" + params, {
       method: "POST",
       headers: { "Content-Type": file.type || "application/octet-stream" },
-      body: file
+      body: file,
     });
-    if (seq !== SEMANTIC.seq) return;
-    await showImageSearchResults(data, file.name);
+    if (seq !== SEARCH.seq) return;
+    const items = (data.items || []).filter(x => x.image_id).map(x => normalizeHit(x, "semantic"));
+    const warning = data.verification_window_exhausted ? " · выдача ограничена окном проверки" : "";
+    SEARCH.snapshot = {
+      items,
+      label: "Похожие на файл «" + file.name + "»",
+      snapshot: { mode: "image", q: file.name, withSample: false,
+                  sampleId: null, sampleName: "", limit },
+    };
+    $("#searchBar").hidden = false;
+    $("#searchLabel").textContent = "Результаты · " + SEARCH.snapshot.label + " · " + items.length + warning;
+    setSearchExport(SEARCH.snapshot);
+    renderSearchResults();
+    $("#staleTag").hidden = true;
+    $("#semantic-status").textContent = "Результатов: " + items.length;
   } catch (e) {
-    if (seq !== SEMANTIC.seq) return;
+    if (seq !== SEARCH.seq) return;
     $("#semantic-status").textContent = "Ошибка поиска по изображению";
-    $("#semantic-results").innerHTML = `<div class="err semantic-empty">${esc(e.message)}</div>`;
+    $("#searchBar").hidden = false;
+    $("#grid").innerHTML = '<div class="empty-state err">' + esc(e.message) + "</div>";
   } finally {
-    if (requestId === SEMANTIC.ids.image) button.disabled = false;
+    $("#image-query-file").value = "";
   }
 }
-$("#image-query-search").onclick = runUploadedImageSearch;
-
-$("#semantic-search").onclick = runSemanticSearch;
-$("#semantic-q").addEventListener("keydown", e => {
-  if (e.key === "Enter") runSemanticSearch();
-});
-
-async function runOCRSearch() {
-  const query = $("#ocr-q").value.trim();
-  if (!query) {
-    $("#semantic-status").textContent = "Введите текст для OCR-поиска";
-    return;
-  }
-  const requestId = ++SEMANTIC.ids.ocr;
-  const seq = ++SEMANTIC.seq;
-  const button = $("#ocr-search");
-  button.disabled = true;
-  $("#search-export").disabled = true;
-  $("#semantic-status").textContent = "Ищу текст OCR…";
-  $("#semantic-results").hidden = false;
-  $("#semantic-results").innerHTML = '<div class="muted semantic-empty">Выполняется OCR-поиск…</div>';
-  $("#grid").hidden = true;
-  document.querySelector(".pager").hidden = true;
-  try {
-    const limit = $("#semantic-limit").value;
-    const params = new URLSearchParams({ q: query, limit });
-    const data = await api("/api/ocr/search?" + params);
-    if (seq !== SEMANTIC.seq) return;
-    setSearchExport("ocr", query, limit, data);
-    $("#semantic-status").textContent = `Поиск по OCR · результатов: ${data.items?.length || 0}`;
-    renderSearchResults(data.items || [], "ocr");
-  } catch (e) {
-    if (seq !== SEMANTIC.seq) return;
-    $("#semantic-status").textContent = "Ошибка OCR-поиска";
-    $("#semantic-results").innerHTML = `<div class="err semantic-empty">${esc(e.message)}</div>`;
-  } finally {
-    if (requestId === SEMANTIC.ids.ocr) button.disabled = false;
-  }
-}
-$("#ocr-search").onclick = runOCRSearch;
-$("#ocr-q").addEventListener("keydown", e => {
-  if (e.key === "Enter") runOCRSearch();
-});
-
-$("#semantic-clear").onclick = () => {
-  SEMANTIC.seq++;
-  SEMANTIC.lastExport = null;
-  $("#semantic-q").value = "";
-  $("#ocr-q").value = "";
-  $("#semantic-status").textContent = "";
-  $("#semantic-results").hidden = true;
-  $("#semantic-results").innerHTML = "";
-  $("#semantic-search").disabled = false;
-  $("#ocr-search").disabled = false;
-  $("#search-export").disabled = true;
-  $("#grid").hidden = false;
-  document.querySelector(".pager").hidden = false;
-};
+$("#image-query-btn").onclick = () => $("#image-query-file").click();
+$("#image-query-file").onchange = runUploadedImageSearch;
 // Пагинация меняет видимую страницу и якорь — это изменение состояния
 // галереи: обёртка блокирует его во время переключения и регистрирует
 // цепочку для flushGalleryState.
@@ -1564,30 +1894,24 @@ async function vStep(d) {
   }
 }
 
+// «Использовать как образец» в просмотрщике: назначает образец и больше
+// ничего — поиск не запускается (модель C), просмотрщик остаётся открытым.
+$("#viewer-sample").onclick = () => {
+  const current = V.items[V.idx];
+  if (!current?.id) return;
+  assignSample(current, "Образец: ");
+};
+
+// «Найти похожие»: явный запуск поиска — единственное исключение из правила
+// «изменения условий не ищут сами». Изображение становится образцом, режим
+// переключается на «По образцу», результаты заменяются.
 $("#viewer-similar").onclick = async () => {
   const current = V.items[V.idx];
   if (!current?.id) return;
-  const button = $("#viewer-similar");
-  button.disabled = true;
-  const seq = ++SEMANTIC.seq;
-  try {
-    const limit = $("#semantic-limit").value;
-    const params = new URLSearchParams({ limit });
-    const data = await api(`/api/images/${encodeURIComponent(current.id)}/similar?` + params);
-    if (seq !== SEMANTIC.seq) return;
-    $("#viewer").hidden = true;
-    $("#semantic-results").hidden = false;
-    $("#grid").hidden = true;
-    document.querySelector(".pager").hidden = true;
-    const warning = data.verification_window_exhausted ? " · выдача ограничена окном проверки" : "";
-    $("#semantic-status").textContent = `Похожие на ${current.filename || "изображение"} · результатов: ${data.items?.length || 0}${warning}`;
-    setSearchExport("image", current.filename || current.id, limit, data);
-    renderSearchResults(data.items || [], "image");
-  } catch (e) {
-    alert(e.message);
-  } finally {
-    button.disabled = false;
-  }
+  assignSample(current, "Образец: ");
+  setMode("sample");
+  $("#viewer").hidden = true;
+  await runSearch();
 };
 $("#viewer-close").onclick = closeViewer;
 // «Открыть папку» меняет том, корень, префикс, режим и страницу галереи —
@@ -1762,6 +2086,7 @@ setInterval(async () => {
 
 (async () => {
   try {
+    updateSearchUi();
     const s = await (await fetch("/api/auth/status")).json();
     $("#logout").hidden = !s.auth_required;
     AUTHED = s.authenticated;

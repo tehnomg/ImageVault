@@ -316,123 +316,182 @@ async function main() {
   context.loadImages = realLoadImages;
   console.log("ok - gallery pages across boundaries, search lists do not");
 
-  // ---------- D. concurrent searches keep independent state ----------
+  // ---------- D. search model C: criteria vs snapshot ----------
 
   let pending = [];
   context.api = (p) => new Promise((resolve, reject) => {
     pending.push({ path: String(p), resolve, reject });
   });
+  const SEARCH = run("SEARCH");
+  const settleSearch = async () => { for (let i = 0; i < 6; i++) await tick(); };
 
-  // D1. OCR and semantic interleaved: the later semantic answer wins even
-  // though OCR resolves first; the stale OCR render must not replace it.
+  // D1. Text mode queries both the name endpoint and OCR in parallel and
+  // merges results by image id, marking which source produced each hit.
   pending = [];
-  $("#ocr-q").value = "invoice";
-  $("#semantic-q").value = "cat";
+  context.setMode("text");
+  $("#qInput").value = "cat";
   $("#semantic-limit").value = "10";
-
-  const pOcr = context.runOCRSearch();
-  const pSem = context.runSemanticSearch();
-  await tick();
-  assert.strictEqual(pending.length, 2);
-  assert.strictEqual($("#ocr-search").disabled, true);
-  assert.strictEqual($("#semantic-search").disabled, true);
+  const pText = context.runSearch();
+  await settleSearch();
+  assert.strictEqual(pending.length, 2, "text search queries name and OCR endpoints together");
+  const nameReq = pending.find(x => x.path.startsWith("/api/images?"));
+  const ocrReq = pending.find(x => x.path.startsWith("/api/ocr/search"));
+  assert.ok(nameReq && ocrReq, "both text sources requested");
+  assert.strictEqual($("#qGo").disabled, true);
   assert.strictEqual($("#search-export").disabled, true);
 
-  const semReq = pending.find(x => x.path.startsWith("/api/semantic/search"));
-  semReq.resolve({
-    items: [{ image_id: "a1", filename: "a1.png", relative_path: "a/a1.png", score: 0.91, source_verified: true }],
-    total: 1,
-  });
-  await pSem;
-  assert.match($("#semantic-status").textContent, /Семантический поиск · результатов: 1/);
-  assert.strictEqual($("#semantic-search").disabled, false,
-    "finished search unlocks its own button");
-  assert.strictEqual($("#ocr-search").disabled, true,
-    "still-running OCR keeps its button locked");
-
-  const ocrReq = pending.find(x => x.path.startsWith("/api/ocr/search"));
   ocrReq.resolve({
-    items: [{ image_id: "o1", filename: "o1.png", relative_path: "o/o1.png", text_content: "invoice", engine: "tesseract", language: "rus", confidence: 0.8, source_verified: true }],
+    items: [{ image_id: "a1", filename: "a1.png", relative_path: "a/a1.png",
+              text_content: "cat food", source_verified: true }],
     total: 1,
   });
-  await pOcr;
-  assert.match($("#semantic-status").textContent, /Семантический поиск · результатов: 1/,
-    "stale-by-arrival OCR response must not overwrite the newer result");
-  assert.strictEqual($("#ocr-search").disabled, false,
-    "OCR button unlocks when its request settles");
-  assert.strictEqual($("#image-query-search").disabled, false);
-  console.log("ok - stale search response is discarded, buttons unlock");
-
-  // D2. Two runs of the same search: the newest answer wins, the stale one
-  // neither renders nor leaves the button locked.
-  pending = [];
-  $("#semantic-q").value = "old";
-  const p1 = context.runSemanticSearch();
-  $("#semantic-q").value = "new";
-  const p2 = context.runSemanticSearch();
-  await tick();
-  assert.strictEqual(pending.length, 2);
-
-  pending[0].resolve({
-    items: [
-      { image_id: "x1", filename: "x1.png", relative_path: "x/x1.png", score: 0.5, source_verified: true },
-      { image_id: "x2", filename: "x2.png", relative_path: "x/x2.png", score: 0.4, source_verified: true },
-    ],
+  nameReq.resolve({
+    items: [{ id: "a1", filename: "a1.png", relative_path: "a/a1.png", scan_status: "ok", volume_status: "online" },
+            { id: "o1", filename: "o1.png", relative_path: "o/o1.png", scan_status: "ok", volume_status: "online" }],
     total: 2,
   });
-  await p1;
-  assert.strictEqual($("#semantic-status").textContent, "Ищу по изображениям…",
-    "stale run of the same search must not render");
+  await pText;
+  assert.strictEqual(SEARCH.snapshot.items.length, 2,
+    "same image found by name and OCR merges into one result");
+  const mergedA1 = SEARCH.snapshot.items.find(x => x.id === "a1");
+  assert.ok(mergedA1.hits.has("name") && mergedA1.hits.has("ocr"),
+    "merged result keeps the hit sources of both endpoints");
+  assert.match($("#semantic-status").textContent, /Результатов: 2/);
+  assert.strictEqual($("#qGo").disabled, false, "finished search unlocks the button");
+  assert.strictEqual($("#search-export").disabled, false);
+  assert.strictEqual($("#staleTag").hidden, true,
+    "fresh results are not marked stale");
+  console.log("ok - text search merges name and OCR results and marks hit sources");
 
-  pending[1].resolve({
-    items: [{ image_id: "y1", filename: "y1.png", relative_path: "y/y1.png", score: 0.7, source_verified: true }],
-    total: 1,
-  });
-  await p2;
-  assert.strictEqual($("#semantic-status").textContent, "Семантический поиск · результатов: 1",
-    "newest run renders and reports its own count");
-  assert.strictEqual($("#semantic-search").disabled, false);
-  console.log("ok - two runs of the same search keep the newest result");
+  // D2. Changing live conditions never searches by itself: results survive,
+  // the stale marker appears; assigning a sample also does not search.
+  context.assignSample({ id: "smp1", filename: "sample.png" });
+  assert.strictEqual(SEARCH.sample.image_id, "smp1");
+  await settleSearch();
+  assert.strictEqual(pending.length, 2, "assigning a sample issues no request");
+  run('SEARCH.q = "dog"');
+  context.updateStaleTag();
+  assert.strictEqual($("#staleTag").hidden, false,
+    "stale marker appears once live conditions diverge from the snapshot");
+  assert.strictEqual(pending.length, 2, "criteria change does not trigger a search");
+  assert.ok(SEARCH.snapshot, "displayed results survive the criteria change");
+  context.clearSample();
+  assert.strictEqual(SEARCH.sample, null);
+  assert.strictEqual($("#smpChip").hidden, true);
+  assert.ok(SEARCH.snapshot, "snapshot survives sample removal");
+  console.log("ok - criteria changes never search by themselves; results survive");
 
-  // D3. Clearing the search cancels an in-flight request.
+  // D3. Sample mode without a sample explains itself and issues no request.
   pending = [];
-  $("#semantic-q").value = "cancel-me";
-  const p3 = context.runSemanticSearch();
-  $("#semantic-clear").onclick();
+  context.setMode("sample");
+  await context.runSearch();
+  await settleSearch();
+  assert.strictEqual(pending.length, 0);
+  assert.match($("#semantic-status").textContent, /Нет образца/);
+
+  // D4. Sample mode queries the similar endpoint for the sample image.
+  context.assignSample({ id: "smp1", filename: "sample.png" });
+  context.setMode("sample");
+  const pSim = context.runSearch();
+  await settleSearch();
+  assert.strictEqual(pending.length, 1);
+  assert.match(pending[0].path, /\/api\/images\/smp1\/similar/);
   pending[0].resolve({
-    items: [{ image_id: "z1", filename: "z1.png", relative_path: "z/z1.png", score: 0.6, source_verified: true }],
+    items: [{ image_id: "sim1", filename: "sim1.png", relative_path: "s/sim1.png",
+              score: 0.8, source_verified: true }],
     total: 1,
   });
-  await p3;
-  assert.strictEqual($("#semantic-status").textContent, "",
-    "response arriving after clear must not render");
-  assert.strictEqual($("#semantic-search").disabled, false);
-  assert.strictEqual($("#ocr-search").disabled, false);
-  console.log("ok - clear cancels an in-flight search");
+  await pSim;
+  assert.strictEqual(SEARCH.snapshot.items.length, 1);
+  assert.ok(SEARCH.snapshot.items[0].hits.has("similar"));
+  assert.strictEqual(SEARCH.snapshot.snapshot.mode, "sample");
+  console.log("ok - sample search uses the similar endpoint");
 
-  // D4. By-image search and OCR search interleaved.
+  // D5. Text + sample combines three endpoints; RRF merge keeps items from
+  // both the text search and the similar list.
+  pending = [];
+  context.assignSample({ id: "smp1", filename: "sample.png" });
+  context.setMode("text");
+  $("#qInput").value = "cat";
+  SEARCH.withSample = true;
+  const pComb = context.runSearch();
+  await settleSearch();
+  assert.strictEqual(pending.length, 3, "combined search queries name, OCR and similar");
+  for (const req of pending) {
+    if (req.path.includes("/similar")) {
+      req.resolve({ items: [{ image_id: "sim1", filename: "sim1.png",
+                              relative_path: "s/sim1.png", score: 0.8, source_verified: true }], total: 1 });
+    } else if (req.path.startsWith("/api/ocr/")) {
+      req.resolve({ items: [{ image_id: "a1", filename: "a1.png", relative_path: "a/a1.png",
+                              text_content: "cat", source_verified: true }], total: 1 });
+    } else {
+      req.resolve({ items: [{ id: "a1", filename: "a1.png", relative_path: "a/a1.png",
+                              scan_status: "ok", volume_status: "online" }], total: 1 });
+    }
+  }
+  await pComb;
+  const combIds = SEARCH.snapshot.items.map(x => x.id);
+  assert.ok(combIds.includes("a1") && combIds.includes("sim1"),
+    "RRF merge keeps results from the text search and the similar list");
+  assert.match($("#searchLabel").textContent, /образец/);
+  console.log("ok - text+sample combination merges all three endpoints");
+
+  // D6. Clearing the query keeps the displayed results (model C).
+  $("#qClear").onclick();
+  assert.strictEqual(SEARCH.q, "");
+  assert.ok(SEARCH.snapshot, "results survive the query being cleared");
+  assert.strictEqual(pending.length, 3, "clearing the query issues no request");
+  console.log("ok - clearing the query does not destroy displayed results");
+
+  // D7. By-image upload search: snapshot is labelled "image" and never stale.
   pending = [];
   $("#image-query-file").files = [{ name: "q.png", type: "image/png" }];
-  $("#ocr-q").value = "abc";
   const pImg = context.runUploadedImageSearch();
-  const pOcr2 = context.runOCRSearch();
-  await tick();
-  assert.strictEqual(pending.length, 2);
-
-  const ocrReq2 = pending.find(x => x.path.startsWith("/api/ocr/search"));
-  ocrReq2.resolve({ items: [], total: 0 });
-  await pOcr2;
-  assert.strictEqual($("#semantic-status").textContent, "Поиск по OCR · результатов: 0");
-  assert.strictEqual($("#ocr-search").disabled, false);
-  assert.strictEqual($("#image-query-search").disabled, true);
-
-  const imgReq = pending.find(x => x.path.startsWith("/api/semantic/by-image"));
-  imgReq.resolve({ items: [], total: 0 });
+  await settleSearch();
+  assert.strictEqual(pending.length, 1);
+  assert.match(pending[0].path, /\/api\/semantic\/by-image/);
+  pending[0].resolve({ items: [{ image_id: "i1", filename: "i1.png", source_verified: true }], total: 1 });
   await pImg;
-  assert.strictEqual($("#semantic-status").textContent, "Поиск по OCR · результатов: 0",
-    "late by-image response must not overwrite the newer OCR result");
-  assert.strictEqual($("#image-query-search").disabled, false);
-  console.log("ok - by-image and OCR searches stay independent");
+  assert.strictEqual(SEARCH.snapshot.snapshot.mode, "image");
+  assert.strictEqual($("#staleTag").hidden, true,
+    "image-mode snapshot has no live conditions to compare with");
+  assert.strictEqual($("#image-query-file").value, "");
+  console.log("ok - by-image search works and never shows the stale marker");
+
+  // D8. Restoring saved criteria applies them without searching.
+  pending = [];
+  context.applySearchCriteria({
+    search_mode: "semantic", search_q: "кот",
+    search_with_sample: true,
+    sample: { image_id: "s9", name: "nine.png" },
+  });
+  assert.strictEqual(SEARCH.mode, "semantic");
+  assert.strictEqual($("#qInput").value, "кот");
+  assert.strictEqual(SEARCH.withSample, true);
+  assert.strictEqual(SEARCH.sample.image_id, "s9");
+  await settleSearch();
+  const checkReq = pending.find(x => x.path === "/api/images/s9");
+  assert.ok(checkReq, "restored sample is validated against the catalogue");
+  checkReq.resolve({ id: "s9", filename: "nine.png" });
+  await settleSearch();
+  assert.strictEqual($("#smpChip").hidden, false);
+  assert.strictEqual(pending.length, 1, "restore applies criteria but does not search");
+  // A sample that no longer exists is dropped from the chip.
+  context.applySearchCriteria({
+    search_mode: "text", search_q: "", search_with_sample: false,
+    sample: { image_id: "gone", name: "gone.png" },
+  });
+  await settleSearch();
+  const goneReq = pending.find(x => x.path === "/api/images/gone");
+  goneReq.reject(new Error("404"));
+  await settleSearch();
+  assert.strictEqual(SEARCH.sample, null, "a missing sample image is dropped");
+  // Unknown mode falls back to text.
+  context.applySearchCriteria({ search_mode: "bogus", search_q: "x",
+                                search_with_sample: false, sample: null });
+  assert.strictEqual(SEARCH.mode, "text");
+  assert.strictEqual(SEARCH.sample, null);
+  console.log("ok - saved criteria restore without searching; missing sample is dropped");
 
   // ---------- E. «Открыть папку» uses the viewer's own item ----------
 
@@ -514,14 +573,19 @@ async function main() {
   metaById["/api/images/a9"] = {
     id: "a9", filename: "a9.png", volume_id: "v7", relative_path: "seven/deep/a9.png",
   };
-  const card = makeEl("card");
-  card.dataset = { imageId: encodeURIComponent("a9") };
-  const box = $("#semantic-results");
-  box.querySelectorAll = sel => (sel === ".semantic-open" ? [card] : []);
-  context.renderSearchResults(
-    [{ image_id: "a9", filename: "a9.png", relative_path: "seven/deep/a9.png", score: 0.5, source_verified: true }],
-    "semantic",
-  );
+  const gridEl = $("#grid");
+  const cellsBefore = gridEl.children.length;
+  run(`SEARCH.snapshot = {
+    items: [{ id: "a9", filename: "a9.png", relative_path: "seven/deep/a9.png",
+              score: 0.5, source_verified: true, ocr_text: "", hits: new Set(["semantic"]) }],
+    label: "тест",
+    snapshot: { mode: "semantic", q: "cat", withSample: false,
+                sampleId: null, sampleName: "", limit: 10 }
+  }`);
+  context.renderSearchResults();
+  const card = gridEl.children[gridEl.children.length - 1];
+  assert.ok(card, "search results render as cells into the shared grid");
+  assert.strictEqual(gridEl.children.length, cellsBefore + 1);
   card.onclick();
   await tick(); await tick(); await tick();
   assert.strictEqual(V.gallery, false);
