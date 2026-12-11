@@ -1349,10 +1349,11 @@ class CatalogService:
         можно применить в любой библиотеке: байты читаются из общего
         хранилища и эмбеддинг строится в модели текущей конфигурации.
         """
-        meta = global_sample.load_meta()
+        # Пара читается из одной версии хранилища, чтобы мета и байты
+        # не могли смешаться при одновременном новом назначении образца.
+        meta, data = global_sample.load_pair()
         if meta is None:
             raise ServiceError("conflict", "No global sample is set; assign one first.")
-        data = global_sample.load_bytes()
         if not data:
             raise ServiceError("conflict",
                                "Global sample file is missing; reassign the sample.")
