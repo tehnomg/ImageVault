@@ -296,14 +296,32 @@ const jobDetails = job => {
 };
 
 let activeTab = "volumes";
+// Вкладки интерфейса, которые могут быть сохранены как активная для
+// библиотеки: значение хранится в собственном состоянии галереи этой
+// библиотеки (gallery_state_v1 в настройках её worker'а), поэтому при
+// возврате открывается вкладка, на которой пользователь уходил из неё.
+const GALLERY_TABS = ["volumes", "gallery", "jobs"];
+// Пользователь явно переключил вкладку в этой сессии. Только после
+// восстановления или явного переключения payload начинает нести active_tab:
+// дефолтная «volumes» при загрузке страницы не должна затирать сохранённую
+// вкладку до завершения восстановления.
+let galleryTabTouched = false;
 const activeScans = new Map();
+
+function applyTabUi(name) {
+  activeTab = name;
+  document.querySelectorAll("nav button[data-tab]").forEach(x =>
+    x.classList.toggle("active", x.dataset.tab === name));
+  document.querySelectorAll("section").forEach(s =>
+    s.hidden = s.id !== "tab-" + name);
+}
+
 document.querySelectorAll("nav button[data-tab]").forEach(b => b.onclick = async () => {
   // Во время переключения библиотек новая навигация не начинается: иначе
   // восстановление/загрузка стартовали бы уже после формирования payload.
   if (galleryLocked()) return;
-  activeTab = b.dataset.tab;
-  document.querySelectorAll("nav button[data-tab]").forEach(x => x.classList.toggle("active", x === b));
-  document.querySelectorAll("section").forEach(s => s.hidden = s.id !== "tab-" + activeTab);
+  galleryTabTouched = true;
+  applyTabUi(b.dataset.tab);
   try {
     const token = beginNav();
     if (activeTab === "volumes") await loadVolumes(token);
@@ -730,9 +748,10 @@ $("#f-up").onclick = onGalleryChange(async () => {
 // Состояние хранится на сервере отдельно для каждой библиотеки
 // (GET/PUT /api/gallery/state). Восстанавливается один раз — при первом
 // открытии вкладки «Галерея»: том, корень, папку, режим просмотра,
-// сортировку, направление, фильтр, поиск, затем позицию прокрутки через
-// якорь (anchor_image_id + anchor_offset_px). Все асинхронные шаги
-// защищены navSeq-токеном; устаревшие ответы отбрасываются полностью.
+// сортировку, направление, фильтр, поиск, активную вкладку, затем позицию
+// прокрутки через якорь (anchor_image_id + anchor_offset_px). Все
+// асинхронные шаги защищены navSeq-токеном; устаревшие ответы отбрасываются
+// полностью.
 //
 // Восстановление и сохранение управляются раздельными флагами (совместное
 // использование одного флага было причиной гонки, исправленной для
@@ -754,7 +773,13 @@ $("#f-up").onclick = onGalleryChange(async () => {
 //                           ДО первого await операции и запрещает всем
 //                           путям пользовательского изменения состояния
 //                           галереи (обработчики через onGalleryChange,
-//                           контролы через setGalleryControlsBusy).
+//                           контролы через setGalleryControlsBusy);
+//   galleryTabTouched     — пользователь явно переключил вкладку в этой
+//                           сессии (объявлен рядом с activeTab). Только
+//                           после этого или после завершения восстановления
+//                           payload несёт active_tab: дефолтная «volumes»
+//                           при загрузке страницы не затирает сохранённую
+//                           вкладку библиотеки до восстановления.
 //
 // Если пользовательская навигация прерывает начальное восстановление,
 // устаревшее восстановление не меняет флаги, DOM и G.* актуальной
@@ -821,7 +846,7 @@ function selectHasOption(sel, value) {
 }
 
 function galleryPayload() {
-  return {
+  const payload = {
     version: GALLERY_STATE_VERSION,
     volume_id: G.volumeId || $("#f-volume").value || null,
     root_id: G.rootId || null,
@@ -834,6 +859,14 @@ function galleryPayload() {
     anchor_image_id: galleryAnchor.imageId,
     anchor_offset_px: galleryAnchor.offsetPx,
   };
+  // Активная вкладка включается только когда она достоверно относится к
+  // этой сессии: восстановление завершено либо пользователь явно переключил
+  // вкладку. Иначе дефолтная «volumes», установленная при загрузке страницы,
+  // затирала бы сохранённую вкладку библиотеки до восстановления. Сервер
+  // объединяет payload с текущим состоянием, поэтому отсутствующее поле
+  // сохраняет прежнее значение.
+  if (galleryRestored || galleryTabTouched) payload.active_tab = activeTab;
+  return payload;
 }
 
 function galleryStateWorthSaving() {
@@ -994,6 +1027,16 @@ async function runGalleryRestore(token) {
   try { saved = await api("/api/gallery/state"); } catch (e) { saved = null; }
   if (navStale(token)) return abandonGalleryRestore();
   if (!saved || typeof saved !== "object") saved = {};
+
+  // 0. Вкладка: сохранённая вкладка применяется, только если пользователь
+  //    с момента загрузки страницы не переключал вкладку явно (явный клик —
+  //    более свежее намерение). Если сохранённого значения в интерфейсе уже
+  //    нет, остаётся текущая вкладка (безопасное значение по умолчанию).
+  if (!galleryTabTouched) {
+    const savedTab = typeof saved.active_tab === "string" ? saved.active_tab : "";
+    if (savedTab && savedTab !== activeTab && GALLERY_TABS.includes(savedTab))
+      applyTabUi(savedTab);
+  }
 
   // 1. Том: сохранённый, если он ещё есть в списке; иначе первый доступный
   //    (безопасное значение по умолчанию, как и при первом запуске).
@@ -1615,11 +1658,11 @@ $("#viewer-open-folder").onclick = onGalleryChange(async () => {
     $("#folder-controls").hidden = false;
 
     if (activeTab !== "gallery") {
-      activeTab = "gallery";
-      document.querySelectorAll('nav button[data-tab]').forEach(button =>
-        button.classList.toggle("active", button.dataset.tab === "gallery"));
-      document.querySelectorAll("section").forEach(section =>
-        section.hidden = section.id !== "tab-gallery");
+      // Переход на вкладку галереи по действию пользователя («открыть
+      // папку» из просмотрщика) — такое переключение фиксируется, чтобы
+      // сохранённая вкладка библиотеки обновила значение.
+      galleryTabTouched = true;
+      applyTabUi("gallery");
     }
     $("#viewer").hidden = true;
     await loadFolders(token);
@@ -1725,5 +1768,31 @@ setInterval(async () => {
     if (!AUTHED) await showLogin();
     await loadVolumes(beginNav());
     await refreshLibraryControl();
+    await restoreInitialTab();
   } catch (e) { status(e.message); }
 })();
+
+// При загрузке страницы применяется сохранённая активная вкладка этой
+// библиотеки. Вкладка хранится в собственном состоянии галереи библиотеки
+// (каждый worker держит свой снимок gallery_state_v1), поэтому возврат в
+// библиотеку открывает вкладку, на которой пользователь уходил из неё.
+// Нет сохранённого состояния, оно не пришло или сохранённая вкладка в
+// интерфейсе больше не существует — остаётся вкладка по умолчанию
+// («volumes»). Здесь флаг galleryTabTouched не выставляется: применяется
+// сохранённое значение, а не новое намерение пользователя.
+async function restoreInitialTab() {
+  let saved = null;
+  try { saved = await api("/api/gallery/state"); } catch (e) { return; }
+  if (!saved || typeof saved !== "object") return;
+  const tab = typeof saved.active_tab === "string" ? saved.active_tab : "";
+  if (!tab || !GALLERY_TABS.includes(tab)) return;
+  if (tab === "gallery") {
+    // Пользователь ушёл на вкладке галереи: применяем вкладку и сразу
+    // восстанавливаем галерею, иначе осталась бы пустая секция.
+    applyTabUi("gallery");
+    restoreGalleryState().catch(e => status(e.message));
+    return;
+  }
+  if (tab !== activeTab) applyTabUi(tab);
+  if (tab === "jobs") loadJobs().catch(e => status(e.message));
+}

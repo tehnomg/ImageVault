@@ -29,11 +29,13 @@ _GALLERY_VIEW_MODES = ("all", "folders")
 _GALLERY_DIRECTIONS = ("asc", "desc")
 _GALLERY_STATUSES = ("", "ok", "corrupt", "missing")  # scan_status values plus "no filter"
 _GALLERY_MAX_Q = 200
+# Вкладки интерфейса, которые можно сохранить как активную для библиотеки.
+_GALLERY_TABS = ("volumes", "gallery", "jobs")
 
 def _gallery_default_state():
     return {"version": _GALLERY_STATE_VERSION, "volume_id": None, "root_id": None,
             "prefix": "", "view_mode": "all", "order": "name", "direction": "asc",
-            "status": "", "q": "", "anchor_image_id": None,
+            "status": "", "q": "", "active_tab": "volumes", "anchor_image_id": None,
             "anchor_offset_px": 0, "updated_at": None}
 
 def _gallery_choice(value, allowed, name):
@@ -82,6 +84,9 @@ def _validate_gallery_state(conn, payload, base):
     if "view_mode" in payload:
         state["view_mode"] = _gallery_choice(payload["view_mode"],
                                              _GALLERY_VIEW_MODES, "view_mode")
+    if "active_tab" in payload:
+        state["active_tab"] = _gallery_choice(payload["active_tab"],
+                                              _GALLERY_TABS, "active_tab")
     if "order" in payload:
         state["order"] = _gallery_choice(payload["order"],
                                          tuple(sorted(repo._ORDERS)), "order")

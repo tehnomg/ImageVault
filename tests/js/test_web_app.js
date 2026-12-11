@@ -93,9 +93,25 @@ function elFor(sel) {
 }
 const $ = elFor;
 
+// Кнопки вкладок и секции существуют как стабы: приложение навешивает
+// обработчики на кнопки при загрузке, а тесты вкладок кликают по ним.
+const navTabButtons = ["volumes", "gallery", "jobs"].map(name => {
+  const b = makeEl("nav-button-" + name);
+  b.dataset.tab = name;
+  return b;
+});
+const tabSections = ["volumes", "gallery", "jobs"].map(name => {
+  const s = makeEl("section-" + name);
+  s.id = "tab-" + name;
+  return s;
+});
+
 const documentStub = {
   querySelector: sel => elFor(sel),
-  querySelectorAll: () => [],
+  querySelectorAll: sel =>
+    sel === "nav button[data-tab]" ? navTabButtons
+      : sel === "section" ? tabSections
+        : [],
   createElement: tag => makeEl("created:" + tag),
   addEventListener() {},
   body: makeEl("body"),
@@ -1365,6 +1381,135 @@ async function main() {
     context.api = realApi;
     context.fetch = realFetch;
     documentStub.querySelectorAll = realQSA;
+  }
+
+  // ---------- L. сохранение активной вкладки для каждой библиотеки ----------
+  {
+    const settle = async (n = 12) => { for (let i = 0; i < n; i++) await tick(); };
+
+    const realApiL = context.api;
+    let savedState = null;
+    let apiCalls = [];
+    context.api = async (p, opts) => {
+      const url = String(p);
+      const method = (opts && opts.method) || "GET";
+      apiCalls.push({ url, method, json: opts && opts.json });
+      if (url === "/api/gallery/state") return savedState;
+      if (url === "/api/volumes") {
+        return { items: [{ id: "vol-1", label: "Vol 1", anchor: "G:\\", status: "online" }] };
+      }
+      if (url.startsWith("/api/volumes/") && url.endsWith("/roots")) {
+        return { items: [{ id: "root-1", name: "collection", relative_path: "collection" }] };
+      }
+      if (url.startsWith("/api/images?")) return { items: [], total: 0 };
+      if (url.startsWith("/api/jobs")) return { items: [], paused: false };
+      return { items: [], total: 0 };
+    };
+
+    const stateFor = (tab, extra) => Object.assign({
+      version: 1, volume_id: "vol-1", root_id: null, prefix: "",
+      view_mode: "all", order: "name", direction: "asc", status: "",
+      q: "", active_tab: tab, anchor_image_id: null, anchor_offset_px: 0,
+    }, extra || {});
+
+    // Имитация открытия приложения на библиотеке с сохранённым состоянием:
+    // сбрасываем флаги сессии и заново выполняем восстановление вкладки
+    // при загрузке страницы.
+    const pageLoad = async state => {
+      savedState = state;
+      run("activeTab = 'volumes'; galleryTabTouched = false; galleryRestored = false;" +
+          " gallerySaveReady = false; galleryRestoreRunning = false; galleryRestorePromise = null;" +
+          " galleryTransitionDone = false; gallerySwitching = false;");
+      run("G.volumeId = ''; G.rootId = ''; G.rootPath = ''; G.prefix = '';" +
+          " G.direction = 'asc'; G.page = 1; G.viewMode = 'all'; G.total = 0;");
+      await context.restoreInitialTab();
+      await settle();
+    };
+
+    // L1: библиотека A → библиотека B → снова A; у каждой своя вкладка.
+    await pageLoad(stateFor("jobs"));
+    assert.strictEqual(run("activeTab"), "jobs",
+      "возврат в библиотеку A открывает её сохранённую вкладку (задания)");
+    assert.strictEqual(tabSections.find(s => s.id === "tab-jobs").hidden, false,
+      "секция заданий отображается");
+    assert.strictEqual(tabSections.find(s => s.id === "tab-volumes").hidden, true,
+      "остальные секции скрыты");
+
+    await pageLoad(stateFor("gallery"));
+    assert.strictEqual(run("activeTab"), "gallery",
+      "библиотека B открывает свою собственную вкладку (галерея)");
+    await settle(20);
+    assert.strictEqual(run("galleryRestored"), true,
+      "возврат на вкладку галереи сразу восстанавливает галерею");
+
+    await pageLoad(stateFor("jobs"));
+    assert.strictEqual(run("activeTab"), "jobs",
+      "повторный возврат в A не наследует вкладку B");
+
+    // L2: нет сохранённого состояния, старого состояния без поля,
+    //     неизвестное и неверное значение вкладки — дефолтная вкладка.
+    await pageLoad(null);
+    assert.strictEqual(run("activeTab"), "volumes",
+      "нет сохранённого состояния — вкладка по умолчанию");
+
+    const legacy = stateFor("jobs");
+    delete legacy.active_tab;
+    await pageLoad(legacy);
+    assert.strictEqual(run("activeTab"), "volumes",
+      "старое состояние без поля active_tab — вкладка по умолчанию");
+
+    await pageLoad(stateFor("bogus"));
+    assert.strictEqual(run("activeTab"), "volumes",
+      "неизвестное значение вкладки — вкладка по умолчанию");
+
+    await pageLoad(Object.assign(stateFor("jobs"), { active_tab: 42 }));
+    assert.strictEqual(run("activeTab"), "volumes",
+      "нестроковое значение вкладки — вкладка по умолчанию");
+
+    // L3: payload несёт active_tab только после восстановления или явного
+    //     переключения вкладки; дефолт при загрузке не затирает сохранённое.
+    apiCalls = [];
+    run("activeTab = 'volumes'; galleryTabTouched = false; galleryRestored = false;" +
+        " G.volumeId = 'vol-1';");
+    assert.strictEqual("active_tab" in context.galleryPayload(), false,
+      "до восстановления payload не содержит вкладку");
+
+    // Пользователь явно переключил вкладку — значение попадает в payload.
+    const jobsBtn = navTabButtons.find(b => b.dataset.tab === "jobs");
+    await jobsBtn.onclick();
+    await settle();
+    assert.strictEqual(run("activeTab"), "jobs");
+    assert.strictEqual(run("galleryTabTouched"), true,
+      "явное переключение вкладки фиксируется");
+    assert.strictEqual(context.galleryPayload().active_tab, "jobs",
+      "после переключения payload несёт новую вкладку");
+
+    // После завершённого восстановления вкладка попадает в payload всегда.
+    run("galleryRestored = true;");
+    assert.strictEqual(context.galleryPayload().active_tab, "jobs",
+      "после восстановления payload всегда содержит вкладку");
+
+    // Переключение библиотек блокирует смену вкладки.
+    run("gallerySwitching = true;");
+    const volumesBtn = navTabButtons.find(b => b.dataset.tab === "volumes");
+    await volumesBtn.onclick();
+    assert.strictEqual(run("activeTab"), "jobs",
+      "переключение библиотек блокирует переключение вкладок");
+    run("gallerySwitching = false;");
+
+    // L4: явное переключение пользователя важнее сохранённой вкладки:
+    //     восстановление, запущенное после клика, его не затирает.
+    await pageLoad(stateFor("jobs"));
+    const galleryBtn = navTabButtons.find(b => b.dataset.tab === "gallery");
+    await galleryBtn.onclick();   // touched=true; клик запускает восстановление
+    await settle(20);
+    assert.strictEqual(run("activeTab"), "gallery",
+      "клик пользователя переключает вкладку, и восстановление его уважает");
+    assert.strictEqual(run("galleryRestored"), true,
+      "галерея после клика восстановлена");
+
+    // Восстанавливаем стабы.
+    context.api = realApiL;
   }
 
   console.log("ALL WEB APP CHECKS PASSED");
