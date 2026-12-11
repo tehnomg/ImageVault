@@ -1,0 +1,1116 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>ImageVault — UX Prototype R2</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#0f0f11;color:#e0e0e4;font-size:13px;overflow:hidden;height:100vh}
+button{font-family:inherit;cursor:pointer;border:none;background:none;color:inherit}
+input,select{font-family:inherit;font-size:13px}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-track{background:#1a1a1e}
+::-webkit-scrollbar-thumb{background:#3a3a44;border-radius:4px}
+::-webkit-scrollbar-thumb:hover{background:#4a4a55}
+
+/* Toolbar */
+.toolbar{height:56px;background:#16161a;border-bottom:1px solid #2a2a30;display:flex;align-items:center;padding:0 16px;gap:12px;position:relative;z-index:10}
+.logo{font-weight:700;font-size:15px;color:#5da8ff;margin-right:8px;letter-spacing:.3px}
+.lib-switcher{display:flex;align-items:center;gap:8px;background:#1f1f25;border:1px solid #2f2f38;border-radius:6px;padding:6px 10px;cursor:pointer;min-width:200px}
+.lib-switcher:hover{border-color:#4a4a55}
+.lib-switcher select{background:transparent;border:none;color:#e0e0e4;outline:none;flex:1;cursor:pointer}
+.lib-status{font-size:11px;color:#6fdc8c;display:flex;align-items:center;gap:4px}
+.lib-status::before{content:'';width:6px;height:6px;background:#6fdc8c;border-radius:50%}
+
+.search-bar{flex:1;max-width:640px;display:flex;align-items:center;gap:8px;background:#1f1f25;border:1px solid #2f2f38;border-radius:6px;padding:2px 2px 2px 10px}
+.search-bar:focus-within{border-color:#5da8ff}
+.search-input{background:transparent;border:none;outline:none;color:#e0e0e4;flex:1;padding:6px 0}
+.search-input::placeholder{color:#6a6a75}
+
+.sample-badge{display:flex;align-items:center;gap:6px;background:#2a4a7a;border:1px solid #3a6aaa;border-radius:4px;padding:3px 8px;font-size:11px}
+.sample-badge img{width:20px;height:20px;border-radius:2px;object-fit:cover}
+.sample-badge .close{cursor:pointer;opacity:.7;font-size:14px;line-height:1}
+.sample-badge .close:hover{opacity:1}
+.sample-badge .source{color:#a8c8ff;font-size:10px;margin-left:2px}
+
+.btn{background:#26262e;border:1px solid #34343e;border-radius:5px;padding:6px 12px;color:#e0e0e4;transition:all .15s;font-size:12px}
+.btn:hover{background:#32323e;border-color:#4a4a55}
+.btn-primary{background:#3a7fd4;border-color:#3a7fd4}
+.btn-primary:hover{background:#4a8fe4}
+.btn-icon{padding:6px 8px;font-size:14px}
+
+/* Main layout */
+.main{display:flex;height:calc(100vh - 56px)}
+
+/* Navigator */
+.navigator{width:260px;background:#141418;border-right:1px solid #2a2a30;display:flex;flex-direction:column;flex-shrink:0}
+.nav-header{padding:10px 14px;font-size:11px;text-transform:uppercase;color:#8a8a94;letter-spacing:.5px;border-bottom:1px solid #2a2a30;font-weight:600}
+.nav-scroll{flex:1;overflow-y:auto;padding:6px}
+.nav-item{padding:5px 8px;border-radius:4px;cursor:pointer;display:flex;align-items:center;gap:6px;font-size:12.5px;user-select:none}
+.nav-item:hover{background:#1f1f25}
+.nav-item.active{background:#2a3a5a;color:#fff}
+.nav-item.offline{opacity:.55}
+.nav-item .caret{font-size:9px;color:#8a8a94;width:10px;transition:transform .15s}
+.nav-item.expanded .caret{transform:rotate(90deg)}
+.nav-children{margin-left:10px}
+.nav-children .nav-item{font-size:12px;padding:4px 8px}
+.nav-icon{font-size:13px;width:16px;text-align:center}
+.status-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0}
+.status-dot.online{background:#6fdc8c}
+.status-dot.offline{background:#ff8a8a}
+.status-dot.degraded{background:#ffc266}
+.nav-section{margin-bottom:8px}
+.nav-section-label{padding:8px 8px 4px;font-size:10px;text-transform:uppercase;color:#6a6a75;letter-spacing:.5px}
+
+/* Center area */
+.center{flex:1;display:flex;flex-direction:column;min-width:0;background:#0f0f11}
+.breadcrumb-bar{height:36px;background:#16161a;border-bottom:1px solid #2a2a30;display:flex;align-items:center;padding:0 16px;gap:4px;font-size:12px;flex-shrink:0}
+.crumb{color:#8a8a94;cursor:pointer;padding:2px 6px;border-radius:3px}
+.crumb:hover{background:#1f1f25;color:#e0e0e4}
+.crumb.current{color:#e0e0e4;font-weight:500;cursor:default}
+.crumb.current:hover{background:transparent}
+.crumb-sep{color:#4a4a55}
+.breadcrumb-actions{margin-left:auto;display:flex;gap:6px}
+
+/* Bulk bar */
+.bulk-bar{height:44px;background:#2a4a7a;border-bottom:1px solid #3a6aaa;display:none;align-items:center;padding:0 16px;gap:12px;flex-shrink:0}
+.bulk-bar.visible{display:flex}
+.bulk-count{font-weight:600}
+.bulk-spacer{flex:1}
+
+/* Gallery */
+.gallery-scroll{flex:1;overflow-y:auto;padding:14px}
+.gallery-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px}
+.image-card{background:#1a1a1e;border:1px solid #2a2a30;border-radius:6px;overflow:hidden;cursor:pointer;transition:all .15s;position:relative}
+.image-card:hover{border-color:#4a4a55;transform:translateY(-1px)}
+.image-card.selected{border-color:#5da8ff;border-width:2px;box-shadow:0 0 0 2px rgba(93,168,255,.15)}
+.image-card.offline{opacity:.6}
+.image-card.offline::after{content:'OFFLINE';position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:rgba(0,0,0,.75);padding:4px 10px;border-radius:4px;font-size:11px;font-weight:600;color:#ff8a8a;z-index:2}
+.card-thumb{width:100%;aspect-ratio:1;object-fit:cover;display:block;background:#0a0a0e}
+.card-info{padding:6px 8px;border-top:1px solid #2a2a30}
+.card-name{font-size:11px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card-meta{font-size:10px;color:#8a8a94;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card-check{position:absolute;top:6px;left:6px;width:18px;height:18px;background:rgba(0,0,0,.6);border:1.5px solid #aaa;border-radius:3px;display:none;align-items:center;justify-content:center;color:#fff;font-size:11px;font-weight:700}
+.image-card:hover .card-check,.image-card.selected .card-check{display:flex}
+.image-card.selected .card-check{background:#3a7fd4;border-color:#3a7fd4}
+.card-score{position:absolute;top:6px;right:6px;background:rgba(0,0,0,.8);color:#5da8ff;padding:2px 6px;border-radius:3px;font-size:10px;font-weight:600}
+
+.empty-state{padding:60px 20px;text-align:center;color:#6a6a75}
+.empty-state-icon{font-size:48px;margin-bottom:12px;opacity:.5}
+
+/* Inspector */
+.inspector{width:320px;background:#141418;border-left:1px solid #2a2a30;display:flex;flex-direction:column;flex-shrink:0;overflow-y:auto}
+.inspector.hidden{display:none}
+.insp-header{padding:12px 14px;border-bottom:1px solid #2a2a30;display:flex;align-items:center;justify-content:space-between}
+.insp-title{font-size:12px;font-weight:600;text-transform:uppercase;color:#8a8a94;letter-spacing:.3px}
+.insp-close{font-size:16px;color:#8a8a94;padding:2px 6px;border-radius:3px}
+.insp-close:hover{background:#2a2a30;color:#e0e0e4}
+.insp-preview{background:#0a0a0e;display:flex;align-items:center;justify-content:center;padding:8px}
+.insp-preview img{max-width:100%;max-height:200px;object-fit:contain;border-radius:4px}
+.insp-section{padding:12px 14px;border-bottom:1px solid #2a2a30}
+.insp-section-title{font-size:10px;text-transform:uppercase;color:#6a6a75;letter-spacing:.5px;margin-bottom:8px;font-weight:600}
+.insp-row{display:flex;justify-content:space-between;padding:3px 0;font-size:12px;gap:8px}
+.insp-row .label{color:#8a8a94;flex-shrink:0}
+.insp-row .value{color:#e0e0e4;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.insp-actions{padding:12px 14px;display:flex;flex-direction:column;gap:6px}
+.insp-actions .btn{width:100%;text-align:left;padding:8px 10px}
+
+/* Multi selection inspector */
+.multi-summary{background:#1f1f25;border-radius:4px;padding:10px;margin-bottom:8px}
+.multi-summary .row{display:flex;justify-content:space-between;padding:2px 0;font-size:12px}
+
+/* Activity feed */
+.activity{background:#16161a;border-top:1px solid #2a2a30;flex-shrink:0;transition:height .25s}
+.activity.collapsed{height:32px}
+.activity.expanded{height:240px}
+.activity-summary{height:32px;padding:0 16px;display:flex;align-items:center;gap:10px;cursor:pointer;font-size:12px}
+.activity-summary:hover{background:#1f1f25}
+.activity-indicator{display:flex;gap:3px;align-items:center}
+.activity-dot{width:6px;height:6px;background:#5da8ff;border-radius:50%;animation:pulse 1.8s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+.activity-summary .count{font-weight:600;color:#5da8ff}
+.activity-summary .arrow{margin-left:auto;color:#8a8a94;transition:transform .2s}
+.activity.expanded .activity-summary .arrow{transform:rotate(180deg)}
+.activity-list{padding:8px 16px;overflow-y:auto;max-height:calc(100% - 32px);display:none}
+.activity.expanded .activity-list{display:block}
+.task-item{background:#1a1a1e;border:1px solid #2a2a30;border-radius:5px;padding:8px 10px;margin-bottom:6px}
+.task-item.completed{border-color:#3a5a3a;opacity:.85}
+.task-item.failed{border-color:#5a3a3a}
+.task-head{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.task-kind{font-size:12px;font-weight:500;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.task-status{font-size:10px;padding:2px 6px;border-radius:3px;font-weight:500}
+.task-status.running{background:#2a3a5a;color:#5da8ff}
+.task-status.completed{background:#1a3a2a;color:#6fdc8c}
+.task-status.failed{background:#3a1a1a;color:#ff8a8a}
+.task-progress{height:4px;background:#2a2a30;border-radius:2px;overflow:hidden;margin:4px 0}
+.task-progress-bar{height:100%;background:linear-gradient(90deg,#3a7fd4,#5da8ff);transition:width .5s}
+.task-progress-bar.done{background:#6fdc8c}
+.task-detail{font-size:10px;color:#8a8a94;display:flex;justify-content:space-between}
+.task-cancel{font-size:10px;padding:2px 6px;background:transparent;border:1px solid #5a3a3a;color:#ff8a8a;border-radius:3px}
+.task-cancel:hover{background:#3a1a1a}
+
+/* Modal viewer */
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.95);z-index:100;display:none;align-items:center;justify-content:center}
+.modal.visible{display:flex}
+.modal-img{max-width:90vw;max-height:90vh;object-fit:contain}
+.modal-close{position:fixed;top:16px;right:16px;width:36px;height:36px;background:rgba(255,255,255,.1);border-radius:50%;color:#fff;font-size:18px}
+.modal-close:hover{background:rgba(255,255,255,.2)}
+.modal-nav{position:fixed;top:50%;transform:translateY(-50%);width:44px;height:44px;background:rgba(255,255,255,.1);border-radius:50%;color:#fff;font-size:22px}
+.modal-nav:hover{background:rgba(255,255,255,.2)}
+.modal-prev{left:20px}
+.modal-next{right:20px}
+.modal-info{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,.7);padding:8px 16px;border-radius:6px;font-size:12px}
+
+/* Command palette */
+.cmdp{position:fixed;top:15%;left:50%;transform:translateX(-50%);width:560px;max-width:90vw;background:#1a1a1e;border:1px solid #3a3a44;border-radius:8px;box-shadow:0 20px 60px rgba(0,0,0,.6);z-index:200;display:none}
+.cmdp.visible{display:block}
+.cmdp-input{width:100%;padding:14px 16px;background:transparent;border:none;border-bottom:1px solid #2a2a30;outline:none;color:#e0e0e4;font-size:15px}
+.cmdp-list{max-height:320px;overflow-y:auto;padding:4px}
+.cmdp-item{padding:8px 14px;border-radius:4px;cursor:pointer;display:flex;align-items:center;gap:10px;font-size:13px}
+.cmdp-item:hover,.cmdp-item.selected{background:#2a3a5a}
+.cmdp-item .hint{margin-left:auto;font-size:11px;color:#8a8a94}
+.cmdp-item kbd{background:#2a2a30;padding:1px 5px;border-radius:3px;font-size:10px;color:#a8a8b2;font-family:monospace}
+
+/* Dialog */
+.dialog-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:150;display:none;align-items:center;justify-content:center}
+.dialog-backdrop.visible{display:flex}
+.dialog{background:#1a1a1e;border:1px solid #3a3a44;border-radius:8px;padding:20px;max-width:480px;width:90%}
+.dialog h3{font-size:15px;margin-bottom:12px}
+.dialog p{color:#a8a8b2;margin-bottom:16px;font-size:13px;line-height:1.5}
+.dialog-actions{display:flex;gap:8px;justify-content:flex-end}
+
+/* Toast */
+.toast{position:fixed;bottom:60px;left:50%;transform:translateX(-50%);background:#2a2a30;border:1px solid #4a4a55;padding:10px 16px;border-radius:6px;font-size:12px;z-index:300;opacity:0;transition:opacity .2s;pointer-events:none}
+.toast.visible{opacity:1}
+.toast.success{border-color:#3a5a3a;background:#1a3a2a;color:#6fdc8c}
+.toast.error{border-color:#5a3a3a;background:#3a1a1a;color:#ff8a8a}
+
+.hidden{display:none !important}
+</style>
+</head>
+<body>
+
+<!-- TOOLBAR -->
+<div class="toolbar">
+  <span class="logo">ImageVault</span>
+  
+  <div class="lib-switcher">
+    <select id="libSelect">
+      <option value="archive">📚 Архив</option>
+      <option value="work">💼 Работа</option>
+      <option value="personal">🏠 Личное</option>
+    </select>
+    <span class="lib-status" id="libStatus">онлайн</span>
+  </div>
+  
+  <div class="search-bar">
+    <input type="text" class="search-input" id="searchInput" placeholder="Поиск по имени, тегам или OCR… (Ctrl+F)">
+    <div class="sample-badge hidden" id="sampleBadge">
+      <img id="sampleThumb" src="" alt="">
+      <span id="sampleName"></span>
+      <span class="source" id="sampleSource"></span>
+      <span class="close" id="clearSample">✕</span>
+    </div>
+    <button class="btn btn-icon" id="uploadSample" title="Загрузить внешний образец">📁</button>
+    <button class="btn btn-primary" id="doSearch">Найти</button>
+  </div>
+  
+  <button class="btn btn-icon" id="openCmdp" title="Command Palette (Ctrl+K)">⌘K</button>
+  <button class="btn" id="newLib">+ Библиотека</button>
+</div>
+
+<!-- MAIN -->
+<div class="main">
+
+  <!-- NAVIGATOR -->
+  <aside class="navigator">
+    <div class="nav-header">Навигация</div>
+    <div class="nav-scroll" id="navTree"></div>
+  </aside>
+
+  <!-- CENTER -->
+  <main class="center">
+    <div class="breadcrumb-bar">
+      <span id="breadcrumb"></span>
+      <div class="breadcrumb-actions">
+        <select class="btn" id="filterStatus" style="padding:4px 8px">
+          <option value="all">Все статусы</option>
+          <option value="ok">OK</option>
+          <option value="corrupt">Повреждённые</option>
+          <option value="missing">Отсутствуют</option>
+        </select>
+        <select class="btn" id="sortBy" style="padding:4px 8px">
+          <option value="name">По имени</option>
+          <option value="mtime">По дате изменения</option>
+          <option value="size">По размеру</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="bulk-bar" id="bulkBar">
+      <span>✓ Выбрано: <span class="bulk-count" id="bulkCount">0</span></span>
+      <span class="bulk-spacer"></span>
+      <button class="btn" id="selectAll">Выбрать страницу</button>
+      <button class="btn" id="clearSel">Снять</button>
+      <button class="btn btn-primary" id="bulkOcr">🔍 OCR</button>
+      <button class="btn btn-primary" id="bulkEmb">🧠 Embeddings</button>
+      <button class="btn" id="bulkDelete" style="color:#ff8a8a">🗑 Удалить</button>
+    </div>
+
+    <div class="gallery-scroll" id="galleryScroll">
+      <div class="gallery-grid" id="galleryGrid"></div>
+    </div>
+
+    <!-- ACTIVITY FEED -->
+    <div class="activity collapsed" id="activity">
+      <div class="activity-summary" id="activityToggle">
+        <div class="activity-indicator"><div class="activity-dot"></div></div>
+        <span>Фоновые задачи:</span>
+        <span class="count" id="taskCount">0 активных</span>
+        <span class="arrow">▼</span>
+      </div>
+      <div class="activity-list" id="activityList"></div>
+    </div>
+  </main>
+
+  <!-- INSPECTOR -->
+  <aside class="inspector hidden" id="inspector"></aside>
+</div>
+
+<!-- MODAL VIEWER -->
+<div class="modal" id="modal">
+  <img class="modal-img" id="modalImg" src="">
+  <button class="modal-close" id="modalClose">✕</button>
+  <button class="modal-nav modal-prev" id="modalPrev">‹</button>
+  <button class="modal-nav modal-next" id="modalNext">›</button>
+  <div class="modal-info" id="modalInfo"></div>
+</div>
+
+<!-- COMMAND PALETTE -->
+<div class="cmdp" id="cmdp">
+  <input type="text" class="cmdp-input" id="cmdpInput" placeholder="Что нужно сделать?">
+  <div class="cmdp-list" id="cmdpList"></div>
+</div>
+
+<!-- DIALOG -->
+<div class="dialog-backdrop" id="dialogBackdrop">
+  <div class="dialog" id="dialog">
+    <h3 id="dialogTitle"></h3>
+    <p id="dialogMessage"></p>
+    <div class="dialog-actions">
+      <button class="btn" id="dialogCancel">Отмена</button>
+      <button class="btn btn-primary" id="dialogConfirm">OK</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+// ===== DEMO DATA =====
+const DEMO = {
+  archive: {
+    name: 'Архив',
+    volumes: [
+      { id:'v1', name:'D:\\\\Фотоархив', status:'online', roots:[
+        { id:'r1', path:'/2024', children:['Март','Апрель','Май'] },
+        { id:'r2', path:'/2023', children:['Январь','Февраль'] },
+        { id:'r3', path:'/Семейные', children:['Свадьбы','Дети'] }
+      ]},
+      { id:'v2', name:'E:\\\\Backup', status:'offline', roots:[] }
+    ]
+  },
+  work: {
+    name: 'Работа',
+    volumes: [
+      { id:'v3', name:'C:\\\\Projects', status:'online', roots:[
+        { id:'r4', path:'/Design', children:['Mockups','Logos','Banners'] },
+        { id:'r5', path:'/Screenshots', children:[] }
+      ]}
+    ]
+  },
+  personal: {
+    name: 'Личное',
+    volumes: [
+      { id:'v4', name:'D:\\\\Personal', status:'online', roots:[
+        { id:'r6', path:'/2025', children:['Путешествия'] }
+      ]}
+    ]
+  }
+};
+
+const IMGS = {
+  'Март': [
+    {id:1,name:'sunset_beach.jpg',size:'3.2 MB',dim:'3840×2160',path:'D:/Фотоархив/2024/Март/',camera:'Canon EOS R5',date:'2024-03-15 18:42',iso:100,status:'ok'},
+    {id:2,name:'mountain_view.jpg',size:'4.1 MB',dim:'4096×2731',path:'D:/Фотоархив/2024/Март/',camera:'Sony A7III',date:'2024-03-14 12:30',iso:200,status:'ok'},
+    {id:3,name:'city_night.jpg',size:'2.8 MB',dim:'3200×2400',path:'D:/Фотоархив/2024/Март/',camera:'Nikon Z6',date:'2024-03-13 21:15',iso:800,status:'ok'},
+    {id:4,name:'forest_path.jpg',size:'3.5 MB',dim:'3840×2560',path:'D:/Фотоархив/2024/Март/',camera:'Canon EOS R5',date:'2024-03-12 09:20',iso:400,status:'ok'},
+    {id:5,name:'portrait_studio.jpg',size:'5.2 MB',dim:'4500×3000',path:'D:/Фотоархив/2024/Март/',camera:'Sony A7R IV',date:'2024-03-11 15:45',iso:100,status:'corrupt'},
+    {id:6,name:'architecture.jpg',size:'4.8 MB',dim:'4200×2800',path:'D:/Фотоархив/2024/Март/',camera:'Fujifilm X-T4',date:'2024-03-10 14:30',iso:200,status:'ok'},
+    {id:7,name:'flower_macro.jpg',size:'2.1 MB',dim:'3000×2000',path:'D:/Фотоархив/2024/Март/',camera:'Canon EOS R5',date:'2024-03-09 11:15',iso:100,status:'ok'},
+    {id:8,name:'street_photo.jpg',size:'3.8 MB',dim:'3600×2400',path:'D:/Фотоархив/2024/Март/',camera:'Leica Q2',date:'2024-03-08 16:50',iso:400,status:'ok'}
+  ],
+  'Апрель': [
+    {id:21,name:'spring_garden.jpg',size:'3.0 MB',dim:'3840×2160',path:'D:/Фотоархив/2024/Апрель/',camera:'Canon EOS R5',date:'2024-04-05 10:00',iso:100,status:'ok'},
+    {id:22,name:'rainy_street.jpg',size:'2.7 MB',dim:'3200×2400',path:'D:/Фотоархив/2024/Апрель/',camera:'Sony A7III',date:'2024-04-12 18:00',iso:1600,status:'ok'}
+  ],
+  'Май': [
+    {id:31,name:'may_flowers.jpg',size:'2.5 MB',dim:'3000×2000',path:'D:/Фотоархив/2024/Май/',camera:'Fujifilm X-T4',date:'2024-05-01 09:30',iso:200,status:'ok'}
+  ],
+  'Январь': [
+    {id:41,name:'snow_forest.jpg',size:'4.5 MB',dim:'4000×2667',path:'D:/Фотоархив/2023/Январь/',camera:'Nikon Z6',date:'2023-01-18 14:00',iso:400,status:'ok'},
+    {id:42,name:'winter_cabin.jpg',size:'3.8 MB',dim:'3840×2560',path:'D:/Фотоархив/2023/Январь/',camera:'Canon EOS R5',date:'2023-01-20 16:00',iso:200,status:'missing'}
+  ],
+  'Февраль': [
+    {id:51,name:'frost_window.jpg',size:'2.2 MB',dim:'3200×2133',path:'D:/Фотоархив/2023/Февраль/',camera:'Sony A7III',date:'2023-02-08 08:00',iso:800,status:'ok'}
+  ],
+  'Свадьбы': [
+    {id:61,name:'wedding_couple.jpg',size:'6.2 MB',dim:'4500×3000',path:'D:/Фотоархив/Семейные/Свадьбы/',camera:'Canon EOS R5',date:'2022-07-15 14:00',iso:200,status:'ok'}
+  ],
+  'Дети': [
+    {id:71,name:'kids_park.jpg',size:'3.1 MB',dim:'3840×2560',path:'D:/Фотоархив/Семейные/Дети/',camera:'Sony A7III',date:'2022-09-01 12:00',iso:400,status:'ok'}
+  ],
+  'Mockups': [
+    {id:81,name:'ui_mockup_v2.png',size:'1.8 MB',dim:'1920×1080',path:'C:/Projects/Design/Mockups/',camera:'Screenshot',date:'2025-11-20 10:00',iso:null,status:'ok'}
+  ],
+  'Logos': [
+    {id:91,name:'logo_draft_final.svg',size:'84 KB',dim:'512×512',path:'C:/Projects/Design/Logos/',camera:'Vector',date:'2025-10-01 09:00',iso:null,status:'ok'}
+  ],
+  'Banners': [
+    {id:101,name:'promo_banner_winter.jpg',size:'2.4 MB',dim:'2400×1200',path:'C:/Projects/Design/Banners/',camera:'Composite',date:'2025-12-01 11:00',iso:null,status:'ok'}
+  ],
+  'Screenshots': [
+    {id:111,name:'screen_dashboard.png',size:'520 KB',dim:'1920×1080',path:'C:/Projects/Screenshots/',camera:'Screenshot',date:'2025-12-05 14:00',iso:null,status:'ok'}
+  ],
+  'Путешествия': [
+    {id:121,name:'bali_temple.jpg',size:'5.8 MB',dim:'4500×3000',path:'D:/Personal/2025/Путешествия/',camera:'Canon EOS R5',date:'2025-08-15 17:00',iso:100,status:'ok'},
+    {id:122,name:'bali_rice_fields.jpg',size:'4.2 MB',dim:'4096×2731',path:'D:/Personal/2025/Путешествия/',camera:'Canon EOS R5',date:'2025-08-16 09:00',iso:200,status:'ok'}
+  ]
+};
+
+// ===== STATE =====
+let state = {
+  currentLib: 'archive',
+  libStates: {},  // сохранённое состояние каждой библиотеки
+  volumeId: null,
+  rootId: null,
+  folder: null,     // leaf folder
+  path: [],         // navigation path for breadcrumb
+  items: [],
+  selection: new Set(),
+  inspectorImage: null,
+  sample: null,     // {thumb, name, source, fromImageId}
+  searchResults: null,
+  viewer: {items:[], idx:0, visible:false}
+};
+
+// ===== HELPERS =====
+function $(sel){return document.querySelector(sel)}
+function $$(sel){return document.querySelectorAll(sel)}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c])}
+function thumbFor(imgId){
+  // picsum с seed даёт стабильную картинку
+  return `https://picsum.photos/seed/iv${imgId}/240/240`;
+}
+function thumbForPath(path){
+  return `https://picsum.photos/seed/${encodeURIComponent(path)}/240/240`;
+}
+function toast(msg, type=''){
+  const t = $('#toast');
+  t.textContent = msg;
+  t.className = 'toast visible ' + type;
+  setTimeout(()=>t.className='toast',2500);
+}
+function showConfirm(title, message, onOk){
+  $('#dialogTitle').textContent = title;
+  $('#dialogMessage').textContent = message;
+  $('#dialogBackdrop').classList.add('visible');
+  $('#dialogConfirm').onclick = ()=>{$('#dialogBackdrop').classList.remove('visible');onOk()};
+  $('#dialogCancel').onclick = ()=>{$('#dialogBackdrop').classList.remove('visible')};
+}
+
+// ===== TASKS (Activity Feed) =====
+let tasks = [
+  {id:1, kind:'Scan', target:'D:\\Фотоархив', status:'running', progress:45, detail:'1,234 / 2,743 файлов'},
+  {id:2, kind:'Embeddings', target:'batch #42', status:'running', progress:80, detail:'40 / 50'},
+  {id:3, kind:'OCR', target:'document.jpg', status:'completed', progress:100, detail:'Извлечено 184 символа'},
+  {id:4, kind:'Fingerprint', target:'duplicates scan', status:'failed', progress:30, detail:'Embedding-сервер недоступен'}
+];
+
+function renderActivity(){
+  const running = tasks.filter(t=>t.status==='running').length;
+  $('#taskCount').textContent = running + ' активных';
+  $('#taskCount').style.color = running ? '#5da8ff' : '#6fdc8c';
+  
+  const list = $('#activityList');
+  list.innerHTML = tasks.map(t=>{
+    const kindIcon = {Scan:'🔄',Embeddings:'🧠',OCR:'🔍',Fingerprint:'🔬'}[t.kind]||'⚙';
+    const statusClass = t.status==='completed'?'completed':(t.status==='failed'?'failed':'');
+    return `
+      <div class="task-item ${statusClass}">
+        <div class="task-head">
+          <span>${kindIcon}</span>
+          <span class="task-kind">${esc(t.kind)}: ${esc(t.target)}</span>
+          <span class="task-status ${t.status}">${
+            t.status==='running'?'выполняется':
+            t.status==='completed'?'✓ готово':
+            t.status==='failed'?'✗ ошибка':t.status
+          }</span>
+          ${t.status==='running'?`<button class="task-cancel" data-id="${t.id}">Отменить</button>`:''}
+        </div>
+        <div class="task-progress">
+          <div class="task-progress-bar ${t.status==='completed'?'done':''}" style="width:${t.progress}%"></div>
+        </div>
+        <div class="task-detail">
+          <span>${esc(t.detail)}</span>
+          <span>${t.progress}%</span>
+        </div>
+      </div>
+    `;
+  }).join('');
+  
+  list.querySelectorAll('.task-cancel').forEach(b=>{
+    b.onclick = e=>{
+      e.stopPropagation();
+      const id = +b.dataset.id;
+      const t = tasks.find(x=>x.id===id);
+      if(t){ t.status='cancelled'; t.progress=t.progress; renderActivity(); toast(`Задача "${t.kind}" отменена`); }
+    };
+  });
+}
+
+// эмуляция прогресса
+setInterval(()=>{
+  let changed = false;
+  tasks.forEach(t=>{
+    if(t.status==='running'){
+      t.progress = Math.min(100, t.progress + (Math.random()*3));
+      if(t.progress>=100){ t.status='completed'; }
+      changed = true;
+    }
+  });
+  if(changed) renderActivity();
+},3000);
+
+// ===== NAVIGATOR =====
+function renderNavigator(){
+  const lib = DEMO[state.currentLib];
+  if(!lib){ $('#navTree').innerHTML=''; return; }
+  
+  let html = `<div class="nav-section"><div class="nav-section-label">${esc(lib.name)}</div>`;
+  lib.volumes.forEach(vol=>{
+    const isOffline = vol.status==='offline';
+    const isActive = state.volumeId===vol.id && !state.rootId;
+    html += `
+      <div class="nav-item ${isOffline?'offline':''} ${isActive?'active':''}" 
+           data-action="volume" data-id="${vol.id}" ${isOffline?'data-offline="1"':''}>
+        <span class="caret">${vol.roots.length?'▶':''}</span>
+        <span class="status-dot ${vol.status}"></span>
+        <span class="nav-icon">💾</span>
+        <span>${esc(vol.name)}</span>
+      </div>
+    `;
+    if(vol.roots.length){
+      html += `<div class="nav-children">`;
+      vol.roots.forEach(root=>{
+        const isRootActive = state.rootId===root.id && !state.folder;
+        html += `
+          <div class="nav-item ${isRootActive?'active':''}" data-action="root" data-id="${root.id}" data-vid="${vol.id}">
+            <span class="caret">${root.children.length?'▶':''}</span>
+            <span class="nav-icon">📁</span>
+            <span>${esc(root.path)}</span>
+          </div>
+        `;
+        if(root.children.length){
+          html += `<div class="nav-children">`;
+          root.children.forEach(child=>{
+            const isFolderActive = state.folder===child && state.rootId===root.id;
+            html += `
+              <div class="nav-item ${isFolderActive?'active':''}" data-action="folder" 
+                   data-name="${esc(child)}" data-root="${root.id}" data-vid="${vol.id}">
+                <span style="width:10px"></span>
+                <span class="nav-icon">📂</span>
+                <span>${esc(child)}</span>
+              </div>
+            `;
+          });
+          html += `</div>`;
+        }
+      });
+      html += `</div>`;
+    }
+  });
+  html += `</div>`;
+  
+  // Other libraries hint
+  html += `<div class="nav-section"><div class="nav-section-label">Другие библиотеки</div>`;
+  Object.entries(DEMO).forEach(([k,v])=>{
+    if(k!==state.currentLib){
+      html += `<div class="nav-item" data-action="switchLib" data-lib="${k}">
+        <span style="width:10px"></span>
+        <span class="nav-icon">📚</span>
+        <span>${esc(v.name)}</span>
+      </div>`;
+    }
+  });
+  html += `</div>`;
+  
+  $('#navTree').innerHTML = html;
+  
+  $('#navTree').querySelectorAll('.nav-item').forEach(el=>{
+    el.onclick = ()=>{
+      const action = el.dataset.action;
+      if(action==='volume'){
+        if(el.dataset.offline){
+          toast('Том недоступен. Подключите носитель и обновите каталог.', 'error');
+          return;
+        }
+        state.volumeId = el.dataset.id;
+        state.rootId = null;
+        state.folder = null;
+        state.path = [DEMO[state.currentLib].name, el.querySelector('span:last-child').textContent];
+        renderAll();
+      }
+      else if(action==='root'){
+        state.volumeId = el.dataset.vid;
+        state.rootId = el.dataset.id;
+        state.folder = null;
+        const vol = DEMO[state.currentLib].volumes.find(v=>v.id===el.dataset.vid);
+        const root = vol.roots.find(r=>r.id===el.dataset.id);
+        state.path = [DEMO[state.currentLib].name, vol.name, root.path];
+        renderAll();
+      }
+      else if(action==='folder'){
+        state.volumeId = el.dataset.vid;
+        state.rootId = el.dataset.root;
+        state.folder = el.dataset.name;
+        const vol = DEMO[state.currentLib].volumes.find(v=>v.id===el.dataset.vid);
+        const root = vol.roots.find(r=>r.id===el.dataset.root);
+        state.path = [DEMO[state.currentLib].name, vol.name, root.path, el.dataset.name];
+        renderAll();
+      }
+      else if(action==='switchLib'){
+        switchLibrary(el.dataset.lib);
+      }
+    };
+  });
+}
+
+// ===== BREADCRUMB =====
+function renderBreadcrumb(){
+  const bc = $('#breadcrumb');
+  if(!state.path || !state.path.length){
+    bc.innerHTML = `<span class="crumb current">Выберите носитель или папку</span>`;
+    return;
+  }
+  bc.innerHTML = state.path.map((p,i)=>{
+    const isLast = i===state.path.length-1;
+    return (i>0?'<span class="crumb-sep">›</span>':'')+
+           `<span class="crumb ${isLast?'current':''}" data-idx="${i}">${esc(p)}</span>`;
+  }).join('');
+  
+  bc.querySelectorAll('.crumb:not(.current)').forEach(c=>{
+    c.onclick = ()=>{
+      const idx = +c.dataset.idx;
+      if(idx===0){
+        state.volumeId=null; state.rootId=null; state.folder=null; state.path=[];
+      } else if(idx===1){
+        state.rootId=null; state.folder=null; state.path=state.path.slice(0,2);
+      } else if(idx===2){
+        state.folder=null; state.path=state.path.slice(0,3);
+      }
+      renderAll();
+    };
+  });
+}
+
+// ===== GALLERY =====
+function getCurrentImages(){
+  if(state.searchResults) return state.searchResults;
+  if(state.folder){
+    return IMGS[state.folder] || [];
+  }
+  if(state.rootId){
+    // all folders under root
+    const lib = DEMO[state.currentLib];
+    const vol = lib.volumes.find(v=>v.id===state.volumeId);
+    const root = vol?.roots.find(r=>r.id===state.rootId);
+    if(!root) return [];
+    let all = [];
+    root.children.forEach(ch=>{ all = all.concat(IMGS[ch]||[]); });
+    if(!root.children.length) all = IMGS[''] || [];
+    return all;
+  }
+  if(state.volumeId){
+    const lib = DEMO[state.currentLib];
+    const vol = lib.volumes.find(v=>v.id===state.volumeId);
+    if(!vol) return [];
+    let all = [];
+    vol.roots.forEach(r=>{
+      r.children.forEach(ch=>{ all = all.concat(IMGS[ch]||[]); });
+    });
+    return all;
+  }
+  return [];
+}
+
+function renderGallery(){
+  const grid = $('#galleryGrid');
+  const items = getCurrentImages();
+  state.items = items;
+  
+  if(!state.volumeId && !state.searchResults){
+    grid.innerHTML = `<div class="empty-state">
+      <div class="empty-state-icon">📂</div>
+      <div>Выберите носитель или папку в навигаторе слева</div>
+    </div>`;
+    return;
+  }
+  
+  if(!items.length){
+    grid.innerHTML = `<div class="empty-state">
+      <div class="empty-state-icon">🖼</div>
+      <div>${state.searchResults?'Ничего не найдено по заданному образцу':'В этой папке пока нет изображений'}</div>
+    </div>`;
+    return;
+  }
+  
+  // apply filter
+  const statusFilter = $('#filterStatus').value;
+  let filtered = items;
+  if(statusFilter!=='all'){
+    filtered = items.filter(i=>i.status===statusFilter);
+  }
+  
+  // apply sort
+  const sort = $('#sortBy').value;
+  filtered = [...filtered].sort((a,b)=>{
+    if(sort==='name') return a.name.localeCompare(b.name);
+    if(sort==='mtime') return (b.date||'').localeCompare(a.date||'');
+    if(sort==='size'){
+      const pa = parseFloat(a.size), pb = parseFloat(b.size);
+      return pb-pa;
+    }
+    return 0;
+  });
+  
+  if(!filtered.length){
+    grid.innerHTML = `<div class="empty-state">Нет изображений, соответствующих фильтру</div>`;
+    return;
+  }
+  
+  grid.innerHTML = filtered.map(img=>{
+    const sel = state.selection.has(img.id);
+    const offline = img.status==='missing' || img.volumeStatus==='offline';
+    return `
+      <div class="image-card ${sel?'selected':''} ${offline?'offline':''}" data-id="${img.id}">
+        <div class="card-check">${sel?'✓':''}</div>
+        ${img.score!=null?`<div class="card-score">${Math.round(img.score*100)}%</div>`:''}
+        <img class="card-thumb" src="${thumbFor(img.id)}" alt="${esc(img.name)}" loading="lazy">
+        <div class="card-info">
+          <div class="card-name" title="${esc(img.name)}">${esc(img.name)}</div>
+          <div class="card-meta">${esc(img.size)} · ${esc(img.dim)}</div>
+        </div>
+      </div>
+    `;
+  }).join('');
+  
+  grid.querySelectorAll('.image-card').forEach(card=>{
+    const id = +card.dataset.id;
+    card.onclick = e=>{
+      const checkEl = card.querySelector('.card-check');
+      const isCheckClick = e.target.classList.contains('card-check');
+      
+      if(e.ctrlKey || e.metaKey || e.shiftKey || isCheckClick){
+        toggleSelection(id);
+      } else {
+        // single click without modifier = inspector or viewer
+        const img = filtered.find(i=>i.id===id);
+        openInspector(img);
+      }
+    };
+    card.ondblclick = e=>{
+      const img = filtered.find(i=>i.id===id);
+      openViewer(filtered, filtered.indexOf(img));
+    };
+  });
+}
+
+function toggleSelection(id){
+  if(state.selection.has(id)) state.selection.delete(id);
+  else state.selection.add(id);
+  updateBulkBar();
+  renderGallery();
+  renderInspector();
+}
+
+function updateBulkBar(){
+  const n = state.selection.size;
+  $('#bulkCount').textContent = n;
+  $('#bulkBar').classList.toggle('visible', n>0);
+}
+
+// ===== INSPECTOR =====
+function openInspector(img){
+  state.inspectorImage = img;
+  // clear multi-selection
+  if(state.selection.size>1){ state.selection.clear(); updateBulkBar(); renderGallery(); }
+  renderInspector();
+}
+
+function renderInspector(){
+  const insp = $('#inspector');
+  
+  // multi selection mode
+  if(state.selection.size>1){
+    const selectedImgs = state.items.filter(i=>state.selection.has(i.id));
+    const totalSize = selectedImgs.reduce((s,i)=>s+parseFloat(i.size),0);
+    const byStatus = {};
+    selectedImgs.forEach(i=>byStatus[i.status]=(byStatus[i.status]||0)+1);
+    const lib = DEMO[state.currentLib];
+    
+    insp.innerHTML = `
+      <div class="insp-header">
+        <span class="insp-title">Выбрано: ${selectedImgs.length}</span>
+        <button class="insp-close" id="inspClose">✕</button>
+      </div>
+      <div class="insp-section">
+        <div class="insp-section-title">Общие свойства</div>
+        <div class="multi-summary">
+          <div class="row"><span>Библиотека:</span><span>${esc(lib.name)}</span></div>
+          <div class="row"><span>Статусы:</span><span>${Object.entries(byStatus).map(([k,v])=>`${v} ${k}`).join(', ')}</span></div>
+          <div class="row"><span>Общий размер:</span><span>${totalSize.toFixed(1)} MB</span></div>
+          <div class="row"><span>В папке:</span><span>${esc(state.folder||state.path[state.path.length-1]||'—')}</span></div>
+        </div>
+      </div>
+      <div class="insp-actions">
+        <button class="btn btn-primary" id="bulkOcr2">🔍 OCR выбранных</button>
+        <button class="btn btn-primary" id="bulkEmb2">🧠 Embeddings выбранных</button>
+        <button class="btn" id="bulkRegen">🔄 Перегенерировать все</button>
+        <button class="btn" id="bulkTag">🏷 Добавить тег…</button>
+        <button class="btn" id="bulkDelete2" style="color:#ff8a8a">🗑 Удалить из каталога</button>
+        <button class="btn" id="clearSel2">Снять выделение</button>
+      </div>
+    `;
+    insp.classList.remove('hidden');
+    $('#inspClose').onclick = ()=>{ state.selection.clear(); updateBulkBar(); renderGallery(); insp.classList.add('hidden'); };
+    $('#clearSel2').onclick = ()=>{ state.selection.clear(); updateBulkBar(); renderGallery(); insp.classList.add('hidden'); };
+    $('#bulkOcr2').onclick = ()=>{ enqueueTask('OCR',`${selectedImgs.length} изображений`); toast(`OCR запущен для ${selectedImgs.length} изображений`,'success'); };
+    $('#bulkEmb2').onclick = ()=>{ enqueueTask('Embeddings',`${selectedImgs.length} изображений`); toast(`Embeddings запущены для ${selectedImgs.length} изображений`,'success'); };
+    $('#bulkRegen').onclick = ()=>{ enqueueTask('Embeddings',`regen ${selectedImgs.length}`); toast('Перегенерация запущена','success'); };
+    $('#bulkTag').onclick = ()=>showConfirm('Добавить тег','Введите тег в диалоге (демо)');
+    $('#bulkDelete2').onclick = ()=>showConfirm('Удалить из каталога?',`Удалить ${selectedImgs.length} изображений из каталога (файлы не трогаются)?`,()=>{ toast('Удалено из каталога','success'); state.selection.clear(); updateBulkBar(); renderAll(); });
+    return;
+  }
+  
+  // single image mode
+  const img = state.inspectorImage;
+  if(!img){ insp.classList.add('hidden'); return; }
+  
+  const volumeStatus = img.volumeStatus || 'online';
+  
+  insp.innerHTML = `
+    <div class="insp-header">
+      <span class="insp-title">Информация</span>
+      <button class="insp-close" id="inspClose">✕</button>
+    </div>
+    <div class="insp-preview">
+      <img src="${thumbFor(img.id)}" alt="${esc(img.name)}">
+    </div>
+    <div class="insp-section">
+      <div class="insp-section-title">Основное</div>
+      <div class="insp-row"><span class="label">Имя файла:</span><span class="value" title="${esc(img.name)}">${esc(img.name)}</span></div>
+      <div class="insp-row"><span class="label">Размер:</span><span class="value">${esc(img.size)}</span></div>
+      <div class="insp-row"><span class="label">Разрешение:</span><span class="value">${esc(img.dim)}</span></div>
+      <div class="insp-row"><span class="label">Статус:</span><span class="value" style="color:${img.status==='ok'?'#6fdc8c':img.status==='corrupt'?'#ffc266':'#ff8a8a'}">${esc(img.status)}</span></div>
+      <div class="insp-row"><span class="label">Путь:</span><span class="value" title="${esc(img.path)}">${esc(img.path)}</span></div>
+    </div>
+    <div class="insp-section">
+      <div class="insp-section-title">EXIF / метаданные</div>
+      <div class="insp-row"><span class="label">Камера:</span><span class="value">${esc(img.camera||'—')}</span></div>
+      <div class="insp-row"><span class="label">Дата съёмки:</span><span class="value">${esc(img.date||'—')}</span></div>
+      <div class="insp-row"><span class="label">ISO:</span><span class="value">${img.iso??'—'}</span></div>
+    </div>
+    <div class="insp-actions">
+      <button class="btn btn-primary" id="openViewerBtn">👁 Открыть в просмотрщике</button>
+      <button class="btn" id="openFolderBtn">📁 Открыть папку</button>
+      <button class="btn" id="findSimilarBtn">🔍 Найти похожие</button>
+      <button class="btn" id="setSampleBtn">🎯 Использовать как образец</button>
+      <button class="btn" id="regenEmb">🔄 Перегенерировать embedding</button>
+      <button class="btn" id="runOcr">🔍 Запустить OCR</button>
+    </div>
+  `;
+  insp.classList.remove('hidden');
+  
+  $('#inspClose').onclick = ()=>{ state.inspectorImage=null; insp.classList.add('hidden'); };
+  $('#openViewerBtn').onclick = ()=>openViewer(state.items, state.items.indexOf(img));
+  $('#openFolderBtn').onclick = ()=>{ toast('Открываем папку: '+img.path); };
+  $('#findSimilarBtn').onclick = ()=>{ setSampleFromImage(img); doSearch(); };
+  $('#setSampleBtn').onclick = ()=>setSampleFromImage(img);
+  $('#regenEmb').onclick = ()=>{ enqueueTask('Embeddings', img.name); toast('Embedding будет перегенерирован','success'); };
+  $('#runOcr').onclick = ()=>{ enqueueTask('OCR', img.name); toast('OCR запущен','success'); };
+}
+
+// ===== SAMPLE SEARCH =====
+function setSampleFromImage(img){
+  state.sample = {
+    thumb: thumbFor(img.id),
+    name: img.name,
+    source: 'из галереи',
+    fromImageId: img.id,
+    fromLib: state.currentLib
+  };
+  renderSampleBadge();
+}
+
+function setSampleFromExternal(name){
+  state.sample = {
+    thumb: thumbForPath(name),
+    name: name,
+    source: 'внешний файл',
+    fromImageId: null,
+    fromLib: null
+  };
+  renderSampleBadge();
+}
+
+function renderSampleBadge(){
+  const b = $('#sampleBadge');
+  if(!state.sample){ b.classList.add('hidden'); return; }
+  b.classList.remove('hidden');
+  $('#sampleThumb').src = state.sample.thumb;
+  $('#sampleName').textContent = state.sample.name;
+  $('#sampleSource').textContent = `(${state.sample.source})`;
+}
+
+function doSearch(){
+  const q = $('#searchInput').value.trim();
+  if(!q && !state.sample){
+    state.searchResults = null;
+    renderGallery();
+    renderBreadcrumb();
+    return;
+  }
+  
+  // simulate: find similar from current lib (gather all images)
+  const lib = DEMO[state.currentLib];
+  let allImgs = [];
+  lib.volumes.forEach(v=>{
+    v.roots.forEach(r=>{
+      r.children.forEach(ch=>{ allImgs = allImgs.concat(IMGS[ch]||[]); });
+    });
+  });
+  
+  // give random scores
+  const scored = allImgs.map(i=>({
+    ...i,
+    score: 0.5 + Math.random()*0.5
+  })).sort((a,b)=>b.score-a.score).slice(0,12);
+  
+  state.searchResults = scored;
+  
+  // build breadcrumb for search
+  const label = state.sample ? `похожие на "${state.sample.name}"` : `поиск: "${q}"`;
+  state.path = [DEMO[state.currentLib].name, `Результаты: ${label}`];
+  
+  renderGallery();
+  renderBreadcrumb();
+  toast(`Найдено ${scored.length} совпадений`,'success');
+}
+
+// ===== VIEWER =====
+function openViewer(items, idx){
+  state.viewer = {items, idx, visible:true};
+  renderViewer();
+  $('#modal').classList.add('visible');
+}
+
+function renderViewer(){
+  const {items, idx} = state.viewer;
+  const img = items[idx];
+  if(!img) return;
+  $('#modalImg').src = `https://picsum.photos/seed/iv${img.id}/1200/900`;
+  $('#modalInfo').textContent = `${idx+1} / ${items.length} · ${img.name} · ${img.dim}`;
+}
+
+$('#modalClose').onclick = ()=>{ $('#modal').classList.remove('visible'); state.viewer.visible=false; };
+$('#modalPrev').onclick = ()=>{ if(state.viewer.idx>0){ state.viewer.idx--; renderViewer(); }};
+$('#modalNext').onclick = ()=>{ if(state.viewer.idx<state.viewer.items.length-1){ state.viewer.idx++; renderViewer(); }};
+
+// ===== LIBRARY SWITCH =====
+function switchLibrary(libId){
+  // save current state
+  state.libStates[state.currentLib] = {
+    volumeId: state.volumeId,
+    rootId: state.rootId,
+    folder: state.folder,
+    path: state.path,
+    searchResults: state.searchResults,
+    sample: state.sample
+  };
+  
+  state.currentLib = libId;
+  $('#libSelect').value = libId;
+  
+  // restore saved state OR go to volumes root
+  const saved = state.libStates[libId];
+  if(saved){
+    state.volumeId = saved.volumeId;
+    state.rootId = saved.rootId;
+    state.folder = saved.folder;
+    state.path = saved.path;
+    state.searchResults = saved.searchResults;
+    state.sample = saved.sample;
+    toast(`Восстановлено состояние: ${DEMO[libId].name}`,'success');
+  } else {
+    state.volumeId = null;
+    state.rootId = null;
+    state.folder = null;
+    state.path = [];
+    state.searchResults = null;
+  }
+  
+  state.selection.clear();
+  state.inspectorImage = null;
+  $('#inspector').classList.add('hidden');
+  
+  renderAll();
+}
+
+$('#libSelect').onchange = e=>switchLibrary(e.target.value);
+
+// ===== BULK ACTIONS (toolbar-level) =====
+$('#selectAll').onclick = ()=>{
+  state.items.forEach(i=>state.selection.add(i.id));
+  updateBulkBar(); renderGallery(); renderInspector();
+};
+$('#clearSel').onclick = ()=>{
+  state.selection.clear();
+  updateBulkBar(); renderGallery(); $('#inspector').classList.add('hidden');
+};
+$('#bulkOcr').onclick = ()=>{ enqueueTask('OCR',`${state.selection.size} изобр.`); toast('OCR запущен','success'); };
+$('#bulkEmb').onclick = ()=>{ enqueueTask('Embeddings',`${state.selection.size} изобр.`); toast('Embeddings запущены','success'); };
+$('#bulkDelete').onclick = ()=>showConfirm('Удалить из каталога?',`Удалить ${state.selection.size} изображений из каталога?`,()=>{ toast('Удалено','success'); state.selection.clear(); updateBulkBar(); renderAll(); });
+
+$('#uploadSample').onclick = ()=>{
+  const input = document.createElement('input');
+  input.type='file'; input.accept='image/*';
+  input.onchange = e=>{
+    const f = e.target.files[0];
+    if(f){ setSampleFromExternal(f.name); toast(`Образец: ${f.name}`,'success'); }
+  };
+  input.click();
+};
+$('#clearSample').onclick = ()=>{ state.sample=null; renderSampleBadge(); if(state.searchResults){ state.searchResults=null; renderGallery(); renderBreadcrumb(); }};
+$('#doSearch').onclick = doSearch;
+$('#searchInput').onkeydown = e=>{ if(e.key==='Enter') doSearch(); };
+
+$('#filterStatus').onchange = renderGallery;
+$('#sortBy').onchange = renderGallery;
+
+// ===== ACTIVITY TOGGLE =====
+$('#activityToggle').onclick = ()=>{ $('#activity').classList.toggle('collapsed'); $('#activity').classList.toggle('expanded'); };
+
+function enqueueTask(kind, target){
+  const id = Math.max(0, ...tasks.map(t=>t.id))+1;
+  tasks.unshift({id, kind, target, status:'running', progress:0, detail:'подготовка…'});
+  renderActivity();
+}
+
+// ===== COMMAND PALETTE =====
+const COMMANDS = [
+  {id:'lib.archive', label:'Переключиться: Архив', hint:'', icon:'📚', action:()=>switchLibrary('archive')},
+  {id:'lib.work', label:'Переключиться: Работа', hint:'', icon:'💼', action:()=>switchLibrary('work')},
+  {id:'lib.personal', label:'Переключиться: Личное', hint:'', icon:'🏠', action:()=>switchLibrary('personal')},
+  {id:'new.lib', label:'Создать новую библиотеку', hint:'', icon:'+', action:()=>toast('Диалог создания (демо)')},
+  {id:'scan.vol', label:'Сканировать текущий том', hint:'', icon:'🔄', action:()=>{ enqueueTask('Scan','текущий том'); toast('Scan запущен','success'); }},
+  {id:'bulk.ocr', label:'OCR выбранных', hint:'', icon:'🔍', action:()=>{ if(state.selection.size) $('#bulkOcr').click(); else toast('Сначала выберите изображения','error'); }},
+  {id:'bulk.emb', label:'Embeddings выбранных', hint:'', icon:'🧠', action:()=>{ if(state.selection.size) $('#bulkEmb').click(); else toast('Сначала выберите изображения','error'); }},
+  {id:'upload.sample', label:'Загрузить внешний образец', hint:'', icon:'📁', action:()=>$('#uploadSample').click()},
+  {id:'clear.sample', label:'Сбросить образец поиска', hint:'', icon:'✕', action:()=>{ state.sample=null; renderSampleBadge(); }},
+  {id:'clear.sel', label:'Снять выделение', hint:'Ctrl+D', icon:'✕', action:()=>{ state.selection.clear(); updateBulkBar(); renderGallery(); $('#inspector').classList.add('hidden'); }},
+  {id:'select.all', label:'Выбрать всю страницу', hint:'Ctrl+A', icon:'✓', action:()=>$('#selectAll').click()},
+  {id:'find.similar', label:'Найти похожие на выбранное', hint:'', icon:'🔍', action:()=>{ if(state.inspectorImage) $('#findSimilarBtn').click(); else toast('Сначала выберите изображение','error'); }},
+  {id:'viewer.open', label:'Открыть просмотрщик', hint:'', icon:'👁', action:()=>{ if(state.inspectorImage) $('#openViewerBtn').click(); else toast('Сначала выберите изображение','error'); }},
+  {id:'task.cancel.all', label:'Отменить все задачи', hint:'', icon:'⏹', action:()=>{ tasks.forEach(t=>{ if(t.status==='running') t.status='cancelled'; }); renderActivity(); toast('Все задачи отменены','success'); }}
+];
+
+let cmdpIdx = 0;
+function openCmdp(){
+  $('#cmdp').classList.add('visible');
+  $('#cmdpInput').value='';
+  renderCmdpList('');
+  setTimeout(()=>$('#cmdpInput').focus(),50);
+}
+function closeCmdp(){ $('#cmdp').classList.remove('visible'); }
+function renderCmdpList(q){
+  const filtered = COMMANDS.filter(c=>c.label.toLowerCase().includes(q.toLowerCase()));
+  cmdpIdx = 0;
+  $('#cmdpList').innerHTML = filtered.map((c,i)=>`
+    <div class="cmdp-item ${i===cmdpIdx?'selected':''}" data-idx="${i}">
+      <span>${c.icon}</span>
+      <span>${esc(c.label)}</span>
+      ${c.hint?`<span class="hint"><kbd>${esc(c.hint)}</kbd></span>`:''}
+    </div>
+  `).join('') || `<div class="cmdp-item" style="color:#8a8a94">Нет совпадений</div>`;
+  
+  $('#cmdpList').querySelectorAll('.cmdp-item').forEach((el,i)=>{
+    el.onclick = ()=>{ filtered[i]?.action(); closeCmdp(); };
+    el.onmouseenter = ()=>{ cmdpIdx=i; renderCmdpList(q); };
+  });
+  
+  // store filtered for keyboard nav
+  $('#cmdpList').dataset.filtered = JSON.stringify(filtered.map(c=>c.id));
+}
+
+$('#openCmdp').onclick = openCmdp;
+$('#cmdpInput').oninput = e=>renderCmdpList(e.target.value);
+$('#cmdpInput').onkeydown = e=>{
+  const q = e.target.value;
+  const filtered = COMMANDS.filter(c=>c.label.toLowerCase().includes(q.toLowerCase()));
+  if(e.key==='ArrowDown'){ e.preventDefault(); cmdpIdx = Math.min(filtered.length-1, cmdpIdx+1); renderCmdpList(q); }
+  else if(e.key==='ArrowUp'){ e.preventDefault(); cmdpIdx = Math.max(0, cmdpIdx-1); renderCmdpList(q); }
+  else if(e.key==='Enter'){ e.preventDefault(); filtered[cmdpIdx]?.action(); closeCmdp(); }
+  else if(e.key==='Escape'){ closeCmdp(); }
+};
+
+document.addEventListener('keydown', e=>{
+  if((e.ctrlKey||e.metaKey) && e.key==='k'){ e.preventDefault(); openCmdp(); }
+  else if(e.key==='Escape' && $('#cmdp').classList.contains('visible')){ closeCmdp(); }
+  else if(e.key==='Escape' && state.viewer.visible){ $('#modalClose').click(); }
+  else if(state.viewer.visible){
+    if(e.key==='ArrowLeft') $('#modalPrev').click();
+    else if(e.key==='ArrowRight') $('#modalNext').click();
+  }
+  else if(e.ctrlKey && e.key==='a' && document.activeElement.tagName!=='INPUT'){
+    e.preventDefault(); $('#selectAll').click();
+  }
+  else if(e.ctrlKey && e.key==='d'){
+    e.preventDefault(); state.selection.clear(); updateBulkBar(); renderGallery(); $('#inspector').classList.add('hidden');
+  }
+});
+
+$('#cmdp').addEventListener('click', e=>{ if(e.target.id==='cmdp') closeCmdp(); });
+
+// ===== NEW LIBRARY =====
+$('#newLib').onclick = ()=>showConfirm('Создать новую библиотеку','Откроется диалог создания (демо-режим)',()=>toast('Библиотека создана (демо)','success'));
+
+// ===== RENDER ALL =====
+function renderAll(){
+  renderNavigator();
+  renderBreadcrumb();
+  renderGallery();
+  updateBulkBar();
+  renderInspector();
+  renderSampleBadge();
+}
+
+// ===== INIT =====
+renderAll();
+renderActivity();
+
+// initial hint
+setTimeout(()=>toast('Добро пожаловать! Попробуйте: Ctrl+K — Command Palette, двойной клик — просмотрщик',''),400);
+</script>
+</body>
+</html>
