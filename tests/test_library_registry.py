@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -162,6 +163,60 @@ def test_v2_entry_with_invalid_state_is_rejected(tmp_path):
     )
     with pytest.raises(RuntimeError, match="invalid library state"):
         LibraryRegistry(directory).list_libraries()
+
+
+def test_v2_entry_missing_state_is_rejected(tmp_path):
+    directory = tmp_path / "settings"
+    directory.mkdir()
+    (directory / "registry.json").write_text(
+        json.dumps({
+            "version": 2,
+            "libraries": [{
+                "id": "aaa1", "name": "Основная",
+                "data_dir": str(tmp_path / "library"),
+                "created_at": "2026-07-01T10:00:00Z", "last_used": None,
+            }],
+            "last_library_id": "aaa1",
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="missing library state"):
+        LibraryRegistry(directory).list_libraries()
+
+
+def test_backup_failure_does_not_block_migration_and_leaves_no_partial_files(tmp_path, monkeypatch):
+    directory = tmp_path / "settings"
+    first_dir = tmp_path / "first"
+    second_dir = tmp_path / "second"
+    first_dir.mkdir()
+    second_dir.mkdir()
+    _write_v1_registry(
+        directory,
+        [{"id": "aaa1", "name": "Первая", "data_dir": first_dir, "last_used": None}],
+    )
+    registry = LibraryRegistry(directory)
+
+    real_replace = os.replace
+
+    def flaky_replace(src, dst):
+        if str(dst).endswith("registry.v1.bak"):
+            raise OSError("simulated disk failure during backup copy")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    # Сбой бэкапа не отменяет миграцию.
+    registry.register("Вторая", second_dir)
+    assert json.loads((directory / "registry.json").read_text(encoding="utf-8"))["version"] == 2
+    assert not (directory / "registry.v1.bak").exists()
+    # Ни обрезанного .bak, ни осевшего временного файла не осталось.
+    assert not list(directory.glob(".registry-v1-bak-*.tmp"))
+
+    # Повторная попытка бэкапа после восстановления replace: файл уже v2,
+    # поэтому снимок v1 не создаётся задним числом — и это допустимо.
+    monkeypatch.setattr(os, "replace", real_replace)
+    registry.mark_used([item["id"] for item in registry.list_libraries()
+                        if item["name"] == "Вторая"][0])
+    assert not (directory / "registry.v1.bak").exists()
 
 
 def test_detach_keeps_entry_and_import_library_reattaches_it(tmp_path):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import uuid
@@ -13,6 +14,7 @@ REGISTRY_VERSION = 2
 _SUPPORTED_VERSIONS = (1, 2)
 _VALID_STATES = ("connected", "detached")
 _THREAD_LOCK = threading.RLock()
+_LOG = logging.getLogger(__name__)
 
 
 def default_registry_dir() -> Path:
@@ -97,8 +99,13 @@ class LibraryRegistry:
             required = ("id", "name", "data_dir", "created_at")
             if any(not isinstance(item.get(key), str) or not item[key].strip() for key in required):
                 raise RuntimeError(f"incomplete library entry in ImageVault registry: {self.path}")
-            # v1 entries carry no state; v2 entries must carry a valid one.
+            # v1 entries carry no state and normalize to connected; v2
+            # entries must carry a valid state explicitly.
             if "state" not in item:
+                if data.get("version") == 2:
+                    raise RuntimeError(
+                        f"missing library state in ImageVault registry: {self.path}"
+                    )
                 item["state"] = "connected"
             elif item["state"] not in _VALID_STATES:
                 raise RuntimeError(f"invalid library state in ImageVault registry: {self.path}")
@@ -132,26 +139,34 @@ class LibraryRegistry:
             temporary.unlink(missing_ok=True)
 
     def _backup_v1_once(self) -> None:
-        """Keep the original v1 file for downgrade, one time only."""
+        """Keep the original v1 file for downgrade, one time only.
+
+        The snapshot is copied once into memory, written to a temporary
+        file and atomically moved into place, so an interrupted copy can
+        never leave a truncated ``registry.v1.bak`` behind: on failure no
+        backup file remains, no stray temporary file is left, and a later
+        write can still retry while the original v1 file is untouched.
+        A failed backup never blocks the migration itself; the atomic
+        replace in ``_write_unlocked`` keeps the original intact until the
+        new file is fully written.
+        """
         backup = self.directory / "registry.v1.bak"
         if not self.path.exists() or backup.exists():
             return
         try:
-            previous = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            previous = self.path.read_bytes()
+            parsed = json.loads(previous.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return
-        if not isinstance(previous, dict) or previous.get("version") != 1:
+        if not isinstance(parsed, dict) or parsed.get("version") != 1:
             return
+        temporary = self.directory / f".registry-v1-bak-{os.getpid()}-{uuid.uuid4().hex}.tmp"
         try:
-            backup.write_bytes(self.path.read_bytes())
+            temporary.write_bytes(previous)
+            os.replace(temporary, backup)
         except OSError:
-            # Best effort: a failed backup must not block the migration;
-            # the atomic replace below still keeps the original intact
-            # until the new file is fully written.
-            import logging
-            logging.getLogger(__name__).warning(
-                "could not create registry v1 backup %s", backup
-            )
+            temporary.unlink(missing_ok=True)
+            _LOG.warning("could not create registry v1 backup %s", backup)
 
     def list_libraries(self) -> list[dict]:
         with _file_lock(self.lock_path):
