@@ -9,9 +9,11 @@
 from __future__ import annotations
 
 import os
+from io import BytesIO
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import Response
 
 from core import global_sample
 from core.errors import ServiceError
@@ -21,6 +23,34 @@ from .deps import get_catalog
 router = APIRouter(prefix="/api", tags=["sample"])
 
 _MAX_BYTES = global_sample.MAX_SAMPLE_BYTES
+
+# Форматы Pillow -> MIME для отдачки образца (те же типы, что в image_loader).
+_PIL_MEDIA_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
+
+
+def _sniff_media_type(data: bytes) -> str:
+    """MIME по содержимому изображения; fallback — application/octet-stream."""
+    try:
+        from PIL import Image
+        with Image.open(BytesIO(data)) as img:
+            fmt = (img.format or "").upper()
+        return _PIL_MEDIA_TYPES.get(fmt, "application/octet-stream")
+    except Exception:
+        return "application/octet-stream"
+
+
+@router.get("/sample/image")
+async def get_sample_image():
+    """Исходные байты глобального образца (для просмотра в интерфейсе).
+
+    Новый лимит размера не вводится: сохранённые байты уже ограничены
+    MAX_SAMPLE_BYTES при загрузке. Аутентификация — общий middleware /api.
+    """
+    data = await run_in_threadpool(global_sample.load_bytes)
+    if not data:
+        raise ServiceError("not_found", "No global sample is set.")
+    return Response(content=data, media_type=_sniff_media_type(data),
+                    headers={"Cache-Control": "no-store"})
 
 
 def _source_library_name(cfg) -> str | None:

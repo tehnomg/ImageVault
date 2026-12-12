@@ -574,7 +574,7 @@ function openAbout() {
 // ===== Блокировка контролов на время переключения =====
 
 const GALLERY_CONTROL_IDS = ["fSort", "fStatus", "fDir", "pgPrev", "pgNext",
-  "semantic-limit", "qInput", "qClear", "qGo", "withSample", "smpBtn",
+  "semantic-limit", "qInput", "qClear", "qGo",
   "image-query-btn", "selPage", "selClear", "selOcr", "selVec"];
 function setGalleryControlsBusy(busy) {
   for (const id of GALLERY_CONTROL_IDS) {
@@ -1390,9 +1390,6 @@ async function loadImages(token) {
       updateSelBar();
     };
     card.onclick = () => {
-      // Режим назначения образца: клик по карточке назначает образец
-      // вместо открытия просмотрщика.
-      if (SEARCH.armed) { assignSample(it); return; }
       setInspector(it);
       openViewer(G.items[i], i, G.items);
     };
@@ -1424,9 +1421,8 @@ async function loadImages(token) {
 const SEARCH = {
   mode: "text",
   q: "",
-  withSample: false,
+  withSample: false,   // участие образца в совместном поиске (активность)
   sample: null,        // {image_id, name} — изображение текущей библиотеки
-  armed: false,        // режим назначения образца кликом по изображению
   seq: 0,              // токен последнего запущенного поиска
   snapshot: null,      // {items, label, snapshot:{mode,q,withSample,sampleId,sampleName,sampleGlobal,limit}}
   lastExport: null,
@@ -1480,19 +1476,21 @@ function updateSearchHint() {
   $("#qHint").textContent = "Участвуют: " + parts.join(" + ");
 }
 
+// Активность образца: в режиме «По образцу» он всегда активен; в совместном
+// поиске — по SEARCH.withSample. Нет образца — нет активности и рамки.
+function sampleActive() {
+  return !!(SEARCH.sample && (SEARCH.mode === "sample" || SEARCH.withSample));
+}
+
 function updateSearchUi() {
   document.querySelectorAll("#searchModes button").forEach(b =>
     b.classList.toggle("on", b.dataset.mode === SEARCH.mode));
   const input = $("#qInput");
   input.placeholder = SEARCH_PLACEHOLDERS[SEARCH.mode];
   input.readOnly = SEARCH.mode === "sample";
-  // Образец: чип и кнопка назначения.
+  // Образец: чип и контур активности (цвет — как у активной кнопки режима).
   $("#smpChip").classList.toggle("hidden", !SEARCH.sample);
-  $("#smpBtn").classList.toggle("armed", SEARCH.armed);
-  $("#withSampleWrap").classList.toggle("hidden", !(SEARCH.sample && SEARCH.mode !== "sample"));
-  $("#withSample").checked = !!(SEARCH.withSample && SEARCH.sample);
-  $("#withSample").disabled = !SEARCH.sample;
-  $("#grid").classList.toggle("armed", SEARCH.armed);
+  $("#smpThumb").classList.toggle("active", sampleActive());
   updateSearchHint();
   updateStaleTag();
 }
@@ -1544,17 +1542,52 @@ function applySearchCriteria(saved) {
   updateSearchUi();
 }
 
+// Кэш изображения глобального образца: ключ — (name, created_at) версии,
+// устаревший object URL освобождается, чтобы не накапливать утечки.
+let globalSampleBlobUrl = null;
+let globalSampleBlobKey = "";
+
+// Загружает байты глобального образца из /api/sample/image и возвращает
+// blob-URL (или "" если образца нет / файл повреждён — запасной вид).
+// Сетевая ошибка — исключение; состояние образца не меняется.
+async function ensureGlobalSampleImage() {
+  if (!SEARCH.sample || !(SEARCH.sample.global && !SEARCH.sample.image_id)) return "";
+  const data = await api("/api/sample");
+  const meta = data && data.sample;
+  const key = meta && typeof meta.name === "string"
+    ? meta.name + "|" + (meta.created_at || "")
+    : (SEARCH.sample.name || "");
+  if (globalSampleBlobUrl && globalSampleBlobKey === key) return globalSampleBlobUrl;
+  const resp = await fetch("/api/sample/image");
+  if (resp.status === 404) return "";
+  if (!resp.ok) throw new Error("HTTP " + resp.status);
+  const blob = await resp.blob();
+  if (globalSampleBlobUrl) URL.revokeObjectURL(globalSampleBlobUrl);
+  globalSampleBlobUrl = URL.createObjectURL(blob);
+  globalSampleBlobKey = key;
+  return globalSampleBlobUrl;
+}
+
 function renderSampleThumb() {
   const img = $("#smpThumb");
   if (!SEARCH.sample) { img.removeAttribute("src"); return; }
   $("#smpName").textContent = SEARCH.sample.name;
   if (SEARCH.sample.global && !SEARCH.sample.image_id) {
-    // Глобальный образец из другой библиотеки: миниатюры в текущем
-    // каталоге может не быть — показываем происхождение образца.
+    // Глобальный образец: изображение берётся из общего хранилища. Пока не
+    // загружено (или при 404) показываем происхождение образца — запасной вид.
     img.removeAttribute("src");
     img.style.visibility = "hidden";
     $("#smpSrc").textContent = "Глобальный образец" +
       (SEARCH.sample.source ? " (из библиотеки: " + SEARCH.sample.source + ")" : "");
+    ensureGlobalSampleImage().then(url => {
+      if (!SEARCH.sample || !(SEARCH.sample.global && !SEARCH.sample.image_id)) return;
+      if (!url) return; // 404: остаётся запасной вид, состояние не чистим
+      img.src = url;
+      img.style.visibility = "";
+    }).catch(e => {
+      status("Не удалось загрузить изображение образца: " +
+        ((e && e.message) || "сеть недоступна"));
+    });
     return;
   }
   img.onerror = () => { img.style.visibility = "hidden"; };
@@ -1565,6 +1598,41 @@ function renderSampleThumb() {
     : "Библиотека: " + (searchLibraryLabel() || "—");
 }
 
+// Ключ просмотра образца: независим от активности, нужен чтобы повторные
+// клики не пересоздавали уже открытый в панели образец.
+function samplePreviewKey() {
+  const s = SEARCH.sample;
+  if (!s) return "";
+  return s.image_id ? "local:" + s.image_id : "global:" + s.name;
+}
+
+// Открывает образец в правой панели без переназначения. Для глобального
+// образца без локального id сначала загружает изображение из хранилища.
+async function openSampleInInspector() {
+  const s = SEARCH.sample;
+  if (!s) return;
+  const key = samplePreviewKey();
+  if (inspItem && inspItem.samplePreviewKey === key) return; // уже открыт
+  if (s.image_id) {
+    const found = G.items.find(x => x.id === s.image_id);
+    const it = found
+      ? Object.assign({}, found, { samplePreviewKey: key })
+      : { id: s.image_id, filename: s.name, relative_path: "",
+          volume_status: "online", scan_status: "ok", samplePreviewKey: key };
+    setInspector(it);
+    return;
+  }
+  let url = "";
+  try {
+    url = await ensureGlobalSampleImage();
+  } catch (e) {
+    status("Не удалось загрузить изображение образца: " +
+      ((e && e.message) || "сеть недоступна"));
+  }
+  setInspector({ id: null, filename: s.name, relative_path: "",
+                 globalSample: true, imageUrl: url, samplePreviewKey: key });
+}
+
 // Назначение образца: локальный чип ставится сразу, затем копия изображения
 // сохраняется в ГЛОБАЛЬНОЕ хранилище (общее для всех библиотек). Если
 // хранилище недоступно, образец остаётся локальным для текущей библиотеки —
@@ -1572,7 +1640,6 @@ function renderSampleThumb() {
 async function assignSample(it, note) {
   if (!it || !it.id) return;
   SEARCH.sample = { image_id: it.id, name: it.filename || it.id };
-  SEARCH.armed = false;
   renderSampleThumb();
   updateSearchUi();
   scheduleGallerySave();
@@ -1609,7 +1676,6 @@ function clearSample() {
   const wasGlobal = !!(SEARCH.sample && SEARCH.sample.global);
   SEARCH.sample = null;
   SEARCH.withSample = false;
-  SEARCH.armed = false;
   renderSampleThumb();
   updateSearchUi();
   scheduleGallerySave();
@@ -1634,14 +1700,6 @@ async function loadGlobalSample() {
   } catch {
     // Глобальное хранилище недоступно — остаётся локальный образец.
   }
-}
-
-function toggleArmed() {
-  SEARCH.armed = !SEARCH.armed;
-  updateSearchUi();
-  $("#semantic-status").textContent = SEARCH.armed
-    ? "Кликните по изображению в галерее или результатах, чтобы сделать его образцом"
-    : "";
 }
 
 // ---- Запросы к реальным API ----
@@ -1809,7 +1867,6 @@ function renderSearchResults() {
       };
     });
     cell.onclick = () => {
-      if (SEARCH.armed) { assignSample(it, "Образец: "); return; }
       const list = items.slice();
       const galleryLike = list.map(x => ({
         id: x.id, filename: x.filename, relative_path: x.relative_path || "",
@@ -1892,7 +1949,7 @@ async function runSearch() {
     return;
   }
   if (cond.mode === "sample" && !cond.sampleId && !cond.sampleGlobal) {
-    $("#semantic-status").textContent = "Нет образца: нажмите «Образец» и кликните изображение или «Использовать как образец» в просмотрщике";
+    $("#semantic-status").textContent = "Нет образца: нажмите «Образец» на карточке изображения или «Использовать как образец» в просмотрщике";
     return;
   }
   const seq = ++SEARCH.seq;
@@ -1967,13 +2024,19 @@ $("#qClear").onclick = () => {
 document.querySelectorAll("#searchModes button").forEach(b => {
   b.onclick = () => setMode(b.dataset.mode);
 });
-$("#withSample").onchange = () => {
-  SEARCH.withSample = $("#withSample").checked;
-  updateSearchHint();
-  updateStaleTag();
-  scheduleGallerySave();
+// Клик по изображению образца в чипе: в совместном поиске переключает его
+// участие и открывает образец в правой панели; в режиме «По образцу»
+// только открывает (активность всегда включена). Поиск автоматически не
+// запускается: новое условие применится при следующем явном запуске.
+$("#smpThumb").onclick = () => {
+  if (!SEARCH.sample) return;
+  if (SEARCH.mode !== "sample") {
+    SEARCH.withSample = !SEARCH.withSample;
+    updateSearchUi();
+    scheduleGallerySave();
+  }
+  openSampleInInspector();
 };
-$("#smpBtn").onclick = toggleArmed;
 $("#smpClear").onclick = clearSample;
 $("#smpClear").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); clearSample(); } };
 $("#search-close").onclick = onGalleryChange(async () => {
@@ -2403,10 +2466,27 @@ function renderInspector() {
   box.classList.remove("hidden");
   const it = inspItem;
   const statusLabels = { corrupt: "повреждён", missing: "не найден", offline: "оффлайн" };
-  const thumb = "/api/images/" + encodeURIComponent(it.id) + "/thumbnail?v=" + (it.mtime_ns || 0);
-  const state = it.volume_status === "offline" ? "носитель оффлайн"
+  // Образец-превью: у глобального образца нет локального id (картинка —
+  // blob-URL из общего хранилища), у локального может не быть relative_path.
+  const thumb = it.globalSample
+    ? (it.imageUrl || "")
+    : "/api/images/" + encodeURIComponent(it.id) + "/thumbnail?v=" + (it.mtime_ns || 0);
+  const state = it.globalSample ? "глобальный образец"
+    : it.volume_status === "offline" ? "носитель оффлайн"
     : it.scan_status === "ok" ? "в каталоге"
     : (statusLabels[it.scan_status] || it.scan_status || "—");
+  // Доступность действий: глобальному образцу доступны только просмотр и
+  // закрытие; локальному.preview без relative_path — всё, кроме «папки».
+  const actEnabled = {
+    open: !it.globalSample,
+    smp: !it.globalSample,
+    sim: !it.globalSample,
+    folder: !it.globalSample && !!it.relative_path,
+    ocr: !it.globalSample,
+    vec: !it.globalSample,
+    raw: !it.globalSample,
+  };
+  const dis = k => actEnabled[k] ? "" : " disabled";
   const rows = [
     ["Имя файла", it.filename || "—"],
     ["Путь", it.relative_path ? "/" + it.relative_path : "—"],
@@ -2430,17 +2510,18 @@ function renderInspector() {
     "</div>" +
     '<div class="isec"><div class="it2">Действия</div>' +
     '<div class="acts">' +
-    '<button class="btn" id="iOpen" type="button">Открыть в просмотрщике</button>' +
-    '<button class="btn" id="iSmp" type="button">Назначить образцом</button>' +
-    '<button class="btn" id="iSim" type="button">Найти похожие</button>' +
-    '<button class="btn" id="iFolder" type="button">Открыть папку в каталоге</button>' +
-    '<button class="btn" id="iOcr" type="button">Распознать текст (OCR)</button>' +
-    '<button class="btn" id="iVec" type="button">Подготовить поиск по сходству</button>' +
-    '<button class="btn ghost" id="iRaw" type="button">Показать EXIF</button>' +
+    '<button class="btn" id="iOpen" type="button"' + dis("open") + ">Открыть в просмотрщике</button>" +
+    '<button class="btn" id="iSmp" type="button"' + dis("smp") + ">Назначить образцом</button>" +
+    '<button class="btn" id="iSim" type="button"' + dis("sim") + ">Найти похожие</button>" +
+    '<button class="btn" id="iFolder" type="button"' + dis("folder") + ">Открыть папку в каталоге</button>" +
+    '<button class="btn" id="iOcr" type="button"' + dis("ocr") + ">Распознать текст (OCR)</button>" +
+    '<button class="btn" id="iVec" type="button"' + dis("vec") + ">Подготовить поиск по сходству</button>" +
+    '<button class="btn ghost" id="iRaw" type="button"' + dis("raw") + ">Показать EXIF</button>" +
     "</div>" +
     '<div class="raw hidden" id="iRawBox" style="margin-top:7px"></div>' +
     "</div>";
   const openInViewer = () => {
+    if (it.globalSample) return; // у глобального образца нет локального id
     const i = G.items.findIndex(x => x.id === it.id);
     if (i >= 0) openViewer(G.items[i], i, G.items);
     else openViewer(it, 0, [it]);

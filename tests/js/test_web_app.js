@@ -147,6 +147,7 @@ const st = {
   byImage: { items: [] },
   similar: { items: [] },
   sample: { sample: null },
+  sampleImage: { bytes: "fake-image-bytes", fail404: false },
   jobs: { items: [], paused: false },
   manager: {
     status: { running: true, library: { id: "lib-1", name: "Основная" } },
@@ -224,6 +225,17 @@ function route(url, opts = {}) {
   }
   if (u.startsWith("/api/ocr/search")) return reply(st.ocr);
   if (u.startsWith("/api/sample/similar")) return reply(st.similar);
+  if (u === "/api/sample/image") {
+    if (st.sampleImage && st.sampleImage.fail404) {
+      return { ok: false, status: 404, statusText: "Not Found",
+               json: async () => ({ error: "not_found" }),
+               blob: async () => new Blob([]) };
+    }
+    const bytes = (st.sampleImage && st.sampleImage.bytes) || "fake-image-bytes";
+    return { ok: true, status: 200, statusText: "OK",
+             json: async () => ({ ok: true }), text: async () => String(bytes),
+             blob: async () => new Blob([bytes]) };
+  }
   if (u.startsWith("/api/sample")) return reply(st.sample);
   // --- Изображения ---
   if (u.startsWith("/api/images?")) {
@@ -248,6 +260,15 @@ function fetchStub(url, opts = {}) {
 
 // ===== Контекст vm и запуск приложения =====
 
+// Node-версия URL.createObjectURL требует instance of Blob, а стаб-Blob им
+// не является — подменяем статические методы, сохраняя конструктор (new URL
+// используется в приложении).
+let urlStubSeq = 0;
+class StubURL extends URL {
+  static createObjectURL() { return "blob:stub-" + (++urlStubSeq); }
+  static revokeObjectURL() {}
+}
+
 const context = vm.createContext({
   document: documentStub,
   window: windowStub,
@@ -257,7 +278,7 @@ const context = vm.createContext({
   requestAnimationFrame: fn => { fn(0); return 0; },
   alert: () => {},
   console,
-  URL, URLSearchParams,
+  URL: StubURL, URLSearchParams,
   Blob: class Blob { constructor(parts) { this.parts = parts; } },
   Intl,
 });
@@ -1003,6 +1024,161 @@ async function main() {
   assert.strictEqual($("#ovWizard").classList.contains("vis"), true,
     "шаг «Зарегистрируйте носитель» открывает мастер");
   run(`closeOv("ovWizard")`);
+
+  // ---------------------------------------------------------------
+  // S1..S9. Образец: три независимых состояния (наличие, активность,
+  // просмотр), клик по чипу, глобальный образец без локального id,
+  // сохранение активности в состоянии библиотеки.
+  // ---------------------------------------------------------------
+  // S1. Нет образца — чип скрыт, ложного активного состояния нет.
+  run(`SEARCH.sample = null; SEARCH.withSample = false; SEARCH.mode = "text";
+       updateSearchUi();`);
+  assert.strictEqual($("#smpChip").classList.contains("hidden"), true);
+  assert.strictEqual($("#smpThumb").classList.contains("active"), false,
+    "без образца нет ложного активного состояния");
+
+  // S2. Локальный образец: клик по чипу в совместном поиске включает
+  // активность и открывает образец в правой панели; галерея и поиск не
+  // меняются.
+  run(`SEARCH.sample = { image_id: "a1", name: "a1.jpg" };
+       SEARCH.withSample = false; updateSearchUi();`);
+  assert.strictEqual($("#smpChip").classList.contains("hidden"), false);
+  assert.strictEqual($("#smpThumb").classList.contains("active"), false);
+  const markS2 = fetchLog.length;
+  $("#smpThumb").click();
+  assert.strictEqual(run("SEARCH.withSample"), true,
+    "клик по чипу в совместном поиске включает активность");
+  assert.strictEqual($("#smpThumb").classList.contains("active"), true,
+    "активность показана контуром");
+  assert.strictEqual($("#insp").classList.contains("hidden"), false,
+    "образец открыт в правой панели");
+  assert.strictEqual(run("inspItem && inspItem.id"), "a1");
+  assert.strictEqual(run("G.selection.has('a1')"), false,
+    "клик по чипу не меняет выбор карточек галереи");
+  assert.strictEqual(
+    fetchLog.slice(markS2).filter(f => f.url.startsWith("/api/images?")).length, 0,
+    "переключение активности не запускает поиск автоматически");
+  // Локальный preview без relative_path: кнопка «папки» отключена.
+  assert.ok($("#insp").innerHTML.includes('id="iFolder" type="button" disabled'),
+    "для образца без пути кнопка «Открыть папку» отключена");
+  quietSaving();
+
+  // S3. Повторные клики: активность переключается, образец не удаляется,
+  // инспектор не закрывается и не пересоздаётся.
+  const inspS3 = run("inspItem");
+  $("#smpThumb").click();
+  assert.strictEqual(run("SEARCH.withSample"), false);
+  assert.strictEqual($("#smpThumb").classList.contains("active"), false,
+    "выключение активности снимает контур");
+  assert.strictEqual(run("SEARCH.sample && SEARCH.sample.image_id"), "a1",
+    "выключение активности не удаляет образец");
+  $("#smpThumb").click();
+  assert.strictEqual(run("inspItem"), inspS3,
+    "повторный клик не пересоздаёт открытый в панели образец");
+  assert.strictEqual(run("SEARCH.withSample"), true);
+  quietSaving();
+
+  // S4. Режим «По образцу»: контур горит постоянно, клик не переключает
+  // активность, только открывает образец справа.
+  run(`SEARCH.mode = "sample"; updateSearchUi();`);
+  assert.strictEqual($("#smpThumb").classList.contains("active"), true,
+    "в режиме «По образцу» активность постоянна");
+  const withBefore = run("SEARCH.withSample");
+  $("#smpThumb").click();
+  assert.strictEqual(run("SEARCH.withSample"), withBefore,
+    "клик по чипу в режиме «По образцу» не переключает активность");
+  assert.strictEqual($("#smpThumb").classList.contains("active"), true);
+  run(`SEARCH.mode = "text"; updateSearchUi();`);
+  quietSaving();
+
+  // S5. «Убрать образец» — полное удаление: нет образца и активности.
+  run("clearSample()");
+  assert.strictEqual(run("SEARCH.sample"), null);
+  assert.strictEqual(run("SEARCH.withSample"), false);
+  assert.strictEqual($("#smpThumb").classList.contains("active"), false);
+  assert.strictEqual($("#smpChip").classList.contains("hidden"), true);
+  quietSaving();
+
+  // S6. Глобальный образец без локального id: изображение загружается из
+  // /api/sample/image (blob URL); клик открывает его в панели с отключёнными
+  // действиями, требующими локальный каталог.
+  st.sample = { sample: { name: "g.png", source_library: "Lib A",
+                          created_at: "2026-01-01T00:00:00Z" } };
+  st.sampleImage = { bytes: "fake-image-bytes", fail404: false };
+  run(`SEARCH.sample = { image_id: null, name: "g.png", global: true, source: "Lib A" };
+       SEARCH.withSample = false; renderSampleThumb(); updateSearchUi();`);
+  await settle(6);
+  assert.strictEqual($("#smpThumb").style.visibility, "",
+    "глобальный образец получил изображение из хранилища");
+  assert.ok(String($("#smpThumb").src).startsWith("blob:"),
+    "изображение глобального образца отдаётся blob URL");
+  assert.strictEqual($("#smpThumb").classList.contains("active"), false);
+  $("#smpThumb").click();
+  await settle(6);
+  assert.strictEqual(run("SEARCH.withSample"), true,
+    "клик по чипу с глобальным образцом включает активность");
+  assert.strictEqual(run("inspItem && inspItem.globalSample"), true);
+  assert.strictEqual(run("inspItem && inspItem.id"), null);
+  const htmlS6 = $("#insp").innerHTML;
+  assert.ok(htmlS6.includes("глобальный образец"),
+    "панель помечает глобальный образец");
+  assert.ok(htmlS6.includes('id="iOpen" type="button" disabled'),
+    "действия без локального id отключены");
+  assert.ok(htmlS6.includes('id="iFolder" type="button" disabled'));
+  quietSaving();
+
+  // S7. 404 от endpoint образца: запасной вид с источником, состояние не
+  // очищается.
+  st.sampleImage = { fail404: true };
+  run(`globalSampleBlobUrl = null; globalSampleBlobKey = "";
+       renderSampleThumb();`);
+  await settle(6);
+  assert.ok(run("SEARCH.sample") && run("SEARCH.sample.image_id") === null,
+    "404 не очищает состояние образца");
+  assert.strictEqual($("#smpThumb").style.visibility, "hidden",
+    "при 404 показан запасной вид");
+  assert.ok($("#smpSrc").textContent.includes("Глобальный образец"));
+  quietSaving();
+
+  // S8. Клик по обычной карточке галереи не переключает активность образца.
+  run(`SEARCH.sample = { image_id: "a1", name: "a1.jpg" };
+       SEARCH.withSample = true; updateSearchUi();`);
+  st.images = { items: [{ id: "g1", filename: "g1.jpg", relative_path: "fotos/g1.jpg",
+                          mtime_ns: 1, volume_status: "online", scan_status: "ok" }],
+                total: 1 };
+  await run("loadImages()");
+  const cardS8 = $("#grid").children[$("#grid").children.length - 1];
+  assert.ok(cardS8 && typeof cardS8.onclick === "function",
+    "карточка галереи отрисована с обработчиком");
+  cardS8.click();
+  await settle(4);
+  assert.strictEqual(run("SEARCH.withSample"), true,
+    "клик по карточке не переключает активность образца");
+  assert.strictEqual(run("inspItem && inspItem.id"), "g1");
+  quietSaving();
+
+  // S9. Состояние библиотеки: активность и образец восстанавливаются из
+  // своего сохранённого состояния (search_with_sample), не глобально.
+  // Глобальный образец в хранилище отсутствует, иначе loadGlobalSample()
+  // честно перезаписывает сохранённый локальный образец глобальным.
+  st.sample = { sample: null };
+  st.images = { items: [{ id: "a1", filename: "a1.jpg", relative_path: "fotos/a1.jpg",
+                          mtime_ns: 1, volume_status: "online", scan_status: "ok" }],
+                total: 1 };
+  st.galleryState = {
+    version: 1, volume_id: "vol-1", root_id: "r1", prefix: "", view_mode: "all",
+    order: "name", direction: "asc", status: "", search_q: "", search_mode: "text",
+    search_with_sample: true, sample: { image_id: "a1", name: "a1.jpg" },
+    anchor_image_id: null,
+  };
+  await run("restoreGalleryState()");
+  await settle(6);
+  assert.strictEqual(run("SEARCH.withSample"), true,
+    "активность образца восстановлена из состояния библиотеки");
+  assert.strictEqual($("#smpThumb").classList.contains("active"), true,
+    "контур активности восстановлен");
+  assert.strictEqual(run("SEARCH.sample && SEARCH.sample.image_id"), "a1");
+  quietSaving();
 
   console.log("ALL WEB APP CHECKS PASSED");
   process.exit(0);

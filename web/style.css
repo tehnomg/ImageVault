@@ -63,16 +63,12 @@ button:disabled,select:disabled{opacity:.45;cursor:not-allowed}
 #qInput[readonly]{color:var(--mut)}
 
 .smp{display:flex;align-items:center;gap:6px}
-.wsm{display:flex;align-items:center;gap:4px;font-size:11px;color:var(--mut);cursor:pointer;white-space:nowrap}
-.wsm:hover{color:var(--txt)}
-.wsm input{accent-color:var(--acc);cursor:pointer}
-.smpbtn{border:1px solid #3a3a46;background:#1c1c22;color:#c8c8d2;border-radius:7px;padding:6px 10px;font-size:11.5px}
-.smpbtn.armed{background:#7a2222;border-color:#b03a3a;color:#ffdada;animation:armpulse 1.6s infinite}
-.smpbtn.armed:hover{background:#8f2828}
-@keyframes armpulse{0%,100%{box-shadow:0 0 0 0 rgba(190,60,60,.45)}50%{box-shadow:0 0 0 6px rgba(190,60,60,0)}}
 .smpchip{display:flex;align-items:center;gap:6px;background:#20262f;border:1px solid #2f4258;border-radius:7px;padding:3px 6px;font-size:11px;max-width:230px;cursor:pointer}
 .smpchip:hover{border-color:#4a6a9a}
 .smpchip img{width:26px;height:26px;border-radius:3px;object-fit:cover;background:#0a0a0e;cursor:pointer}
+/* Активность образца: контур того же цвета, что у активной кнопки режима
+   «По образцу» (.modes button.on), без новых оттенков. */
+.smpchip img.active{box-shadow:0 0 0 2px #2a3a5a}
 .smpchip .meta{overflow:hidden;cursor:pointer}
 .smpchip .x{cursor:pointer;opacity:.65;font-size:13px}
 .smpchip .x:hover{opacity:1}
@@ -113,9 +109,14 @@ button:disabled,select:disabled{opacity:.45;cursor:not-allowed}
 .ti.off{opacity:.62}
 .ti .car{font-size:9px;color:var(--mut2);width:10px;flex-shrink:0;transition:transform .15s}
 .ti.exp .car{transform:rotate(90deg)}
-.ti .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ti .mic{display:flex;gap:4px;opacity:0;transition:.12s}
-.ti:hover .mic,.ti.openmenu .mic{opacity:1}
+.ti .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* Корневая папка: полное имя без искусственного обрезания — при нехватке
+   места строка переносится и растёт по высоте. Имя носителя — как было. */
+.ti[data-root] .nm{white-space:normal;overflow:visible;text-overflow:clip;word-break:break-word}
+/* Кнопки действий: в обычном состоянии не отнимают ширину у имени, при
+   наведении появляются поверх строки (inherit — фон совпадает с строкой). */
+.ti .mic{position:absolute;right:6px;top:50%;transform:translateY(-50%);display:flex;gap:4px;opacity:0;pointer-events:none;transition:opacity .12s;background:inherit;border-radius:5px}
+.ti:hover .mic,.ti.openmenu .mic{opacity:1;pointer-events:auto}
 .kids{margin-left:12px;border-left:1px solid #23232c;padding-left:2px}
 .nbtn{font-size:10px;padding:2px 6px;border:1px solid var(--line2);border-radius:4px;background:#1c1c22;color:var(--mut);white-space:nowrap}
 .nbtn:hover{border-color:#454551;color:var(--txt)}
@@ -176,7 +177,6 @@ select.mini{background:#1c1c22;border:1px solid var(--line2);border-radius:6px;c
 
 .gwrap{flex:1;overflow-y:auto;padding:14px;position:relative}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(176px,1fr));gap:10px}
-.grid.armed .card{cursor:copy}
 .card{background:#16161b;border:1px solid #262630;border-radius:7px;overflow:hidden;cursor:pointer;position:relative;transition:.13s}
 .card:hover{border-color:#3f3f4b;transform:translateY(-1px)}
 .card.sel{border-color:var(--acc);box-shadow:0 0 0 2px rgba(93,168,255,.18)}
