@@ -1301,6 +1301,18 @@ function renderPager() {
 // между двумя click-событиями двойного клика (обычно < 250 мс).
 const CARD_CLICK_DELAY_MS = 250;
 
+// Отложенные таймеры одинарного клика по карточкам текущей отрисовки.
+// При обновлении сетки (innerHTML = "") карточки заменяются, но уже
+// запущенный setTimeout продолжает жить: без отмены он открыл бы Inspector
+// с изображением из прежнего набора. loadCardsClickTimers возвращает
+// накопленные таймеры и очищает список; вызывающий обязан их отменить.
+let cardClickTimers = [];
+function takeCardClickTimers() {
+  const timers = cardClickTimers;
+  cardClickTimers = [];
+  return timers;
+}
+
 async function loadImages(token) {
   if (token === undefined) token = navSeq;
   if (navStale(token)) return;
@@ -1330,6 +1342,9 @@ async function loadImages(token) {
   if (navStale(token)) return;
   G.items = data.items || [];
   G.total = data.total || 0;
+  // Карточки будут заменены: отменяем отложенные одинарные клики по старым,
+  // иначе их таймеры откроют Inspector с изображениями прежней галереи.
+  takeCardClickTimers().forEach(t => clearTimeout(t));
   grid.innerHTML = "";
   if (!G.items.length) {
     const message = $("#fStatus").value
@@ -1413,6 +1428,9 @@ async function loadImages(token) {
         card.clickTimer = null;
         setInspector(it);
       }, CARD_CLICK_DELAY_MS);
+      // Таймер хранится в списке текущей отрисовки: при обновлении сетки
+      // (замена innerHTML) loadImages отменяет все накопленные таймеры.
+      cardClickTimers.push(card.clickTimer);
     };
     card.ondblclick = event => {
       if (card.clickTimer) { clearTimeout(card.clickTimer); card.clickTimer = null; }

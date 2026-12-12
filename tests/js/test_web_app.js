@@ -1347,6 +1347,51 @@ async function main() {
     "двойной клик после закрытия просмотрщика открывает просмотрщик");
   quietSaving();
 
+  // S12. Гонка отложенного таймера: обновление галереи до истечения
+  // задержки не должно открывать Inspector со старым изображением; клики
+  // по карточкам новой галереи работают как обычно.
+  run("inspItem = null; renderInspector();");
+  st.images = {
+    items: [
+      { id: "h1", filename: "h1.jpg", relative_path: "fotos/h1.jpg",
+        mtime_ns: 1, volume_status: "online", scan_status: "ok" },
+      { id: "h2", filename: "h2.jpg", relative_path: "fotos/h2.jpg",
+        mtime_ns: 1, volume_status: "online", scan_status: "ok" },
+    ],
+    total: 2,
+  };
+  let gridBefore12 = $("#grid").children.length;
+  await run("loadImages()");
+  const cards12a = $("#grid").children.slice(gridBefore12);
+  assert.strictEqual(cards12a.length, 2, "карточки первой галереи отрисованы");
+  // Одинарный клик по первой карточке: таймер ещё не истёк.
+  fire(cards12a[0], "click", { detail: 1 });
+  assert.strictEqual(run("inspItem"), null,
+    "инспектор ещё не открыт до истечения задержки");
+  // До истечения задержки — реальное обновление галереи другим набором.
+  st.images = {
+    items: [
+      { id: "h3", filename: "h3.jpg", relative_path: "fotos/h3.jpg",
+        mtime_ns: 1, volume_status: "online", scan_status: "ok" },
+    ],
+    total: 1,
+  };
+  gridBefore12 = $("#grid").children.length;
+  await run("loadImages()");
+  const cards12b = $("#grid").children.slice(gridBefore12);
+  assert.strictEqual(cards12b.length, 1, "карточки новой галереи отрисованы");
+  gridCards = cards12b;
+  // Ждём задержку: старый таймер отменён, Inspector не открылся.
+  await sleep(DELAY + 80); await settle(4);
+  assert.strictEqual(run("inspItem"), null,
+    "устаревший таймер не открывает инспектор со старым изображением");
+  // Клик по карточке новой галереи: инспектор открывается с новым изображением.
+  fire(cards12b[0], "click", { detail: 1 });
+  await sleep(DELAY + 80); await settle(4);
+  assert.strictEqual(run("inspItem && inspItem.id"), "h3",
+    "клик по карточке новой галереи открывает инспектор");
+  quietSaving();
+
   console.log("ALL WEB APP CHECKS PASSED");
   process.exit(0);
 }
