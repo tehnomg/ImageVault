@@ -129,12 +129,12 @@ def test_v1_registry_is_treated_as_empty_and_not_imported(tmp_path):
     assert not (directory / "registry.v1.bak").exists()
 
 
-def test_unknown_registry_version_is_treated_as_empty(tmp_path):
-    directory = tmp_path / "settings"
-    directory.mkdir()
-    path = directory / "registry.json"
-    path.write_text(
-        json.dumps({
+def test_unknown_registry_version_is_refused_without_touching_the_file(tmp_path):
+    # Реестр будущей версии (v3) и реестр без версии отклоняются при чтении,
+    # исходный файл не изменяется: старая версия приложения не может молча
+    # затереть реестр будущего формата своей первой записью.
+    for payload in (
+        {
             "version": 3,
             "libraries": [{
                 "id": "aaa1", "name": "Будущая",
@@ -143,18 +143,23 @@ def test_unknown_registry_version_is_treated_as_empty(tmp_path):
                 "state": "connected",
             }],
             "last_library_id": "aaa1",
-        }),
-        encoding="utf-8",
-    )
-    registry = LibraryRegistry(directory)
-    assert registry.list_libraries() == []
+        },
+        {
+            "libraries": [],
+            "last_library_id": None,
+        },
+    ):
+        directory = tmp_path / f"settings-{payload.get('version', 'none')}"
+        directory.mkdir()
+        path = directory / "registry.json"
+        original = json.dumps(payload, ensure_ascii=False)
+        path.write_text(original, encoding="utf-8")
+        registry = LibraryRegistry(directory)
 
-    new_dir = tmp_path / "new"
-    new_dir.mkdir()
-    registry.register("Новая", new_dir)
-    data = json.loads(path.read_text(encoding="utf-8"))
-    assert data["version"] == 2
-    assert [item["name"] for item in data["libraries"]] == ["Новая"]
+        with pytest.raises(RuntimeError, match="unsupported ImageVault registry version"):
+            registry.list_libraries()
+        # Исходный файл сохранён без изменений.
+        assert path.read_text(encoding="utf-8") == original
 
 
 def test_v2_entry_with_invalid_state_is_rejected(tmp_path):

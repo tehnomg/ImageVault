@@ -88,16 +88,25 @@ class LibraryRegistry:
             raise RuntimeError(f"cannot read ImageVault library registry {self.path}: {exc}") from exc
         if not isinstance(data, dict):
             raise RuntimeError(f"invalid ImageVault library registry {self.path}")
-        if data.get("version") != REGISTRY_VERSION:
-            # Backward compatibility is not required: v1 (and any other
-            # legacy or unknown version) is a test-era leftover. The old
-            # registry is treated as empty — its entries are never imported —
-            # and the first write replaces it with a proper v2 file.
+        version = data.get("version")
+        if version == 1:
+            # Backward compatibility is not required: v1 is a test-era
+            # leftover. The old registry is treated as empty — its entries
+            # are never imported — and the first write replaces it with a
+            # proper v2 file.
             _LOG.warning(
-                "ImageVault library registry %s has version %r; treating it as empty",
-                self.path, data.get("version"),
+                "ImageVault library registry %s has version 1; treating it as empty",
+                self.path,
             )
             return self._empty()
+        if version != REGISTRY_VERSION:
+            # Any other version (a future format, or no version at all) is
+            # refused without touching the file: an older application must
+            # never silently overwrite a registry of a newer format on its
+            # first write.
+            raise RuntimeError(
+                f"unsupported ImageVault registry version {version!r}: {self.path}"
+            )
         libraries = data.get("libraries")
         if not isinstance(libraries, list):
             raise RuntimeError(f"invalid libraries list in ImageVault registry: {self.path}")
