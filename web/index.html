@@ -1,148 +1,270 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="ru">
 <head>
-<meta charset="utf-8">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ImageVault</title>
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/style.css?v=3">
 </head>
 <body>
-<nav>
-  <span class="logo">ImageVault</span>
-  <div id="library-control" class="library-control" aria-label="Библиотека">
-    <span class="muted">Библиотека:</span>
-    <select id="library-select" aria-label="Активная библиотека" disabled>
-      <option value="">Менеджер не подключён</option>
-    </select>
-    <button id="library-create" type="button" disabled>Новая библиотека</button>
-    <span id="library-status" class="muted" aria-live="polite"></span>
+
+<!-- ================= ВЕРХНЯЯ ПАНЕЛЬ ================= -->
+<header class="top">
+  <button class="ptoggle" id="navToggle" title="Свернуть навигатор" aria-label="Свернуть или развернуть навигатор">◧</button>
+  <div class="brand">ImageVault <span class="vtag">V2</span></div>
+
+  <div class="libchip" id="libChip" title="Сменить библиотеку" role="button" tabindex="0">
+    <span class="dot online" id="libDot"></span>
+    <span class="nm" id="libName">—</span>
+    <span class="cr">▾</span>
   </div>
-  <button data-tab="volumes" class="active">Носители</button>
-  <button data-tab="gallery">Галерея</button>
-  <button data-tab="jobs">Задания <span id="jobs-badge"></span></button>
-  <span class="spacer"></span>
-  <span id="status-line"></span>
-  <button id="logout" hidden>Выйти</button>
-</nav>
-<section id="tab-volumes">
-  <div class="panel">
-    <h3>Зарегистрировать носитель / каталог</h3>
-    <input id="vol-path" placeholder="E:\ или E:\Images\References" size="50">
-    <label><input type="checkbox" id="vol-marker"> записать маркер в корень диска
-      (рекомендуется для сменных)</label>
-    <button id="vol-register">Зарегистрировать</button>
-  </div>
-  <div id="volumes-list"></div>
-</section>
-<section id="tab-gallery" hidden>
-  <div class="panel semantic-search">
-    <label for="semantic-q"><b>Семантический поиск</b></label>
-    <input id="semantic-q" type="search" placeholder="Например: недостроенное многоэтажное здание" size="42">
-    <select id="semantic-limit" aria-label="Количество результатов">
-      <option value="10">10 результатов</option>
-      <option value="20">20 результатов</option>
-      <option value="50">50 результатов</option>
-    </select>
-    <button id="semantic-search">Найти</button>
-    <label for="image-query-file">Поиск по изображению</label>
-    <input id="image-query-file" type="file" accept="image/*">
-    <button id="image-query-search" type="button">Найти похожие</button>
-    <button id="semantic-clear" type="button">Очистить</button>
-    <span class="search-separator"></span>
-    <label for="ocr-q"><b>Поиск по OCR</b></label>
-    <input id="ocr-q" type="search" placeholder="Текст на изображении…" size="28">
-    <button id="ocr-search">Искать текст</button>
-    <button id="search-export" type="button" disabled>Export JSON</button>
-    <span id="semantic-status" class="muted" aria-live="polite"></span>
-  </div>
-  <div id="semantic-results" hidden aria-live="polite"></div>
-  <div class="panel controls">
-    <select id="f-volume"><option value="">выберите носитель</option></select>
-    <div class="mode-switch" aria-label="Режим просмотра">
-      <button id="f-view-all" class="active" type="button">Все изображения</button>
-      <button id="f-view-folders" type="button">По папкам</button>
+
+  <div class="searchbox" id="v2searchbox">
+    <div class="modes" id="searchModes" role="group" aria-label="Режим поиска">
+      <button data-mode="text" class="on" type="button" title="Поиск по имени файла и тексту на изображениях (OCR)">Текст</button>
+      <button data-mode="semantic" type="button" title="Поиск по смыслу описания через эмбеддинги">Похожие по описанию</button>
+      <button data-mode="sample" type="button" title="Поиск визуально похожих на образец">По образцу</button>
     </div>
-    <div id="folder-controls" hidden>
-      <select id="f-root" disabled><option value="">сначала выберите носитель</option></select>
-      <button id="f-up" type="button" title="На уровень выше" disabled>↑</button>
-      <div id="f-breadcrumb" class="breadcrumb" aria-label="Путь к текущей папке"></div>
-      <select id="f-folder" disabled><option value="">сначала выберите носитель</option></select>
-      <span id="f-folder-help" class="muted">Выберите папку каталога и переходите по вложенным папкам.</span>
+    <div class="srow">
+      <input id="qInput" type="search" placeholder="Опишите, что искать" autocomplete="off" aria-label="Поисковый запрос">
+      <button class="btn sm ghost" id="qClear" type="button" title="Очистить запрос (результаты сохранятся до следующего поиска)">✕</button>
+      <select id="semantic-limit" aria-label="Количество результатов" title="Количество результатов">
+        <option value="10">10</option>
+        <option value="20">20</option>
+        <option value="50">50</option>
+      </select>
+      <button class="btn sm" id="image-query-btn" type="button" title="Найти похожие по файла изображения (визуальный поиск)">Файл…</button>
+      <input id="image-query-file" type="file" accept="image/*" hidden>
+      <button class="btn sm pri" id="qGo" type="button" title="Выполнить поиск (Enter)">Найти</button>
     </div>
-    <select id="f-status">
-      <option value="">все статусы</option>
-      <option value="ok">ok</option><option value="corrupt">corrupt</option>
-      <option value="missing">missing</option>
-    </select>
-    <input id="f-q" placeholder="имя файла…">
-    <select id="f-order">
-      <option value="name">по имени</option><option value="mtime">по дате изменения</option>
-      <option value="size">по размеру</option><option value="created">по дате EXIF / файла</option>
-    </select>
-    <button id="f-apply">Применить</button>
+    <div class="shint" id="qHint" aria-live="polite"></div>
   </div>
-  <div id="bulk-actions" class="panel bulk-actions">
-    <span id="bulk-selection-count" class="muted" aria-live="polite">0 выбрано</span>
-    <button id="bulk-select-page" type="button">Выбрать страницу</button>
-    <button id="bulk-clear" type="button" disabled>Снять выбор</button>
-    <span class="search-separator"></span>
-    <button id="bulk-ocr" type="button" disabled>OCR выбранных</button>
-    <button id="bulk-embeddings" type="button" disabled>Embeddings выбранных</button>
-    <span class="muted">До 500 изображений за одно задание</span>
+
+  <div class="caps" id="capChips"></div>
+
+  <div class="topright">
+    <div class="smp">
+      <div class="smpchip hidden" id="smpChip">
+        <img id="smpThumb" alt=""><span class="meta"><span class="t" id="smpName"></span><span class="src" id="smpSrc"></span></span>
+        <span class="x" id="smpClear" role="button" tabindex="0" title="Убрать образец">✕</span>
+      </div>
+      <label class="wsm hidden" id="withSampleWrap" title="Комбинировать поиск по тексту/описанию с образцом (слияние результатов RRF)">
+        <input type="checkbox" id="withSample"> с образцом
+      </label>
+      <button class="smpbtn" id="smpBtn" type="button" title="Назначить образец: кнопка включает выбор — кликните по изображению в галерее или результатах">Образец</button>
+    </div>
+    <button class="btn icon" id="btnCmd" type="button" title="Команды (Ctrl+K)">⌘K</button>
+    <button class="ptoggle" id="inspToggle" type="button" title="Показать панель выбранного изображения" aria-label="Показать или скрыть правую панель">◨</button>
+    <button class="btn ghost sm" id="btnAbout" type="button" title="О программе">О программе</button>
+    <button class="btn ghost sm" id="logout" type="button" hidden>Выйти</button>
   </div>
-  <div id="grid"></div>
-  <div class="pager">
-    <button id="pg-prev">←</button><span id="pg-info"></span><button id="pg-next">→</button>
-  </div>
-</section>
-<section id="tab-jobs" hidden>
-  <div class="panel">
-    <button id="jobs-pause">Пауза очереди</button>
-    <button id="jobs-resume">Продолжить</button>
-    <select id="jobs-filter" aria-label="Фильтр заданий"><option value="all">Все задания</option><option value="active">Активные</option><option value="done">Завершённые</option><option value="failed">С ошибками</option></select>
-    <span id="queue-state"></span>
-  </div>
-  <table id="jobs-table">
-    <thead><tr><th>Задание</th><th>Состояние</th><th>Прогресс</th><th>Сообщение / ошибка</th>
-    <th>Создано</th><th></th></tr></thead>
-    <tbody></tbody>
-  </table>
-</section>
-<div id="viewer" hidden>
-  <div id="viewer-img-wrap"><img id="viewer-img" alt=""><div id="viewer-loading" class="viewer-message">Загрузка оригинала…</div><div id="viewer-error" class="viewer-message err" hidden></div></div>
-  <aside id="viewer-info">
-    <div class="viewer-toolbar"><span id="viewer-counter" class="muted">— / —</span><button id="viewer-similar" type="button">Найти похожие</button><button id="viewer-open-folder" type="button">Открыть папку</button><button id="viewer-close">Закрыть (Esc)</button></div>
-    <div id="viewer-meta"></div>
+</header>
+
+<div class="main">
+
+  <!-- ================= НАВИГАТОР ================= -->
+  <aside class="nav" id="nav">
+    <div class="navhead">
+      <span>Навигатор</span>
+    </div>
+    <div class="navbody">
+      <div class="seclabel">
+        <span>Носители и папки</span>
+        <button class="act" id="navAddDisk" type="button" title="Зарегистрировать новый носитель или каталог">Добавить диск…</button>
+      </div>
+      <div id="navTree"></div>
+
+      <div class="seclabel" style="margin-top:10px">
+        <span>Подключение папок</span>
+        <button class="act" id="navWizard" type="button" title="Мастер подключения папок">Открыть</button>
+      </div>
+      <div id="navSteps"></div>
+
+      <div class="seclabel" style="margin-top:10px"><span>Библиотеки</span></div>
+      <div id="navLibs"></div>
+    </div>
   </aside>
-  <button id="viewer-prev" class="vnav">‹</button>
-  <button id="viewer-next" class="vnav">›</button>
+
+  <!-- ================= ЦЕНТР ================= -->
+  <main class="center" id="center">
+    <div class="ctxbar">
+      <div class="crumb" id="crumb"></div>
+      <div class="ctxtools">
+        <div class="seg" id="modeSeg" title="Что показывать в рабочей области">
+          <button data-m="images" class="on" type="button">Изображения</button>
+          <button data-m="folders" type="button">Только папки</button>
+        </div>
+        <select class="mini" id="fStatus" title="Показывать только изображения с таким состоянием" aria-label="Состояние">
+          <option value="">Все состояния</option>
+          <option value="ok">Обычные</option>
+          <option value="corrupt">Повреждённые</option>
+          <option value="missing">Не найденные</option>
+        </select>
+        <select class="mini" id="fSort" title="По какому признаку упорядочить" aria-label="Сортировка">
+          <option value="name">По имени</option>
+          <option value="mtime">По дате изменения</option>
+          <option value="size">По размеру</option>
+          <option value="created">По дате съёмки (EXIF)</option>
+          <option value="scanned">По дате добавления в каталог</option>
+        </select>
+        <button class="btn sm" id="fDir" type="button" title="Направление упорядочивания">↓</button>
+      </div>
+    </div>
+
+    <!-- Статусная строка поиска: условия, маркер «изменено», экспорт, выход к галерее -->
+    <div class="callout search-banner" id="searchBar" hidden>
+      <b id="searchLabel">Результаты поиска</b>
+      <span class="stale-tag" id="staleTag" hidden title="Условия поиска изменены после выполнения; результаты correspondируют прежнему запуску">● условия изменены</span>
+      <span class="hint" id="semantic-status" aria-live="polite"></span>
+      <span class="sp"></span>
+      <button class="btn sm ghost" id="search-export" type="button" disabled title="Скачать результаты последнего поиска (JSON)">Скачать JSON</button>
+      <button class="btn sm ghost" id="search-close" type="button" title="Вернуться к галерее (результаты сохраняются до следующего поиска)">К галерее</button>
+    </div>
+
+    <!-- Уведомления и результаты -->
+    <section class="nfx" id="nfx">
+      <div class="nfxhead" id="nfxHead">
+        <span class="arr">▾</span>
+        <span class="ttl">Уведомления и результаты</span>
+        <span class="tag info" id="nfxCount">0</span>
+        <span class="last" id="nfxLast"></span>
+        <span class="sp"></span>
+        <button class="btn sm ghost" id="nfxClear" type="button" title="Очистить всю историю уведомлений">Очистить историю</button>
+      </div>
+      <div class="nfxbody" id="nfxBody"></div>
+    </section>
+
+    <div class="selbar hidden" id="selBar">
+      <span>Выделено: <span class="n" id="selCount">0</span></span>
+      <span class="hint" id="selElig"></span>
+      <span class="sp"></span>
+      <button class="btn sm" id="selPage" type="button">Выделить страницу</button>
+      <button class="btn sm" id="selClear" type="button">Снять выделение</button>
+      <button class="btn sm pri" id="selOcr" type="button" title="Поставить OCR в очередь для выделенных изображений">Распознать текст</button>
+      <button class="btn sm pri" id="selVec" type="button" title="Поставить эмбеддинги в очередь для выделенных изображений">Подготовить поиск по сходству</button>
+    </div>
+
+    <div class="gwrap" id="gwrap">
+      <div class="grid" id="grid"></div>
+      <div class="folders hidden" id="folders"></div>
+    </div>
+
+    <div class="pager">
+      <button class="btn sm" id="pgPrev" type="button">← Назад</button>
+      <span id="pgInfo">—</span>
+      <button class="btn sm" id="pgNext" type="button">Вперёд →</button>
+      <span class="sp"></span>
+      <span class="hint" id="pgSize">60 изображений на странице</span>
+      <button class="btn sm ghost" id="pgExport" type="button" disabled title="Скачать результаты последнего поиска (JSON)">Скачать результаты (JSON)</button>
+    </div>
+
+    <!-- Фоновые задания -->
+    <section class="act" id="act">
+      <div class="acthead" id="actHead">
+        <span class="lbl">Фоновые задания</span>
+        <span class="cnt" id="actCount">—</span>
+        <span class="q" id="queueState"></span>
+        <span class="ar">▾</span>
+      </div>
+      <div class="actbody">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+          <button class="btn sm" id="qToggle" type="button">Приостановить очередь</button>
+          <select class="mini" id="jobsFilter" aria-label="Фильтр заданий" title="Показывать задания">
+            <option value="">Все задания</option>
+            <option value="active">Активные</option>
+            <option value="done">Завершённые</option>
+            <option value="failed">Ошибки</option>
+          </select>
+          <span class="hint">Пауза действует сразу на все задания — это не пауза отдельного задания.</span>
+          <span class="sp" style="flex:1"></span>
+          <button class="btn sm ghost" id="actClear" type="button">Скрыть завершённые</button>
+        </div>
+        <div id="taskList"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ================= ПРАВАЯ ПАНЕЛЬ ================= -->
+  <aside class="insp hidden" id="insp"></aside>
 </div>
-<dialog id="library-dialog" aria-labelledby="library-dialog-title">
-  <form id="library-form">
-    <h3 id="library-dialog-title">Создать библиотеку</h3>
-    <label for="library-name">Название</label>
-    <input id="library-name" required maxlength="80" autocomplete="off" placeholder="Например, Архив">
-    <label for="library-data-dir">Папка базы данных</label>
-    <input id="library-data-dir" required autocomplete="off" placeholder="Например, E:\ImageVault\Archive">
-    <p class="muted">Будет создана новая пустая библиотека. Существующие папки с данными не перезаписываются.</p>
-    <div class="dialog-actions">
-      <button id="library-cancel" type="button">Отмена</button>
-      <button id="library-confirm" type="submit">Создать и переключиться</button>
+
+<!-- ================= ПРОСМОТРЕЩИК ================= -->
+<div class="viewer" id="viewer">
+  <div class="vtop">
+    <span id="vCounter">— / —</span>
+    <span class="sp"></span>
+    <button class="btn sm ghost" id="vSample" type="button" title="Назначить это изображение образцом поиска">Назначить образцом</button>
+    <button class="btn sm ghost" id="vSimilar" type="button" title="Найти изображения, похожие на это">Найти похожие</button>
+    <button class="btn sm ghost" id="vFolder" type="button" title="Открыть папку этого изображения в каталоге">Открыть папку в каталоге</button>
+    <button class="btn sm" id="vClose" type="button">Закрыть (Esc)</button>
+  </div>
+  <div class="vbody" id="vBody">
+    <button class="vnav l" id="vPrev" type="button" title="Предыдущее (←)">‹</button>
+    <img id="vImg" alt="">
+    <div class="vnote hidden" id="vNote"></div>
+    <button class="vnav r" id="vNext" type="button" title="Следующее (→)">›</button>
+  </div>
+  <div class="vmeta" id="vMeta"></div>
+</div>
+
+<!-- ================= ДИАЛОГИ ================= -->
+<div class="ov" id="ovWizard"><div class="dlg">
+  <div class="dhead"><h3>Подключение папок к библиотеке</h3><button class="x" data-close type="button">✕</button></div>
+  <div class="steps" id="wizSteps"></div>
+  <div class="dbody" id="wizBody"></div>
+  <div class="dfoot"><button class="btn ghost" data-close type="button">Закрыть</button><button class="btn pri" id="wizNext" type="button">Далее</button></div>
+</div></div>
+
+<div class="ov" id="ovCreate"><div class="dlg sm">
+  <div class="dhead"><h3>Новая библиотека</h3><button class="x" data-close type="button">✕</button></div>
+  <div class="dbody">
+    <div class="field"><label for="newLibName">Название</label><input type="text" id="newLibName" placeholder="Например: Архив 2026" autocomplete="off"></div>
+    <div class="field"><label for="newLibDir">Где хранить каталог (служебная папка ImageVault)</label><input type="text" id="newLibDir" placeholder="D:\ImageVaultData\arhiv-2026" autocomplete="off"><div class="hint">Оригинальные фотографии остаются там, где лежат. В этой папке будет только база миниатюр и индексов.</div></div>
+    <div class="err" id="library-error"></div>
+  </div>
+  <div class="dfoot"><button class="btn ghost" data-close type="button">Отмена</button><button class="btn pri" id="createLib" type="button">Создать и перейти</button></div>
+</div></div>
+
+<div class="ov" id="ovLibs"><div class="dlg sm">
+  <div class="dhead"><h3>Библиотеки</h3><button class="x" data-close type="button">✕</button></div>
+  <div class="dbody" id="libsBody"></div>
+  <div class="hint" id="library-status" aria-live="polite"></div>
+  <div class="dfoot">
+    <button class="btn ghost" id="libsManage" type="button" title="Для управления несколькими библиотеками запустите менеджер: python -m launcher.manager">Открыть менеджер библиотек</button>
+    <button class="btn ghost" id="libsStop" type="button" disabled title="Остановка службы не реализована в интерфейсе">Остановить службу</button>
+    <button class="btn pri" data-close type="button">Готово</button>
+  </div>
+</div></div>
+
+<div class="ov" id="ovAbout"><div class="dlg">
+  <div class="dhead"><h3>О программе</h3><button class="x" data-close type="button">✕</button></div>
+  <div class="dbody" id="aboutBody"></div>
+  <div class="dfoot"><button class="btn pri" data-close type="button">Закрыть</button></div>
+</div></div>
+
+<div class="ov" id="ovConfirm"><div class="dlg sm">
+  <div class="dhead"><h3 id="cfTitle">Подтверждение</h3></div>
+  <div class="dbody">
+    <div id="cfBody"></div>
+    <div class="field" id="cfInputWrap" hidden>
+      <label for="cfInput" id="cfInputLabel"></label>
+      <input type="text" id="cfInput" autocomplete="off">
     </div>
-    <div id="library-error" class="err" role="alert"></div>
-  </form>
-</dialog>
-<dialog id="action-dialog" aria-labelledby="action-dialog-title">
-  <form id="action-dialog-form">
-    <h3 id="action-dialog-title">Подтверждение</h3>
-    <p id="action-dialog-message"></p>
-    <label id="action-dialog-input-label" for="action-dialog-input" hidden></label>
-    <input id="action-dialog-input" type="text" autocomplete="off" hidden>
-    <div class="dialog-actions">
-      <button id="action-dialog-cancel" type="button">Отмена</button>
-      <button id="action-dialog-confirm" type="submit">Продолжить</button>
-    </div>
-  </form>
-</dialog>
+  </div>
+  <div class="dfoot"><button class="btn ghost" data-close type="button">Отмена</button><button class="btn pri" id="cfOk" type="button">Продолжить</button></div>
+</div></div>
+
+<div class="cmd" id="cmd">
+  <input id="cmdInput" placeholder="Что нужно сделать?" autocomplete="off">
+  <div class="cmdlist" id="cmdList"></div>
+</div>
+
+<div id="toasts"></div>
+
+<!-- Скрытая строка статуса: остаётся для совместимости и отладки -->
+<span id="status-line" hidden></span>
+
+<!-- ================= ВХОД ================= -->
 <div id="login" hidden>
   <form id="login-form" class="login-box">
     <h3>ImageVault — вход</h3>
@@ -154,6 +276,7 @@
     <div id="login-error" class="err"></div>
   </form>
 </div>
-<script src="/static/app.js"></script>
+
+<script src="/static/app.js?v=3"></script>
 </body>
 </html>

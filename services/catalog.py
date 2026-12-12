@@ -4,6 +4,7 @@ from pathlib import Path
 
 from PIL import Image
 from core import image_loader, scanner, volume_manager as vm, fingerprints, duplicate_finder, duplicate_confirmation, ocr, embeddings
+from core import global_sample
 from core.errors import ServiceError
 from core.paths import safe_join, path_key
 from database import repository as repo
@@ -29,6 +30,10 @@ _GALLERY_VIEW_MODES = ("all", "folders")
 _GALLERY_DIRECTIONS = ("asc", "desc")
 _GALLERY_STATUSES = ("", "ok", "corrupt", "missing")  # scan_status values plus "no filter"
 _GALLERY_MAX_Q = 200
+_GALLERY_MAX_SEARCH_Q = 200
+_GALLERY_MAX_SAMPLE_NAME = 200
+# Режимы поиска «модель C»: три взаимоисключающих режима в одном поле.
+_GALLERY_SEARCH_MODES = ("text", "semantic", "sample")
 # Вкладки интерфейса, которые можно сохранить как активную для библиотеки.
 _GALLERY_TABS = ("volumes", "gallery", "jobs")
 
@@ -36,7 +41,13 @@ def _gallery_default_state():
     return {"version": _GALLERY_STATE_VERSION, "volume_id": None, "root_id": None,
             "prefix": "", "view_mode": "all", "order": "name", "direction": "asc",
             "status": "", "q": "", "active_tab": "volumes", "anchor_image_id": None,
-            "anchor_offset_px": 0, "updated_at": None}
+            "anchor_offset_px": 0, "updated_at": None,
+            # Состояние поиска «модель C»: режим, текст запроса, участие
+            # образца и сам образец {image_id, name}. Хранится на библиотеку
+            # вместе с остальным состоянием галереи; сам факт запуска поиска
+            # не хранится — результаты всегда пересобираются явным запуском.
+            "search_mode": "text", "search_q": "", "search_with_sample": False,
+            "sample": None}
 
 def _gallery_choice(value, allowed, name):
     if not isinstance(value, str) or value not in allowed:
@@ -109,6 +120,37 @@ def _validate_gallery_state(conn, payload, base):
             raise ServiceError("bad_request",
                                "anchor_offset_px must be a finite number")
         state["anchor_offset_px"] = offset
+    if "search_mode" in payload:
+        state["search_mode"] = _gallery_choice(payload["search_mode"],
+                                               _GALLERY_SEARCH_MODES, "search_mode")
+    if "search_q" in payload:
+        sq = payload["search_q"]
+        if not isinstance(sq, str) or len(sq) > _GALLERY_MAX_SEARCH_Q:
+            raise ServiceError("bad_request", "search_q must be a string of at most "
+                               f"{_GALLERY_MAX_SEARCH_Q} characters")
+        state["search_q"] = sq
+    if "search_with_sample" in payload:
+        with_sample = payload["search_with_sample"]
+        if not isinstance(with_sample, bool):
+            raise ServiceError("bad_request", "search_with_sample must be a boolean")
+        state["search_with_sample"] = with_sample
+    if "sample" in payload:
+        sample = payload["sample"]
+        if sample is not None:
+            # image_id может быть null: глобальный образец хранится вне
+            # библиотеки и может не иметь локального идентификатора.
+            image_id = sample.get("image_id") if isinstance(sample, dict) else None
+            if not isinstance(sample, dict) \
+                    or (image_id is not None and (not isinstance(image_id, str) or not image_id)) \
+                    or not isinstance(sample.get("name"), str) \
+                    or not sample.get("name") \
+                    or len(sample["name"]) > _GALLERY_MAX_SAMPLE_NAME:
+                raise ServiceError("bad_request", "sample must be null or an object "
+                                   "with an optional image_id and a non-empty name of at most "
+                                   f"{_GALLERY_MAX_SAMPLE_NAME} characters")
+            # Сохраняем только известные поля, отбрасывая лишнее.
+            sample = {"image_id": image_id, "name": sample["name"]}
+        state["sample"] = sample
 
     vid, rid = state["volume_id"], state["root_id"]
     if vid is not None and repo.get_volume(conn, vid) is None:
@@ -1292,6 +1334,32 @@ class CatalogService:
             raise ServiceError("bad_request", f"Unsupported or invalid image: {exc}") from exc
         result = self._search_embedding_vector(vector, limit=limit)
         result["query_source"] = "upload"
+        return result
+
+    # --- Глобальный образец (общий для всех библиотек) ---
+
+    def global_sample_status(self):
+        """Метаданные глобального образца или None."""
+        return global_sample.load_meta()
+
+    def search_sample_similar(self, limit: int = 24):
+        """Похожие в ЭТОЙ библиотеке на глобальный образец.
+
+        Образец хранится вне библиотек (общий конфиг-каталог), поэтому его
+        можно применить в любой библиотеке: байты читаются из общего
+        хранилища и эмбеддинг строится в модели текущей конфигурации.
+        """
+        # Пара читается из одной версии хранилища, чтобы мета и байты
+        # не могли смешаться при одновременном новом назначении образца.
+        meta, data = global_sample.load_pair()
+        if meta is None:
+            raise ServiceError("conflict", "No global sample is set; assign one first.")
+        if not data:
+            raise ServiceError("conflict",
+                               "Global sample file is missing; reassign the sample.")
+        result = self.search_similar_image_bytes(data, limit=limit)
+        result["query_source"] = "global_sample"
+        result["sample_name"] = meta.get("name")
         return result
 
     def embedding_status(self):

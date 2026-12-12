@@ -16,7 +16,7 @@ from core.process_lock import DatabaseProcessLock
 from database.db import Database
 from services.catalog import CatalogService
 from services.scan_pipeline import run_scan_with_auto_embeddings
-from api import routes_auth, routes_volumes, routes_images, routes_jobs, routes_duplicates, routes_ocr, routes_embeddings, routes_system, routes_gallery
+from api import routes_auth, routes_volumes, routes_images, routes_jobs, routes_duplicates, routes_ocr, routes_embeddings, routes_system, routes_gallery, routes_sample
 
 log = logging.getLogger("imagevault.app")
 # Keep ownership locks alive if a worker cannot stop cleanly; OS releases them at process exit.
@@ -100,7 +100,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return await call_next(request)
 
     for r in (routes_auth.router, routes_volumes.router,
-              routes_images.router, routes_jobs.router, routes_duplicates.router, routes_ocr.router, routes_embeddings.router, routes_system.router, routes_gallery.router):
+              routes_images.router, routes_jobs.router, routes_duplicates.router, routes_ocr.router, routes_embeddings.router, routes_system.router, routes_gallery.router, routes_sample.router):
         app.include_router(r)
 
     @app.get("/")

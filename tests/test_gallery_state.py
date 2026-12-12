@@ -16,6 +16,8 @@ GALLERY_DEFAULTS = {
     "view_mode": "all", "order": "name", "direction": "asc",
     "status": "", "q": "", "active_tab": "volumes", "anchor_image_id": None,
     "anchor_offset_px": 0, "updated_at": None,
+    "search_mode": "text", "search_q": "", "search_with_sample": False,
+    "sample": None,
 }
 
 
@@ -217,6 +219,115 @@ def test_gallery_state_accepts_boundary_q(client):
 def test_gallery_state_rejects_non_object_body(client):
     r = client.put("/api/gallery/state", json=[1, 2])
     assert r.status_code == 422
+
+
+# ----- search model C criteria: mode, query, sample participation, sample -----
+
+@pytest.mark.parametrize("mode", ["text", "semantic", "sample"])
+def test_gallery_state_accepts_search_modes(client, mode):
+    r = client.put("/api/gallery/state", json={"search_mode": mode})
+    assert r.status_code == 200, r.text
+    assert client.get("/api/gallery/state").json()["search_mode"] == mode
+
+
+def test_gallery_state_search_q_roundtrip_and_boundary(client):
+    r = client.put("/api/gallery/state", json={"search_q": "x" * 200})
+    assert r.status_code == 200, r.text
+    assert client.get("/api/gallery/state").json()["search_q"] == "x" * 200
+
+
+def test_gallery_state_sample_roundtrip_strips_extra_keys(client):
+    r = client.put("/api/gallery/state", json={
+        "sample": {"image_id": "img-1", "name": "cat.png", "extra": "gone"},
+        "search_with_sample": True, "search_mode": "semantic", "search_q": "cat",
+    })
+    assert r.status_code == 200, r.text
+    saved = client.get("/api/gallery/state").json()
+    assert saved["sample"] == {"image_id": "img-1", "name": "cat.png"}
+    assert saved["search_with_sample"] is True
+    assert saved["search_mode"] == "semantic"
+    assert saved["search_q"] == "cat"
+    # Sample removal: null clears it while the rest of the criteria stays.
+    r = client.put("/api/gallery/state", json={"sample": None})
+    assert r.status_code == 200, r.text
+    saved = client.get("/api/gallery/state").json()
+    assert saved["sample"] is None
+    assert saved["search_mode"] == "semantic" and saved["search_q"] == "cat"
+
+
+def test_gallery_state_global_sample_without_image_id(client):
+    # Глобальный образец хранится вне библиотеки и может не иметь локального
+    # идентификатора: image_id допустимо null, имя обязательно.
+    r = client.put("/api/gallery/state", json={
+        "search_mode": "sample", "search_with_sample": True,
+        "sample": {"image_id": None, "name": "global.png"},
+    })
+    assert r.status_code == 200, r.text
+    saved = client.get("/api/gallery/state").json()
+    assert saved["sample"] == {"image_id": None, "name": "global.png"}
+    # Пустая строка — по-прежнему ошибка: это не «нет идентификатора».
+    r = client.put("/api/gallery/state", json={"sample": {"image_id": "", "name": "x"}})
+    assert r.status_code == 400, r.text
+    # Образец без имени не принимается ни при каком image_id.
+    r = client.put("/api/gallery/state", json={"sample": {"image_id": None}})
+    assert r.status_code == 400, r.text
+
+
+def test_gallery_state_search_criteria_partial_update_keeps_rest(client):
+    r = client.put("/api/gallery/state", json={
+        "search_mode": "sample", "search_q": "keep me", "search_with_sample": True,
+        "sample": {"image_id": "img-9", "name": "nine.png"},
+    })
+    assert r.status_code == 200, r.text
+    r = client.put("/api/gallery/state", json={"search_q": "changed"})
+    assert r.status_code == 200, r.text
+    saved = r.json()
+    assert saved["search_q"] == "changed"
+    assert saved["search_mode"] == "sample"
+    assert saved["search_with_sample"] is True
+    assert saved["sample"] == {"image_id": "img-9", "name": "nine.png"}
+
+
+@pytest.mark.parametrize("field,value", [
+    ("search_mode", "bogus"),
+    ("search_mode", 7),
+    ("search_mode", None),
+    ("search_q", "x" * 201),
+    ("search_q", 5),
+    ("search_q", True),
+    ("search_with_sample", "yes"),
+    ("search_with_sample", 1),
+    ("sample", 5),
+    ("sample", "cat.png"),
+    ("sample", {}),
+    ("sample", {"image_id": "", "name": "x"}),
+    ("sample", {"image_id": 7, "name": "x"}),
+    ("sample", {"image_id": "a", "name": 5}),
+    ("sample", {"image_id": "a"}),
+    ("sample", {"image_id": "a", "name": "n" * 201}),
+])
+def test_gallery_state_rejects_bad_search_field(client, field, value):
+    r = client.put("/api/gallery/state", json={field: value})
+    assert r.status_code == 400, r.text
+    body = r.json()
+    assert body["error"] == "bad_request"
+    assert body["message"]
+
+
+def test_gallery_state_search_criteria_is_per_library(tmp_path):
+    cfg_a = make_cfg(tmp_path / "data-a")
+    cfg_b = make_cfg(tmp_path / "data-b")
+    with TestClient(create_app(cfg_a)) as ca, TestClient(create_app(cfg_b)) as cb:
+        r = ca.put("/api/gallery/state", json={
+            "search_mode": "semantic", "search_q": "кот",
+            "sample": {"image_id": "img-a", "name": "a.png"}})
+        assert r.status_code == 200, r.text
+        a = ca.get("/api/gallery/state").json()
+        b = cb.get("/api/gallery/state").json()
+        assert a["search_mode"] == "semantic" and a["search_q"] == "кот"
+        assert a["sample"] == {"image_id": "img-a", "name": "a.png"}
+        assert b["search_mode"] == "text" and b["search_q"] == ""
+        assert b["sample"] is None and b["search_with_sample"] is False
 
 
 def test_gallery_state_unknown_volume_and_root(client, sample):
