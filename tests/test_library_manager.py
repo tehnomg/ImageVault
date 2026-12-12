@@ -119,6 +119,19 @@ def test_manager_launches_and_stops_a_real_worker(tmp_path):
 
 
 
+def test_starting_a_detached_library_reattaches_it(tmp_path):
+    registry, library, data_dir = _library(tmp_path, "Detached")
+    registry.detach(library["id"])
+
+    manager = WorkerManager(registry, startup_timeout=30, stop_timeout=10)
+    started = manager.start(library["id"])
+    assert started["running"] is True
+    # Инвариант: работающий worker означает подключённое состояние.
+    assert registry.get(library["id"])["state"] == "connected"
+    manager.stop()
+    assert manager.status()["running"] is False
+
+
 def test_manager_reconciles_exited_worker_before_start(tmp_path, monkeypatch):
     registry, library, _ = _library(tmp_path)
     manager = WorkerManager(registry)

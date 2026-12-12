@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import uuid
@@ -9,8 +10,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-REGISTRY_VERSION = 1
+REGISTRY_VERSION = 2
+_VALID_STATES = ("connected", "detached")
 _THREAD_LOCK = threading.RLock()
+_LOG = logging.getLogger(__name__)
 
 
 def default_registry_dir() -> Path:
@@ -83,8 +86,27 @@ class LibraryRegistry:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise RuntimeError(f"cannot read ImageVault library registry {self.path}: {exc}") from exc
-        if not isinstance(data, dict) or data.get("version") != REGISTRY_VERSION:
-            raise RuntimeError(f"unsupported or invalid ImageVault registry: {self.path}")
+        if not isinstance(data, dict):
+            raise RuntimeError(f"invalid ImageVault library registry {self.path}")
+        version = data.get("version")
+        if type(version) is int and version == 1:
+            # Backward compatibility is not required: v1 is a test-era
+            # leftover. The old registry is treated as empty — its entries
+            # are never imported — and the first write replaces it with a
+            # proper v2 file.
+            _LOG.warning(
+                "ImageVault library registry %s has version 1; treating it as empty",
+                self.path,
+            )
+            return self._empty()
+        if type(version) is not int or version != REGISTRY_VERSION:
+            # Any other version (a future format, a non-integer like
+            # true or 1.0, or no version at all) is refused without
+            # touching the file: an older application must never silently
+            # overwrite a registry of a newer format on its first write.
+            raise RuntimeError(
+                f"unsupported ImageVault registry version {version!r}: {self.path}"
+            )
         libraries = data.get("libraries")
         if not isinstance(libraries, list):
             raise RuntimeError(f"invalid libraries list in ImageVault registry: {self.path}")
@@ -95,6 +117,14 @@ class LibraryRegistry:
             required = ("id", "name", "data_dir", "created_at")
             if any(not isinstance(item.get(key), str) or not item[key].strip() for key in required):
                 raise RuntimeError(f"incomplete library entry in ImageVault registry: {self.path}")
+            # v2 is the only working format: every entry must carry a
+            # valid state explicitly.
+            if "state" not in item:
+                raise RuntimeError(
+                    f"missing library state in ImageVault registry: {self.path}"
+                )
+            if item["state"] not in _VALID_STATES:
+                raise RuntimeError(f"invalid library state in ImageVault registry: {self.path}")
             key = _canonical(Path(item["data_dir"]))
             if item["id"] in seen_ids or key in seen_paths:
                 raise RuntimeError(f"duplicate library id or data directory in ImageVault registry: {self.path}")
@@ -107,6 +137,10 @@ class LibraryRegistry:
 
     def _write_unlocked(self, data: dict) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
+        # Every write produces the sole working format, v2.
+        data["version"] = REGISTRY_VERSION
+        for item in data.get("libraries", []):
+            item.setdefault("state", "connected")
         temporary = self.directory / f".registry-{os.getpid()}-{uuid.uuid4().hex}.tmp"
         try:
             with temporary.open("w", encoding="utf-8", newline="\n") as handle:
@@ -149,6 +183,7 @@ class LibraryRegistry:
                 "data_dir": str(path.resolve()),
                 "created_at": _utcnow(),
                 "last_used": None,
+                "state": "connected",
             }
             data["libraries"].append(item)
             self._write_unlocked(data)
@@ -182,6 +217,7 @@ class LibraryRegistry:
                     "data_dir": str(path.resolve()),
                     "created_at": _utcnow(),
                     "last_used": None,
+                    "state": "connected",
                 }
                 data["libraries"].append(item)
                 self._write_unlocked(data)
@@ -214,12 +250,30 @@ class LibraryRegistry:
             return dict(item) if item else None
 
     def detach(self, library_id: str) -> dict:
-        """Remove a library from the registry without touching its files.
+        """Mark a library detached; the registry entry stays.
 
-        The data directory, database, thumbnails and logs stay on disk; the
-        directory and name become available for re-registration. If the
-        detached library was the last-used one, the most recently used
-        remaining library becomes last-used (or None when nothing remains).
+        The data directory, database, thumbnails and logs stay on disk and
+        the entry keeps its id, name and path, so the library can be found
+        again and reattached. If the detached library was the last-used one,
+        the most recently used CONNECTED remaining library becomes last-used
+        (or None when nothing remains); detached entries do not compete.
+        """
+        with _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            item = next((item for item in data["libraries"] if item["id"] == library_id), None)
+            if item is None:
+                raise KeyError(library_id)
+            item["state"] = "detached"
+            if data.get("last_library_id") == library_id:
+                data["last_library_id"] = self._next_last_used(data)
+            self._write_unlocked(data)
+            return dict(item)
+
+    def forget(self, library_id: str) -> dict:
+        """Remove the registry entry without touching its files.
+
+        Unlike detach(), the entry disappears from the list; the library can
+        be found again by a directory search and registered anew.
         """
         with _file_lock(self.lock_path):
             data = self._read_unlocked()
@@ -228,15 +282,85 @@ class LibraryRegistry:
                 raise KeyError(library_id)
             data["libraries"] = [x for x in data["libraries"] if x["id"] != library_id]
             if data.get("last_library_id") == library_id:
-                remaining = [
-                    x for x in data["libraries"]
-                    if x.get("last_used")
-                ]
-                if remaining:
-                    data["last_library_id"] = max(
-                        remaining, key=lambda x: x["last_used"]
-                    )["id"]
-                else:
-                    data["last_library_id"] = None
+                data["last_library_id"] = self._next_last_used(data)
             self._write_unlocked(data)
             return dict(item)
+
+    def set_state(self, library_id: str, state: str) -> dict:
+        """Set the library state; used to reattach a detached library."""
+        if state not in _VALID_STATES:
+            raise ValueError(f"unknown library state: {state}")
+        with _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            item = next((item for item in data["libraries"] if item["id"] == library_id), None)
+            if item is None:
+                raise KeyError(library_id)
+            item["state"] = state
+            self._write_unlocked(data)
+            return dict(item)
+
+    def reattach(self, library_id: str) -> dict:
+        """Return a library to the connected state (idempotent)."""
+        return self.set_state(library_id, "connected")
+
+    def import_library(self, name: str, data_dir: Path) -> dict:
+        """Register an existing library directory, or reattach a detached one.
+
+        A detached entry with the same data directory keeps its id and turns
+        connected; its name is updated when a different name is supplied
+        (case-insensitive collisions with other entries are rejected).
+        An already connected entry with the same directory is an error.
+        """
+        name = name.strip() if isinstance(name, str) else ""
+        if not name:
+            raise ValueError("library name must not be empty")
+        path = Path(data_dir).expanduser()
+        if not path.is_absolute():
+            raise ValueError("library data directory must be an absolute path")
+        canonical = _canonical(path)
+        with _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            existing = next(
+                (item for item in data["libraries"]
+                 if _canonical(Path(item["data_dir"])) == canonical),
+                None,
+            )
+            if existing is not None:
+                if existing["state"] == "connected":
+                    raise ValueError("this data directory is already registered")
+                if any(
+                    other["id"] != existing["id"]
+                    and other["name"].casefold() == name.casefold()
+                    for other in data["libraries"]
+                ):
+                    raise ValueError("a library with this name is already registered")
+                existing["state"] = "connected"
+                existing["name"] = name
+                self._write_unlocked(data)
+                return dict(existing)
+            if any(_canonical(Path(item["data_dir"])) == canonical for item in data["libraries"]):
+                raise ValueError("this data directory is already registered")
+            if any(item["name"].casefold() == name.casefold() for item in data["libraries"]):
+                raise ValueError("a library with this name is already registered")
+            item = {
+                "id": uuid.uuid4().hex,
+                "name": name,
+                "data_dir": str(path.resolve()),
+                "created_at": _utcnow(),
+                "last_used": None,
+                "state": "connected",
+            }
+            data["libraries"].append(item)
+            self._write_unlocked(data)
+            return dict(item)
+
+    @staticmethod
+    def _next_last_used(data: dict) -> str | None:
+        """Most recently used connected library other than the removed one."""
+        remaining = [
+            x for x in data["libraries"]
+            if x.get("state", "connected") == "connected" and x.get("last_used")
+        ]
+        if not remaining:
+            return None
+        return max(remaining, key=lambda x: x["last_used"])["id"]

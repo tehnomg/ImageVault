@@ -19,6 +19,7 @@ button.danger{background:#5a2a2a;border-color:#a05050}
 .opt input{width:auto;margin-top:3px}
 .opt .tt{display:block}.opt .dd{display:block;color:#8a8a94;font-size:12px;word-break:break-all}
 .tag{display:inline-block;margin-left:8px;padding:1px 8px;border-radius:10px;font-size:11px;background:#1d4d2f;color:#7fe0a0}
+.tag.off{background:#3a3a44;color:#b8b8c2}
 #galleryBtn{display:none}
 [hidden]{display:none!important}
 hr{border:0;border-top:1px solid #34343e;margin:22px 0}
@@ -38,7 +39,7 @@ hr{border:0;border-top:1px solid #34343e;margin:22px 0}
 <div class="row">
   <button class="danger" id="detachBtn" type="button">Отключить от ImageVault</button>
 </div>
-<p class="muted">«Отключить» убирает библиотеку из списка ImageVault, но не удаляет фотографии, базу и индексы: папку можно подключить снова без потери данных.</p>
+<p class="muted">«Отключить» помечает библиотеку как отключённую: запись остаётся в списке, фотографии, база и индексы не удаляются. Отключённую библиотеку можно открыть снова — она вернётся в активный список без потери данных.</p>
 <button id="stopBtn" type="button" hidden>Остановить worker активной библиотеки</button>
 <div id="message" role="status" aria-live="polite"></div>
 <hr>
@@ -92,6 +93,7 @@ function render(){
     const info=document.createElement("span");
     const tt=document.createElement("span");tt.className="tt";tt.textContent=item.name;
     if(item.id===active){const tag=document.createElement("span");tag.className="tag";tag.textContent="активна";tt.append(tag)}
+    else if(item.state==="detached"){const tag=document.createElement("span");tag.className="tag off";tag.textContent="отключена";tt.append(tag)}
     const dd=document.createElement("span");dd.className="dd";dd.textContent=item.data_dir||"";
     info.append(tt,dd);label.append(radio,info);box.append(label);
   }
