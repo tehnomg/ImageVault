@@ -130,9 +130,11 @@ def test_v1_registry_is_treated_as_empty_and_not_imported(tmp_path):
 
 
 def test_unknown_registry_version_is_refused_without_touching_the_file(tmp_path):
-    # Реестр будущей версии (v3) и реестр без версии отклоняются при чтении,
-    # исходный файл не изменяется: старая версия приложения не может молча
-    # затереть реестр будущего формата своей первой записью.
+    # Реестр будущей версии (v3), нецелочисленные версии (true, 1.0, 2.0 —
+    # в Python True == 1 и 1.0 == 1, поэтому тип проверяется строго) и
+    # реестр без версии отклоняются при чтении; исходный файл не изменяется:
+    # старая версия приложения не может молча затереть реестр будущего
+    # формата своей первой записью.
     for payload in (
         {
             "version": 3,
@@ -143,6 +145,21 @@ def test_unknown_registry_version_is_refused_without_touching_the_file(tmp_path)
                 "state": "connected",
             }],
             "last_library_id": "aaa1",
+        },
+        {
+            "version": True,
+            "libraries": [],
+            "last_library_id": None,
+        },
+        {
+            "version": 1.0,
+            "libraries": [],
+            "last_library_id": None,
+        },
+        {
+            "version": 2.0,
+            "libraries": [],
+            "last_library_id": None,
         },
         {
             "libraries": [],

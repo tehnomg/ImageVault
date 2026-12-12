@@ -89,7 +89,7 @@ class LibraryRegistry:
         if not isinstance(data, dict):
             raise RuntimeError(f"invalid ImageVault library registry {self.path}")
         version = data.get("version")
-        if version == 1:
+        if type(version) is int and version == 1:
             # Backward compatibility is not required: v1 is a test-era
             # leftover. The old registry is treated as empty — its entries
             # are never imported — and the first write replaces it with a
@@ -99,11 +99,11 @@ class LibraryRegistry:
                 self.path,
             )
             return self._empty()
-        if version != REGISTRY_VERSION:
-            # Any other version (a future format, or no version at all) is
-            # refused without touching the file: an older application must
-            # never silently overwrite a registry of a newer format on its
-            # first write.
+        if type(version) is not int or version != REGISTRY_VERSION:
+            # Any other version (a future format, a non-integer like
+            # true or 1.0, or no version at all) is refused without
+            # touching the file: an older application must never silently
+            # overwrite a registry of a newer format on its first write.
             raise RuntimeError(
                 f"unsupported ImageVault registry version {version!r}: {self.path}"
             )
