@@ -1304,13 +1304,19 @@ const CARD_CLICK_DELAY_MS = 250;
 // Отложенные таймеры одинарного клика по карточкам текущей отрисовки.
 // При обновлении сетки (innerHTML = "") карточки заменяются, но уже
 // запущенный setTimeout продолжает жить: без отмены он открыл бы Inspector
-// с изображением из прежнего набора. loadCardsClickTimers возвращает
+// с изображением из прежнего набора. takeCardClickTimers возвращает
 // накопленные таймеры и очищает список; вызывающий обязан их отменить.
+// dropCardClickTimer удаляет идентификатор сработавшего или отменённого
+// таймера, чтобы реестр не накапливал устаревшие записи.
 let cardClickTimers = [];
 function takeCardClickTimers() {
   const timers = cardClickTimers;
   cardClickTimers = [];
   return timers;
+}
+function dropCardClickTimer(id) {
+  const i = cardClickTimers.indexOf(id);
+  if (i >= 0) cardClickTimers.splice(i, 1);
 }
 
 async function loadImages(token) {
@@ -1417,14 +1423,23 @@ async function loadImages(token) {
     // dblclick, отложенный открываемый инспектора отменяется. Ctrl+клик
     // открывает просмотрщик сразу, без ожидания.
     card.clickTimer = null;
+    // Отмена отложенного таймера карточки: clearTimeout + удаление
+    // идентификатора из реестра cardClickTimers.
+    const clearCardClickTimer = () => {
+      if (!card.clickTimer) return;
+      clearTimeout(card.clickTimer);
+      dropCardClickTimer(card.clickTimer);
+      card.clickTimer = null;
+    };
     card.onclick = event => {
       if (event.ctrlKey || event.metaKey) {
-        if (card.clickTimer) { clearTimeout(card.clickTimer); card.clickTimer = null; }
+        clearCardClickTimer();
         openViewer(G.items[i], i, G.items);
         return;
       }
-      if (card.clickTimer) clearTimeout(card.clickTimer);
+      clearCardClickTimer();
       card.clickTimer = setTimeout(() => {
+        dropCardClickTimer(card.clickTimer);
         card.clickTimer = null;
         setInspector(it);
       }, CARD_CLICK_DELAY_MS);
@@ -1433,7 +1448,7 @@ async function loadImages(token) {
       cardClickTimers.push(card.clickTimer);
     };
     card.ondblclick = event => {
-      if (card.clickTimer) { clearTimeout(card.clickTimer); card.clickTimer = null; }
+      clearCardClickTimer();
       if (event.ctrlKey || event.metaKey) return; // просмотрщик уже открыт Ctrl-кликом
       openViewer(G.items[i], i, G.items);
     };

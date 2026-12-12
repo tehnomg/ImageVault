@@ -1390,6 +1390,51 @@ async function main() {
   await sleep(DELAY + 80); await settle(4);
   assert.strictEqual(run("inspItem && inspItem.id"), "h3",
     "клик по карточке новой галереи открывает инспектор");
+  // Реестр таймеров не накапливает устаревшие записи: сработавший таймер
+  // удалён из cardClickTimers.
+  assert.strictEqual(run("cardClickTimers.length"), 0,
+    "сработавший таймер удалён из реестра cardClickTimers");
+  quietSaving();
+
+  // S13. Реестр cardClickTimers: отменённые таймеры (двойной клик,
+  // Ctrl+клик) удаляются из реестра; актуальный таймер остаётся.
+  st.images = {
+    items: [
+      { id: "k1", filename: "k1.jpg", relative_path: "fotos/k1.jpg",
+        mtime_ns: 1, volume_status: "online", scan_status: "ok" },
+      { id: "k2", filename: "k2.jpg", relative_path: "fotos/k2.jpg",
+        mtime_ns: 1, volume_status: "online", scan_status: "ok" },
+    ],
+    total: 2,
+  };
+  let gridBefore13 = $("#grid").children.length;
+  await run("loadImages()");
+  const cards13 = $("#grid").children.slice(gridBefore13);
+  assert.strictEqual(cards13.length, 2, "карточки отрисованы");
+  gridCards = cards13;
+  // Двойной клик: отложенный таймер отменён и удалён из реестра.
+  fire(cards13[0], "click", { detail: 1 });
+  assert.strictEqual(run("cardClickTimers.length"), 1,
+    "одинарный клик зарегистрировал таймер в реестре");
+  fire(cards13[0], "dblclick", { detail: 2 });
+  assert.strictEqual(run("cardClickTimers.length"), 0,
+    "двойной клик удалил отменённый таймер из реестра");
+  // Ctrl+клик: отложенный таймер тоже удалён из реестра.
+  fire(cards13[1], "click", { detail: 1 });
+  assert.strictEqual(run("cardClickTimers.length"), 1,
+    "одинарный клик зарегистрировал таймер в реестре");
+  fire(cards13[1], "click", { ctrlKey: true, detail: 1 });
+  assert.strictEqual(run("cardClickTimers.length"), 0,
+    "Ctrl+клик удалил отменённый таймер из реестра");
+  // Актуальный таймер остаётся в реестре до срабатывания.
+  fire(cards13[0], "click", { detail: 1 });
+  assert.strictEqual(run("cardClickTimers.length"), 1,
+    "активный таймер присутствует в реестре");
+  await sleep(DELAY + 80); await settle(4);
+  assert.strictEqual(run("cardClickTimers.length"), 0,
+    "после срабатывания реестр пуст");
+  assert.strictEqual(run("inspItem && inspItem.id"), "k1",
+    "инспектор открыт актуальным изображением");
   quietSaving();
 
   console.log("ALL WEB APP CHECKS PASSED");
