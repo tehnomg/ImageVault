@@ -11,11 +11,13 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from config import load_config
+from core.process_lock import lock_owner_pid
 from launcher.registry import LibraryRegistry
 
 log = logging.getLogger("imagevault.manager")
@@ -24,10 +26,146 @@ APP_SCRIPT = PROJECT_ROOT / "app.py"
 START_TIMEOUT_SECONDS = 20.0
 STOP_TIMEOUT_SECONDS = 30.0
 FORCE_STOP_TIMEOUT_SECONDS = 5.0
+MANAGER_SERVICE = "imagevault-manager"
+# Non-zero, distinct exit code: the manager port is held by a foreign process.
+PORT_BUSY_EXIT_CODE = 71
 
 
 class ManagerError(RuntimeError):
     pass
+
+
+class ManagerLock:
+    """Single-instance guard for the library manager.
+
+    An exclusive byte-range lock on ``manager.lock`` in the registry
+    directory. The OS releases the lock when the owning process dies, so a
+    held lock means the owner process is alive. The lock file also stores
+    the owner pid for diagnostics; liveness is decided by probing the port
+    (``probe_manager``), not by the pid or the lock file alone.
+    """
+
+    def __init__(self, directory: Path):
+        self.directory = Path(directory)
+        self.path = self.directory / "manager.lock"
+        self._file = None
+
+    @staticmethod
+    def owner_pid(path: Path) -> int | None:
+        return lock_owner_pid(Path(path))
+
+    def acquire(self) -> bool:
+        """Try to become the single manager; False if another one holds it."""
+        self.directory.mkdir(parents=True, exist_ok=True)
+        handle = self.path.open("a+b")
+        try:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Keep byte zero intact on Windows: it is the byte-range lock.
+            handle.seek(1)
+            handle.truncate()
+            handle.write(f"pid={os.getpid()}\n".encode("ascii"))
+            handle.flush()
+        except OSError:
+            handle.close()
+            return False
+        self._file = handle
+        return True
+
+    def release(self) -> None:
+        handle, self._file = self._file, None
+        if handle is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+
+def probe_manager(host: str, port: int, *, timeout: float = 1.5) -> dict | None:
+    """Return the health payload of a manager listening at host:port.
+
+    Any other HTTP service, or no answer, yields None. This is the proof of
+    a live manager: the lock file alone is not.
+    """
+    request = urllib.request.Request(f"http://{host}:{port}/health")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (OSError, urllib.error.URLError, ValueError):
+        return None
+    if isinstance(data, dict) and data.get("service") == MANAGER_SERVICE:
+        return data
+    return None
+
+
+def fetch_manager_status(host: str, port: int, *, timeout: float = 2.0) -> dict | None:
+    request = urllib.request.Request(f"http://{host}:{port}/status")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (OSError, urllib.error.URLError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def pid_alive(pid: int | None) -> bool:
+    """Liveness check for a pid. A pid or a lock file alone proves nothing."""
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x0400, False, pid)  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            return exit_code.value == 259  # STILL_ACTIVE (advisory on Windows)
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+class _ExclusiveHTTPServer(ThreadingHTTPServer):
+    """HTTP server that fails instead of silently sharing its port.
+
+    Python's default SO_REUSEADDR on Windows lets a second manager bind a
+    port that is already listening, producing two "owners" of 8764. With
+    SO_EXCLUSIVEADDRUSE the second bind fails with OSError, which serve()
+    turns into a clear error message.
+    """
+
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            so_exclusiveaddruse = 15  # winsock SIO constant, not in socket module
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, so_exclusiveaddruse, 1)
+            except OSError:
+                pass
+        super().server_bind()
 
 
 class WorkerManager:
@@ -87,6 +225,41 @@ class WorkerManager:
     def _worker_status(self, port: int) -> dict | None:
         return self._request(port, "/api/system/manager-status")
 
+    @staticmethod
+    def _startup_failure_message(exit_code: int, data_dir: Path, stderr_path: Path) -> str:
+        """Build an actionable message for a worker that died during startup.
+
+        Exit code 0 is NOT proof of success: uvicorn exits 0 even when the
+        lifespan fails. Distinguish a database lock conflict (the owner pid
+        is stored in the lock file) from other failures, and append the tail
+        of the captured worker stderr.
+        """
+        owner = lock_owner_pid(Path(data_dir) / "imagevault.db.lock")
+        if owner is not None and not pid_alive(owner):
+            owner = None  # stale lock file: the owner process is gone
+        tail = ""
+        try:
+            raw = stderr_path.read_bytes()[-2000:]
+            tail = raw.decode("utf-8", errors="replace").strip()
+        except OSError:
+            pass
+        if owner is not None:
+            message = (
+                f"Библиотека уже открыта другим процессом ImageVault (pid {owner}). "
+                f"Остановите его или выберите другую библиотеку. "
+                f"(worker exited with code {exit_code})"
+            )
+        elif exit_code == 0:
+            message = (
+                "Worker завершился при запуске (код 0) без видимой причины; "
+                "см. журнал worker-stderr."
+            )
+        else:
+            message = f"Worker не запустился (код {exit_code}); см. журнал worker-stderr."
+        if tail:
+            message = f"{message} Последнее из stderr: {tail[-600:]}"
+        return message
+
     def start(self, library_id: str) -> dict:
         with self._operation_lock:
             return self._start_unlocked(library_id)
@@ -123,11 +296,17 @@ class WorkerManager:
                 "--host", "127.0.0.1", "--port", str(port),
                 "--data-dir", str(data_dir),
             ]
+            # Capture worker stderr into a per-library log instead of hiding
+            # it in DEVNULL: startup failures (lock conflicts, bad data
+            # directory) are only visible there.
+            stderr_path = data_dir / "logs" / "worker-stderr.log"
+            stderr_path.parent.mkdir(parents=True, exist_ok=True)
+            stderr_handle = stderr_path.open("ab")
             kwargs: dict[str, Any] = {
                 "cwd": str(PROJECT_ROOT),
                 "stdin": subprocess.DEVNULL,
                 "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.DEVNULL,
+                "stderr": stderr_handle,
             }
             if os.name == "nt":
                 kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -135,6 +314,9 @@ class WorkerManager:
                 kwargs["start_new_session"] = True
 
             process = subprocess.Popen(command, **kwargs)
+            # The child keeps its own duplicate of the handle; the parent no
+            # longer needs it open.
+            stderr_handle.close()
             deadline = time.monotonic() + self.startup_timeout
             while time.monotonic() < deadline:
                 exit_code = process.poll()
@@ -144,9 +326,8 @@ class WorkerManager:
                         # Retry on another port; do not misdiagnose this as a DB-lock conflict.
                         last_error = "port was claimed by another process during startup"
                     else:
-                        last_error = (
-                            f"worker exited during startup (code {exit_code}); "
-                            "the library may already be open in another process"
+                        last_error = self._startup_failure_message(
+                            exit_code, data_dir, stderr_path
                         )
                     break
                 status = self._worker_status(port)
@@ -230,6 +411,26 @@ class WorkerManager:
                 self._stop_unlocked()
             return self._start_unlocked(library_id)
 
+    def detach(self, library_id: str) -> dict:
+        """Remove a library from the registry; its files stay untouched."""
+        with self._operation_lock:
+            if (
+                self.process is not None
+                and self.process.poll() is None
+                and self.library
+                and self.library["id"] == library_id
+            ):
+                raise ManagerError(
+                    "Библиотека активна: сначала остановите её worker "
+                    "(кнопка «Остановить worker» или переключение на другую библиотеку)."
+                )
+            try:
+                item = self.registry.detach(library_id)
+            except KeyError:
+                raise ManagerError(f"Unknown library id: {library_id}") from None
+            log.info("Detached library from the registry: %s (id=%s)", item.get("name"), library_id)
+            return {"detached": True, "library": item}
+
     def status(self) -> dict:
         with self._operation_lock:
             return self._status_unlocked()
@@ -302,13 +503,9 @@ class _ManagerHandler(BaseHTTPRequestHandler):
             self._send(403, {"error": "loopback_only"})
             return
         if self.path == "/":
-            status = self.manager.status()
-            if status.get("running") and status.get("url"):
-                self.send_response(303)
-                self.send_header("Location", status["url"])
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                return
+            # The manager has a stable address: its root route always serves
+            # the manager UI, even while a worker is running. The gallery is
+            # reached through /gallery (or the worker's own port).
             page = (PROJECT_ROOT / "web" / "manager.html").read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -316,20 +513,76 @@ class _ManagerHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(page)
+        elif self.path == "/gallery":
+            status = self.manager.status()
+            if status.get("running") and status.get("url"):
+                self.send_response(303)
+                self.send_header("Location", status["url"])
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            page = (
+                "<!doctype html><html lang=\"ru\"><meta charset=\"utf-8\">"
+                "<title>ImageVault — библиотека не открыта</title>"
+                "<body style=\"font:14px 'Segoe UI',sans-serif;background:#121214;color:#d8d8dc;"
+                "display:grid;place-items:center;min-height:100vh;margin:0\">"
+                "<main style=\"text-align:center\"><h2>Библиотека сейчас не открыта</h2>"
+                "<p>Выберите библиотеку в менеджере и откройте её.</p>"
+                "<p><a style=\"color:#4da3ff\" href=\"/\">Вернуться к менеджеру библиотек</a></p>"
+                "</main></body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(page)
         elif self.path == "/health":
-            self._send(200, {"ok": True})
+            self._send(200, {"ok": True, "service": MANAGER_SERVICE, "pid": os.getpid()})
         elif self.path == "/libraries":
             self._send(200, {"libraries": self.manager.registry.list_libraries()})
         elif self.path == "/status":
             self._send(200, self.manager.status())
+        elif self.path == "/pick-folder":
+            self._send(200, self._pick_folder())
         else:
             self._send(404, {"error": "not_found"})
+
+    @staticmethod
+    def _pick_folder() -> dict:
+        """Native Windows folder picker. Falls back to manual path entry."""
+        result: dict = {}
+
+        def run():
+            try:
+                import tkinter as tk
+                from tkinter import filedialog
+                root = tk.Tk()
+                root.withdraw()
+                root.attributes("-topmost", True)
+                try:
+                    path = filedialog.askdirectory(title="Выберите папку библиотеки ImageVault")
+                finally:
+                    root.destroy()
+                result["data_dir"] = path or None
+            except Exception as exc:  # headless or no tkinter: manual entry
+                result["error"] = f"диалог выбора папки недоступен: {exc}"
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(timeout=300.0)
+        if thread.is_alive():
+            return {"data_dir": None, "error": "диалог выбора папки не ответил вовремя"}
+        if result.get("data_dir"):
+            return {"data_dir": result["data_dir"]}
+        return {"data_dir": None, "error": result.get("error") or "папка не выбрана"}
 
     def do_POST(self) -> None:
         if not self._local_request():
             self._send(403, {"error": "loopback_only"})
             return
-        if self.path not in ("/start", "/switch", "/stop", "/libraries", "/libraries/import"):
+        if self.path not in ("/start", "/switch", "/stop", "/libraries",
+                             "/libraries/import", "/libraries/detach"):
             self._send(404, {"error": "not_found"})
             return
         try:
@@ -341,6 +594,11 @@ class _ManagerHandler(BaseHTTPRequestHandler):
                 raise ManagerError("request body must be a JSON object")
             if self.path == "/stop":
                 result = self.manager.stop()
+            elif self.path == "/libraries/detach":
+                library_id = payload.get("library_id")
+                if not isinstance(library_id, str) or not library_id.strip():
+                    raise ManagerError("library_id is required")
+                result = self.manager.detach(library_id.strip())
             elif self.path in ("/libraries", "/libraries/import"):
                 name, data_dir = payload.get("name"), payload.get("data_dir")
                 if not isinstance(name, str) or not name.strip():
@@ -388,23 +646,77 @@ class _ManagerHandler(BaseHTTPRequestHandler):
         log.info("manager API: " + fmt, *args)
 
 
+def restore_last_library(manager: WorkerManager,
+                         registry: LibraryRegistry) -> Exception | None:
+    """Restore the last-used library at manager start.
+
+    Returns the failure (if any) without raising: a missing/offline/locked
+    last library must keep the manager available so the user can pick
+    another one. An empty registry yields None without starting anything.
+    """
+    last_used = registry.last_used()
+    if last_used is None:
+        return None
+    try:
+        manager.start(last_used["id"])
+        return None
+    except (ManagerError, OSError, ValueError) as exc:
+        log.exception("could not restore the last-used library %s", last_used["id"])
+        return exc
+
+
 def serve(host: str = "127.0.0.1", port: int = 8764,
-          registry_dir: Path | None = None) -> None:
+          registry_dir: Path | None = None, *, open_browser: bool = True) -> None:
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("the library manager may only bind to loopback")
     registry = LibraryRegistry(registry_dir)
+    lock = ManagerLock(registry.directory)
+
+    # Single-instance guard: probe the port first, then take the lock.
+    existing = probe_manager(host, port)
+    if existing is not None:
+        owner = existing.get("pid")
+        status = fetch_manager_status(host, port) or {}
+        target = "/gallery" if status.get("running") else "/"
+        log.info(
+            "ImageVault manager is already running (pid=%s); opening %s%s",
+            owner, host, target,
+        )
+        if open_browser:
+            webbrowser.open(f"http://{host}:{port}{target}")
+        return
+    if not lock.acquire():
+        owner = ManagerLock.owner_pid(lock.path)
+        if owner is not None and pid_alive(owner):
+            raise SystemExit(
+                f"Менеджер библиотек уже запущен (pid {owner}), но порт {port} не отвечает. "
+                "Возможно, он слушает другой порт или завис — дождитесь его или завершите процесс."
+            )
+        raise SystemExit(
+            f"Менеджер библиотек занят процессом (pid {owner}) на порту {port}, "
+            "но процесс не отвечает и блокировку не освободил."
+        )
+
     manager = WorkerManager(registry)
-    last_used = registry.last_used()
-    if last_used is not None:
-        try:
-            manager.start(last_used["id"])
-        except (ManagerError, OSError, ValueError):
-            # Keep the manager available so the user can choose another library.
-            log.exception("could not restore the last-used library %s", last_used["id"])
-    handler = type("ManagerHandler", (_ManagerHandler,), {"manager": manager})
-    server = ThreadingHTTPServer((host, port), handler)
-    log.info("ImageVault library manager listening on http://%s:%s", host, port)
+    server = None
     try:
+        restore_error = restore_last_library(manager, registry)
+        handler = type("ManagerHandler", (_ManagerHandler,), {"manager": manager})
+        try:
+            server = _ExclusiveHTTPServer((host, port), handler)
+        except OSError as exc:
+            raise SystemExit(
+                f"Порт {port} занят другим процессом (не менеджером ImageVault): {exc}. "
+                "Освободите порт или завершите конфликтующую программу."
+            ) from exc
+        log.info("ImageVault library manager listening on http://%s:%s", host, port)
+        if open_browser:
+            # Regular relaunch: go straight to the restored gallery. First
+            # run or a failed restore: show the manager UI instead.
+            if restore_error is None and registry.last_used() is not None:
+                webbrowser.open(f"http://{host}:{port}/gallery")
+            else:
+                webbrowser.open(f"http://{host}:{port}/")
         server.serve_forever()
     except KeyboardInterrupt:
         pass
@@ -413,7 +725,9 @@ def serve(host: str = "127.0.0.1", port: int = 8764,
             manager.stop()
         except ManagerError:
             log.exception("worker could not be stopped during manager shutdown")
-        server.server_close()
+        if server is not None:
+            server.server_close()
+        lock.release()
 
 
 def main() -> None:
@@ -421,9 +735,11 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8764)
     parser.add_argument("--registry-dir", type=Path, default=None)
+    parser.add_argument("--no-browser", action="store_true",
+                        help="do not open a browser window on start")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    serve(args.host, args.port, args.registry_dir)
+    serve(args.host, args.port, args.registry_dir, open_browser=not args.no_browser)
 
 
 if __name__ == "__main__":

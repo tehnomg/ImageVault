@@ -117,6 +117,8 @@ const documentStub = {
 const windowStub = {
   location: { href: "" },
   innerWidth: 1200, innerHeight: 800, scrollY: 0,
+  openedUrls: [],
+  open(url) { this.openedUrls.push(String(url)); },
   addEventListener: (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); },
 };
 
@@ -737,6 +739,25 @@ async function main() {
     "finally возвращает надпись кнопке");
   assert.strictEqual($("#createLib").disabled, false);
   quietSaving();
+
+  // ---------------------------------------------------------------
+  // K5. Кнопка «Менеджер библиотек» (#libsManage): при доступном
+  // менеджере открывает его постоянный адрес в новой вкладке; при
+  // недоступном — объясняет причину текстом, без перехода.
+  // ---------------------------------------------------------------
+  run("managerState.ok = true;");
+  await run(`$("#libsManage").onclick()`);
+  assert.ok(windowStub.openedUrls.some(u => u === MANAGER + "/"),
+    "кнопка открывает адрес менеджера в новой вкладке");
+  run("managerState.ok = false;");
+  const markK5 = windowStub.openedUrls.length;
+  $("#library-status").textContent = "";
+  await run(`$("#libsManage").onclick()`);
+  assert.strictEqual(windowStub.openedUrls.length, markK5,
+    "при недоступном менеджере переходов нет");
+  assert.ok($("#library-status").textContent.includes("недоступен"),
+    "при недоступном менеджере показывается понятная причина");
+  run("managerState.ok = true;");
 
   // После секции K переход библиотеки «подготовлен»: в тесте страница не
   // перезагружается, поэтому сбрасываем флаги перехода, иначе R не пройдёт.

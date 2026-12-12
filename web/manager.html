@@ -3,52 +3,70 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ImageVault — выбор библиотеки</title>
+<title>ImageVault — менеджер библиотек</title>
 <style>
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#121214;color:#d8d8dc;font:14px/1.5 "Segoe UI",system-ui,sans-serif}
-main{width:min(560px,calc(100vw - 32px));padding:24px;background:#1b1b1f;border:1px solid #34343e;border-radius:12px}
-h1{font-size:20px;margin:0 0 8px;color:#4da3ff}p{color:#a8a8b2}label{display:block;margin:14px 0 6px}
+main{width:min(640px,calc(100vw - 32px));padding:24px;background:#1b1b1f;border:1px solid #34343e;border-radius:12px}
+h1{font-size:20px;margin:0 0 4px;color:#4da3ff}h2{font-size:15px;margin:18px 0 8px}p{color:#a8a8b2}
+label{display:block;margin:12px 0 6px}
 input,select,button{width:100%;padding:10px;border:1px solid #3a3a44;border-radius:6px;background:#202027;color:#eee;font:inherit}
 button{cursor:pointer;background:#2a2a32;margin-top:12px}button.primary{background:#245d91;border-color:#4da3ff}
-.row{display:flex;gap:10px}.row>*{flex:1}.muted{color:#8a8a94;font-size:12px}#message{min-height:22px;color:#ffc266;margin-top:12px}
+button.danger{background:#5a2a2a;border-color:#a05050}
+.row{display:flex;gap:10px}.row>*{flex:1}.muted{color:#8a8a94;font-size:12px}
+#message{min-height:22px;color:#ffc266;margin-top:12px;white-space:pre-wrap}
+.opt{display:flex;gap:10px;align-items:flex-start;padding:10px;border:1px solid #34343e;border-radius:8px;margin:6px 0;cursor:pointer}
+.opt.on{border-color:#4da3ff;background:#1d2733}
+.opt input{width:auto;margin-top:3px}
+.opt .tt{display:block}.opt .dd{display:block;color:#8a8a94;font-size:12px;word-break:break-all}
+.tag{display:inline-block;margin-left:8px;padding:1px 8px;border-radius:10px;font-size:11px;background:#1d4d2f;color:#7fe0a0}
+#galleryBtn{display:none}
 [hidden]{display:none!important}
+hr{border:0;border-top:1px solid #34343e;margin:22px 0}
 </style>
 </head>
 <body>
 <main>
 <h1>ImageVault</h1>
+<h2>Менеджер библиотек</h2>
+<p id="stateLine">Загрузка состояния…</p>
 <h2>Выберите библиотеку</h2>
-<p>Менеджер запущен, но ни одна библиотека сейчас не открыта. Выберите зарегистрированную библиотеку или создайте новую.</p>
-<form id="open-form">
-<label for="library-select">Зарегистрированные библиотеки</label>
-<select id="library-select"><option value="">Загрузка…</option></select>
-<button class="primary" type="submit">Открыть библиотеку</button>
-</form>
-<hr style="border:0;border-top:1px solid #34343e;margin:22px 0">
+<div id="libsList" aria-live="polite"></div>
+<div class="row">
+  <button class="primary" id="openBtn" type="button">Открыть библиотеку</button>
+  <button id="galleryBtn" type="button">Вернуться в галерею</button>
+</div>
+<div class="row">
+  <button class="danger" id="detachBtn" type="button">Отключить от ImageVault</button>
+</div>
+<p class="muted">«Отключить» убирает библиотеку из списка ImageVault, но не удаляет фотографии, базу и индексы: папку можно подключить снова без потери данных.</p>
+<button id="stopBtn" type="button" hidden>Остановить worker активной библиотеки</button>
+<div id="message" role="status" aria-live="polite"></div>
+<hr>
 <h2>Новая библиотека</h2>
 <form id="create-form">
 <label for="library-name">Название</label>
 <input id="library-name" required maxlength="80" placeholder="Например, Архив">
-<label for="library-dir">Абсолютный путь к новой папке</label>
-<input id="library-dir" required placeholder="Например, E:\ImageVault\Archive">
-<p class="muted">Папка должна быть пустой или ещё не существовать. Существующая база данных не перезаписывается.</p>
+<label for="library-dir">Где хранить каталог (служебная папка ImageVault)</label>
+<div class="row"><input id="library-dir" required placeholder="Например, E:\ImageVault\Archive"><button style="width:120px" type="button" id="pickCreate">Обзор…</button></div>
+<p class="muted">Папка должна быть пустой или ещё не существовать. Существующая база данных не перезаписывается. Оригинальные фотографии остаются там, где лежат.</p>
 <button type="submit">Создать и открыть</button>
 </form>
-<hr style="border:0;border-top:1px solid #34343e;margin:22px 0">
+<hr>
 <h2>Подключить существующую библиотеку</h2>
 <form id="import-form">
 <label for="existing-library-name">Название</label>
 <input id="existing-library-name" required maxlength="80" placeholder="Например, Основная">
 <label for="existing-library-dir">Папка с существующим imagevault.db</label>
-<input id="existing-library-dir" required placeholder="Например, G:\ImageVault\data">
-<p class="muted">Регистрация не создаёт и не изменяет файлы библиотеки. Будет проверено наличие imagevault.db.</p>
+<div class="row"><input id="existing-library-dir" required placeholder="Например, G:\ImageVault\data"><button style="width:120px" type="button" id="pickImport">Обзор…</button></div>
+<p class="muted">Регистрация не создаёт и не изменяет файлы библиотеки. Будет проверено наличие imagevault.db. Так же повторно подключается ранее отключённая библиотека — её данные сохраняются.</p>
 <button type="submit">Подключить и открыть</button>
 </form>
-<div id="message" role="status" aria-live="polite"></div>
 </main>
 <script>
 "use strict";
 const $=s=>document.querySelector(s);
+let STATE={running:false,library:null,libraries:[]};
+let SELECTED="";
 const message=t=>{$("#message").textContent=t};
 async function call(path,body){
   const response=await fetch(path,{method:body?"POST":"GET",headers:body?{"Content-Type":"application/json"}:{},body:body?JSON.stringify(body):undefined});
@@ -56,19 +74,40 @@ async function call(path,body){
   if(!response.ok)throw new Error(data.error||response.statusText||"Ошибка менеджера");
   return data;
 }
+function render(){
+  const active=STATE.library&&STATE.library.id?STATE.library.id:"";
+  $("#stateLine").textContent=STATE.running&&STATE.library
+    ?"Активная библиотека: "+STATE.library.name+". Worker работает."
+    :(STATE.libraries.length?"Ни одна библиотека сейчас не открыта. Выберите зарегистрированную библиотеку или создайте новую."
+     :"Зарегистрированных библиотек пока нет. Создайте новую или подключите существующую.");
+  const box=$("#libsList");
+  box.replaceChildren();
+  for(const item of STATE.libraries){
+    const label=document.createElement("label");
+    label.className="opt"+(item.id===active?" on":"");
+    const radio=document.createElement("input");
+    radio.type="radio";radio.name="lib";radio.value=item.id;
+    radio.checked=item.id===SELECTED||(item.id===active&&!SELECTED);
+    radio.onchange=()=>{SELECTED=item.id};
+    const info=document.createElement("span");
+    const tt=document.createElement("span");tt.className="tt";tt.textContent=item.name;
+    if(item.id===active){const tag=document.createElement("span");tag.className="tag";tag.textContent="активна";tt.append(tag)}
+    const dd=document.createElement("span");dd.className="dd";dd.textContent=item.data_dir||"";
+    info.append(tt,dd);label.append(radio,info);box.append(label);
+  }
+  if(!STATE.libraries.length){box.innerHTML='<p class="muted">Список пуст.</p>'}
+  if(!SELECTED){const first=STATE.libraries.find(l=>l.id===active)||STATE.libraries[0];SELECTED=first?first.id:""}
+  $("#openBtn").disabled=!SELECTED||STATE.running&&SELECTED===active;
+  $("#galleryBtn").style.display=STATE.running?"block":"none";
+  $("#detachBtn").disabled=!SELECTED;
+  $("#stopBtn").hidden=!(STATE.running&&SELECTED===active);
+}
 async function load(){
   try{
     const [list,state]=await Promise.all([call("/libraries"),call("/status")]);
-    const select=$("#library-select");
-    select.replaceChildren();
-    for(const item of list.libraries||[]){
-      const option=document.createElement("option");
-      option.value=item.id;option.textContent=item.name+(item.last_used?" · использовалась ранее":"");
-      select.append(option);
-    }
-    if(state.library)select.value=state.library.id;
-    if(!select.options.length){const option=document.createElement("option");option.value="";option.textContent="Пока нет библиотек";select.append(option)}
-    $("#open-form button").disabled=!(list.libraries||[]).length;
+    STATE={running:!!state.running,library:state.library||null,libraries:Array.isArray(list.libraries)?list.libraries:[]};
+    if(SELECTED&&!STATE.libraries.some(l=>l.id===SELECTED))SELECTED="";
+    render();
   }catch(error){message(error.message)}
 }
 async function openLibrary(id){
@@ -78,13 +117,46 @@ async function openLibrary(id){
   if(!result.url)throw new Error("Менеджер не вернул адрес worker");
   location.href=result.url;
 }
-$("#open-form").onsubmit=async event=>{
-  event.preventDefault();
-  try{await openLibrary($("#library-select").value)}catch(error){message(error.message)}
+$("#openBtn").onclick=async()=>{try{await openLibrary(SELECTED)}catch(error){message(error.message)}};
+$("#galleryBtn").onclick=()=>{location.href="/gallery"};
+$("#stopBtn").onclick=async()=>{
+  message("Останавливаю worker…");
+  try{await call("/stop",{});await load();message("Worker остановлен. Библиотеку можно открыть или отключить.")}
+  catch(error){message("Не удалось остановить worker: "+error.message)}
 };
+$("#detachBtn").onclick=async()=>{
+  if(!SELECTED)return;
+  const lib=STATE.libraries.find(l=>l.id===SELECTED);
+  if(!lib)return;
+  const active=STATE.running&&STATE.library&&STATE.library.id===SELECTED;
+  const extra=active?"\nБиблиотека активна: её worker будет остановлен."
+    :"\nФотографии, база данных и индексы останутся на диске.";
+  if(!confirm("Отключить библиотеку «"+lib.name+"» от ImageVault?"+extra))return;
+  const button=$("#detachBtn");button.disabled=true;
+  try{
+    if(active){message("Останавливаю worker…");await call("/stop",{})}
+    await call("/libraries/detach",{library_id:SELECTED});
+    SELECTED="";
+    await load();
+    message("Библиотека «"+lib.name+"» отключена. Данные сохранены на диске.");
+  }catch(error){message("Не удалось отключить: "+error.message)}
+  finally{button.disabled=false}
+};
+function pickInto(inputId){
+  return async()=>{
+    try{
+      message("Открываю диалог выбора папки…");
+      const result=await call("/pick-folder");
+      if(result.data_dir){document.querySelector(inputId).value=result.data_dir;message("")}
+      else message(result.error||"Папка не выбрана");
+    }catch(error){message("Не удалось открыть диалог: "+error.message)}
+  };
+}
+$("#pickCreate").onclick=pickInto("#library-dir");
+$("#pickImport").onclick=pickInto("#existing-library-dir");
 $("#create-form").onsubmit=async event=>{
   event.preventDefault();
-  const button=$("#create-form button");button.disabled=true;
+  const button=$("#create-form button[type=submit]");button.disabled=true;
   try{
     message("Создаю библиотеку…");
     const library=await call("/libraries",{name:$("#library-name").value.trim(),data_dir:$("#library-dir").value.trim()});
@@ -93,7 +165,7 @@ $("#create-form").onsubmit=async event=>{
 };
 $("#import-form").onsubmit=async event=>{
   event.preventDefault();
-  const button=$("#import-form button");button.disabled=true;
+  const button=$("#import-form button[type=submit]");button.disabled=true;
   try{
     message("Подключаю существующую библиотеку…");
     const library=await call("/libraries/import",{
@@ -104,6 +176,7 @@ $("#import-form").onsubmit=async event=>{
   }catch(error){message(error.message);button.disabled=false}
 };
 load();
+setInterval(load,5000);
 </script>
 </body>
 </html>

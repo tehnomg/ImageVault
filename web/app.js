@@ -98,6 +98,14 @@ async function refreshLibraryControl() {
   renderLibs();
   renderNavLibs();
   renderLibraryChip();
+  const stopBtn = $("#libsStop");
+  if (stopBtn) {
+    const canStop = managerState.ok && managerState.running;
+    stopBtn.disabled = !canStop;
+    stopBtn.title = canStop
+      ? "Остановить worker активной библиотеки"
+      : "Worker сейчас не запущен";
+  }
 }
 
 function renderCaps() {
@@ -512,8 +520,15 @@ $("#createLib").onclick = async () => {
 };
 
 $("#libsManage").onclick = () => {
-  const label = $("#library-status");
-  if (label) label.textContent = "Управление библиотеками: запустите менеджер — python -m launcher.manager";
+  if (managerState.ok) {
+    // Менеджер — постоянный адрес http://127.0.0.1:8764; его корневой
+    // маршрут всегда показывает интерфейс менеджера, даже при работающем
+    // worker, поэтому переход корректен в любом состоянии.
+    window.open(MANAGER_URL + "/", "_blank");
+  } else {
+    const label = $("#library-status");
+    if (label) label.textContent = "Менеджер библиотек недоступен: библиотека запущена без менеджера. Закройте ImageVault и запустите его через «python -m launcher.manager».";
+  }
 };
 $("#libsStop").onclick = async () => {
   if (libraryOperationInProgress) return;

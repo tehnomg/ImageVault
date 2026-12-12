@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse, logging, secrets
+import argparse, logging, secrets, sys
 from logging.handlers import RotatingFileHandler
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,7 +12,7 @@ from config import Config, WEB_DIR, load_config
 from core.auth import AuthService
 from core.errors import ServiceError, HTTP_CODES
 from core.job_manager import JobManager
-from core.process_lock import DatabaseProcessLock
+from core.process_lock import DatabaseProcessLock, lock_owner_pid
 from database.db import Database
 from services.catalog import CatalogService
 from services.scan_pipeline import run_scan_with_auto_embeddings
@@ -22,6 +22,9 @@ log = logging.getLogger("imagevault.app")
 # Keep ownership locks alive if a worker cannot stop cleanly; OS releases them at process exit.
 _RETAINED_DATABASE_LOCKS = []
 AUTH_EXEMPT = {"/api/auth/login", "/api/auth/logout", "/api/auth/status"}
+# Non-zero, distinct exit code: lifespan startup failed (lock conflict, missing
+# data directory, or a genuine startup error). See the lifespan handler.
+STARTUP_ERROR_EXIT_CODE = 70
 
 def setup_logging(cfg: Config):
     logger = logging.getLogger("imagevault")
@@ -59,12 +62,32 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         # Acquire ownership before touching SQLite: migrations and stale-job
         # recovery must never race another process using this database.
         lock = DatabaseProcessLock(cfg.db_path)
-        lock.acquire()
+        try:
+            lock.acquire()
+        except Exception as exc:
+            # Uvicorn swallows lifespan startup failures and exits with code 0,
+            # so record the reason on app.state: main() turns it into a non-zero
+            # exit code, and the manager shows the diagnostic to the user.
+            owner = lock_owner_pid(cfg.db_path.with_name(cfg.db_path.name + ".lock"))
+            owner_info = f" (блокировку держит процесс pid {owner})" if owner is not None else ""
+            app.state.startup_error = exc
+            log.error("ImageVault worker failed to start: %s%s", exc, owner_info)
+            request_shutdown = getattr(app.state, "request_shutdown", None)
+            if callable(request_shutdown):
+                request_shutdown()
+            raise
         try:
             db.init()
             jm.start()
             log.info("ImageVault started (data_dir=%s)", cfg.data_dir)
             yield
+        except Exception as exc:
+            # Also record startup-phase failures (e.g. an unavailable data
+            # directory breaking db.init) so main() can exit non-zero.
+            if getattr(app.state, "startup_error", None) is None:
+                app.state.startup_error = exc
+                log.error("ImageVault worker failed during startup: %s", exc)
+            raise
         finally:
             workers_stopped = jm.stop()
             if workers_stopped:
@@ -136,6 +159,10 @@ def main():
     server = uvicorn.Server(uvicorn.Config(application, host=cfg.host, port=cfg.port, log_level="info"))
     application.state.request_shutdown = lambda: setattr(server, "should_exit", True)
     server.run()
+    # Uvicorn exits with code 0 even when lifespan startup failed. Surface the
+    # failure so supervisors (the library manager, scripts) can see it.
+    if getattr(application.state, "startup_error", None) is not None:
+        sys.exit(STARTUP_ERROR_EXIT_CODE)
 
 if __name__ == "__main__":
     main()

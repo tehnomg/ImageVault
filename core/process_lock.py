@@ -12,6 +12,38 @@ class DatabaseInUseError(RuntimeError):
     """Raised when another ImageVault process owns the same database."""
 
 
+def lock_owner_pid(lock_path: Path) -> int | None:
+    """Best-effort read of the owner pid stored by DatabaseProcessLock.
+
+    The lock file starts with a locked zero byte followed by a ``pid=N``
+    line written by the owner. The owner may be gone (stale lock file),
+    so the result is advisory only.
+
+    The read starts at offset 1: on Windows the owner's byte-range lock
+    covers byte 0, and reading a locked region through another handle
+    fails with a permission error. The marker is searched for anywhere
+    in case the leading NUL byte is glued to the first line.
+    """
+    try:
+        with Path(lock_path).open("rb") as handle:
+            handle.seek(1)
+            raw = handle.read(128)
+    except OSError:
+        return None
+    text = raw.decode("ascii", errors="ignore")
+    # The leading NUL byte stays glued to the first line; search for the
+    # marker anywhere instead of assuming it starts a line.
+    for line in text.splitlines():
+        marker = line.find("pid=")
+        if marker < 0:
+            continue
+        try:
+            return int(line[marker + 4:].strip())
+        except ValueError:
+            return None
+    return None
+
+
 class DatabaseProcessLock:
     """Exclusive, crash-released lock scoped to one SQLite database path."""
 
@@ -44,18 +76,24 @@ class DatabaseProcessLock:
                 try:
                     msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                 except OSError as exc:
+                    owner = lock_owner_pid(self.path)
+                    owner_info = f", owner pid: {owner}" if owner is not None else ""
                     raise DatabaseInUseError(
                         f"Another ImageVault instance already owns this database "
-                        f"(lock: {self.path}). Choose a different data directory."
+                        f"(lock: {self.path}{owner_info}). Choose a different data "
+                        "directory or stop the other instance first."
                     ) from exc
             else:
                 import fcntl
                 try:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except OSError as exc:
+                    owner = lock_owner_pid(self.path)
+                    owner_info = f", owner pid: {owner}" if owner is not None else ""
                     raise DatabaseInUseError(
                         f"Another ImageVault instance already owns this database "
-                        f"(lock: {self.path}). Choose a different data directory."
+                        f"(lock: {self.path}{owner_info}). Choose a different data "
+                        "directory or stop the other instance first."
                     ) from exc
 
             # Keep byte zero intact on Windows: it is the byte-range lock.

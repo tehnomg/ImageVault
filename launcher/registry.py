@@ -212,3 +212,31 @@ class LibraryRegistry:
             library_id = data["last_library_id"]
             item = next((item for item in data["libraries"] if item["id"] == library_id), None)
             return dict(item) if item else None
+
+    def detach(self, library_id: str) -> dict:
+        """Remove a library from the registry without touching its files.
+
+        The data directory, database, thumbnails and logs stay on disk; the
+        directory and name become available for re-registration. If the
+        detached library was the last-used one, the most recently used
+        remaining library becomes last-used (or None when nothing remains).
+        """
+        with _file_lock(self.lock_path):
+            data = self._read_unlocked()
+            item = next((item for item in data["libraries"] if item["id"] == library_id), None)
+            if item is None:
+                raise KeyError(library_id)
+            data["libraries"] = [x for x in data["libraries"] if x["id"] != library_id]
+            if data.get("last_library_id") == library_id:
+                remaining = [
+                    x for x in data["libraries"]
+                    if x.get("last_used")
+                ]
+                if remaining:
+                    data["last_library_id"] = max(
+                        remaining, key=lambda x: x["last_used"]
+                    )["id"]
+                else:
+                    data["last_library_id"] = None
+            self._write_unlocked(data)
+            return dict(item)
