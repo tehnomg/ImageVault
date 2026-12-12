@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Iterator
 
 REGISTRY_VERSION = 2
-_SUPPORTED_VERSIONS = (1, 2)
 _VALID_STATES = ("connected", "detached")
 _THREAD_LOCK = threading.RLock()
 _LOG = logging.getLogger(__name__)
@@ -87,8 +86,18 @@ class LibraryRegistry:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise RuntimeError(f"cannot read ImageVault library registry {self.path}: {exc}") from exc
-        if not isinstance(data, dict) or data.get("version") not in _SUPPORTED_VERSIONS:
-            raise RuntimeError(f"unsupported or invalid ImageVault registry: {self.path}")
+        if not isinstance(data, dict):
+            raise RuntimeError(f"invalid ImageVault library registry {self.path}")
+        if data.get("version") != REGISTRY_VERSION:
+            # Backward compatibility is not required: v1 (and any other
+            # legacy or unknown version) is a test-era leftover. The old
+            # registry is treated as empty — its entries are never imported —
+            # and the first write replaces it with a proper v2 file.
+            _LOG.warning(
+                "ImageVault library registry %s has version %r; treating it as empty",
+                self.path, data.get("version"),
+            )
+            return self._empty()
         libraries = data.get("libraries")
         if not isinstance(libraries, list):
             raise RuntimeError(f"invalid libraries list in ImageVault registry: {self.path}")
@@ -99,15 +108,13 @@ class LibraryRegistry:
             required = ("id", "name", "data_dir", "created_at")
             if any(not isinstance(item.get(key), str) or not item[key].strip() for key in required):
                 raise RuntimeError(f"incomplete library entry in ImageVault registry: {self.path}")
-            # v1 entries carry no state and normalize to connected; v2
-            # entries must carry a valid state explicitly.
+            # v2 is the only working format: every entry must carry a
+            # valid state explicitly.
             if "state" not in item:
-                if data.get("version") == 2:
-                    raise RuntimeError(
-                        f"missing library state in ImageVault registry: {self.path}"
-                    )
-                item["state"] = "connected"
-            elif item["state"] not in _VALID_STATES:
+                raise RuntimeError(
+                    f"missing library state in ImageVault registry: {self.path}"
+                )
+            if item["state"] not in _VALID_STATES:
                 raise RuntimeError(f"invalid library state in ImageVault registry: {self.path}")
             key = _canonical(Path(item["data_dir"]))
             if item["id"] in seen_ids or key in seen_paths:
@@ -121,12 +128,10 @@ class LibraryRegistry:
 
     def _write_unlocked(self, data: dict) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
-        # Every write produces format v2; v1 entries read from disk were
-        # already normalized on read.
+        # Every write produces the sole working format, v2.
         data["version"] = REGISTRY_VERSION
         for item in data.get("libraries", []):
             item.setdefault("state", "connected")
-        self._backup_v1_once()
         temporary = self.directory / f".registry-{os.getpid()}-{uuid.uuid4().hex}.tmp"
         try:
             with temporary.open("w", encoding="utf-8", newline="\n") as handle:
@@ -137,36 +142,6 @@ class LibraryRegistry:
             os.replace(temporary, self.path)
         finally:
             temporary.unlink(missing_ok=True)
-
-    def _backup_v1_once(self) -> None:
-        """Keep the original v1 file for downgrade, one time only.
-
-        The snapshot is copied once into memory, written to a temporary
-        file and atomically moved into place, so an interrupted copy can
-        never leave a truncated ``registry.v1.bak`` behind: on failure no
-        backup file remains, no stray temporary file is left, and a later
-        write can still retry while the original v1 file is untouched.
-        A failed backup never blocks the migration itself; the atomic
-        replace in ``_write_unlocked`` keeps the original intact until the
-        new file is fully written.
-        """
-        backup = self.directory / "registry.v1.bak"
-        if not self.path.exists() or backup.exists():
-            return
-        try:
-            previous = self.path.read_bytes()
-            parsed = json.loads(previous.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return
-        if not isinstance(parsed, dict) or parsed.get("version") != 1:
-            return
-        temporary = self.directory / f".registry-v1-bak-{os.getpid()}-{uuid.uuid4().hex}.tmp"
-        try:
-            temporary.write_bytes(previous)
-            os.replace(temporary, backup)
-        except OSError:
-            temporary.unlink(missing_ok=True)
-            _LOG.warning("could not create registry v1 backup %s", backup)
 
     def list_libraries(self) -> list[dict]:
         with _file_lock(self.lock_path):

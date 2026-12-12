@@ -1,5 +1,4 @@
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -94,55 +93,68 @@ def _write_v1_registry(directory: Path, entries: list[dict], last_library_id=Non
     return path
 
 
-def test_v1_registry_reads_as_connected_and_migrates_on_first_write(tmp_path):
+def test_v1_registry_is_treated_as_empty_and_not_imported(tmp_path):
     directory = tmp_path / "settings"
     library_dir = tmp_path / "library"
     library_dir.mkdir()
     original_path = _write_v1_registry(
         directory,
-        [{"id": "aaa1", "name": "Основная", "data_dir": library_dir,
-          "last_used": "2026-07-18T09:31:02Z"}],
+        [
+            {"id": "aaa1", "name": "Старая", "data_dir": library_dir,
+             "last_used": "2026-07-18T09:31:02Z"},
+            {"id": "bbb2", "name": "Старая2", "data_dir": tmp_path / "other",
+             "last_used": None},
+        ],
         last_library_id="aaa1",
     )
     original_bytes = original_path.read_bytes()
     registry = LibraryRegistry(directory)
 
-    # Чтение v1: записи видны и считаются подключёнными.
-    items = registry.list_libraries()
-    assert [item["id"] for item in items] == ["aaa1"]
-    assert items[0]["state"] == "connected"
-    # Чтение ничего не перезаписывает.
+    # Старый реестр рассматривается как пустой: записи невидимы.
+    assert registry.list_libraries() == []
+    assert registry.last_used() is None
+    # Чтение файл не перезаписывает.
     assert original_path.read_bytes() == original_bytes
 
-    # Первая мутация: файл становится v2, снимок v1 сохраняется.
-    registry.register("Вторая", tmp_path / "second")
-    migrated = json.loads(original_path.read_text(encoding="utf-8"))
-    assert migrated["version"] == 2
-    assert [item["state"] for item in migrated["libraries"]] == ["connected", "connected"]
-    backup = json.loads((directory / "registry.v1.bak").read_text(encoding="utf-8"))
-    assert backup["version"] == 1
-    assert [item["id"] for item in backup["libraries"]] == ["aaa1"]
-    assert (directory / "registry.v1.bak").read_bytes() == original_bytes
+    # Первая запись создаёт нормальный реестр v2; старые записи не переносятся.
+    new_dir = tmp_path / "new"
+    new_dir.mkdir()
+    created = registry.register("Новая", new_dir)
+    data = json.loads(original_path.read_text(encoding="utf-8"))
+    assert data["version"] == 2
+    assert [item["id"] for item in data["libraries"]] == [created["id"]]
+    assert [item["name"] for item in data["libraries"]] == ["Новая"]
+    assert data["last_library_id"] is None
+    # Снимок старого формата больше не создаётся.
+    assert not (directory / "registry.v1.bak").exists()
 
 
-def test_v1_backup_is_created_once_and_never_overwritten(tmp_path):
+def test_unknown_registry_version_is_treated_as_empty(tmp_path):
     directory = tmp_path / "settings"
-    first_dir = tmp_path / "first"
-    second_dir = tmp_path / "second"
-    first_dir.mkdir()
-    second_dir.mkdir()
-    _write_v1_registry(
-        directory,
-        [{"id": "aaa1", "name": "Первая", "data_dir": first_dir, "last_used": None}],
+    directory.mkdir()
+    path = directory / "registry.json"
+    path.write_text(
+        json.dumps({
+            "version": 3,
+            "libraries": [{
+                "id": "aaa1", "name": "Будущая",
+                "data_dir": str(tmp_path / "library"),
+                "created_at": "2026-07-01T10:00:00Z", "last_used": None,
+                "state": "connected",
+            }],
+            "last_library_id": "aaa1",
+        }),
+        encoding="utf-8",
     )
     registry = LibraryRegistry(directory)
-    registry.register("Вторая", second_dir)
-    backup_bytes = (directory / "registry.v1.bak").read_bytes()
+    assert registry.list_libraries() == []
 
-    registry.mark_used([item["id"] for item in registry.list_libraries()
-                        if item["name"] == "Вторая"][0])
-    assert (directory / "registry.v1.bak").read_bytes() == backup_bytes
-    assert json.loads((directory / "registry.json").read_text(encoding="utf-8"))["version"] == 2
+    new_dir = tmp_path / "new"
+    new_dir.mkdir()
+    registry.register("Новая", new_dir)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["version"] == 2
+    assert [item["name"] for item in data["libraries"]] == ["Новая"]
 
 
 def test_v2_entry_with_invalid_state_is_rejected(tmp_path):
@@ -182,41 +194,6 @@ def test_v2_entry_missing_state_is_rejected(tmp_path):
     )
     with pytest.raises(RuntimeError, match="missing library state"):
         LibraryRegistry(directory).list_libraries()
-
-
-def test_backup_failure_does_not_block_migration_and_leaves_no_partial_files(tmp_path, monkeypatch):
-    directory = tmp_path / "settings"
-    first_dir = tmp_path / "first"
-    second_dir = tmp_path / "second"
-    first_dir.mkdir()
-    second_dir.mkdir()
-    _write_v1_registry(
-        directory,
-        [{"id": "aaa1", "name": "Первая", "data_dir": first_dir, "last_used": None}],
-    )
-    registry = LibraryRegistry(directory)
-
-    real_replace = os.replace
-
-    def flaky_replace(src, dst):
-        if str(dst).endswith("registry.v1.bak"):
-            raise OSError("simulated disk failure during backup copy")
-        return real_replace(src, dst)
-
-    monkeypatch.setattr(os, "replace", flaky_replace)
-    # Сбой бэкапа не отменяет миграцию.
-    registry.register("Вторая", second_dir)
-    assert json.loads((directory / "registry.json").read_text(encoding="utf-8"))["version"] == 2
-    assert not (directory / "registry.v1.bak").exists()
-    # Ни обрезанного .bak, ни осевшего временного файла не осталось.
-    assert not list(directory.glob(".registry-v1-bak-*.tmp"))
-
-    # Повторная попытка бэкапа после восстановления replace: файл уже v2,
-    # поэтому снимок v1 не создаётся задним числом — и это допустимо.
-    monkeypatch.setattr(os, "replace", real_replace)
-    registry.mark_used([item["id"] for item in registry.list_libraries()
-                        if item["name"] == "Вторая"][0])
-    assert not (directory / "registry.v1.bak").exists()
 
 
 def test_detach_keeps_entry_and_import_library_reattaches_it(tmp_path):
