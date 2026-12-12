@@ -14,7 +14,7 @@ from tests.util import register_and_scan, find_image
 GALLERY_DEFAULTS = {
     "version": 1, "volume_id": None, "root_id": None, "prefix": "",
     "view_mode": "all", "order": "name", "direction": "asc",
-    "status": "", "q": "", "anchor_image_id": None,
+    "status": "", "q": "", "active_tab": "volumes", "anchor_image_id": None,
     "anchor_offset_px": 0, "updated_at": None,
 }
 
@@ -106,6 +106,8 @@ def test_gallery_state_partial_update_keeps_other_fields(client, sample):
     ("root_id", 7),
     ("anchor_image_id", 7),
     ("prefix", 42),
+    ("active_tab", "bogus"),
+    ("active_tab", 7),
     ("bogus", 1),
 ])
 def test_gallery_state_rejects_bad_field(client, field, value):
@@ -146,6 +148,64 @@ def test_gallery_state_accepts_view_modes(client, view_mode):
     r = client.put("/api/gallery/state", json={"view_mode": view_mode})
     assert r.status_code == 200, r.text
     assert client.get("/api/gallery/state").json()["view_mode"] == view_mode
+
+
+@pytest.mark.parametrize("tab", ["volumes", "gallery", "jobs"])
+def test_gallery_state_accepts_supported_tabs(client, tab):
+    r = client.put("/api/gallery/state", json={"active_tab": tab})
+    assert r.status_code == 200, r.text
+    assert client.get("/api/gallery/state").json()["active_tab"] == tab
+
+
+def test_gallery_state_active_tab_partial_update_keeps_it(client):
+    # Partial update without the field preserves the saved tab: this is how
+    # the client omits active_tab before restore completes, so that the
+    # default value does not overwrite the tab saved in the library.
+    r = client.put("/api/gallery/state", json={"active_tab": "jobs", "q": "grad"})
+    assert r.status_code == 200, r.text
+    r = client.put("/api/gallery/state", json={"order": "mtime"})
+    assert r.status_code == 200, r.text
+    saved = r.json()
+    assert saved["active_tab"] == "jobs"
+    assert saved["order"] == "mtime"
+    assert saved["q"] == "grad"
+
+
+def test_gallery_state_legacy_blob_without_active_tab(client):
+    # State saved by an old client: no active_tab field at all. Reading
+    # fills in the default, while the rest of the old state is preserved.
+    db = client.app.state.db
+    legacy = {k: v for k, v in GALLERY_DEFAULTS.items()
+              if k not in ("active_tab", "updated_at")}
+    legacy["order"] = "mtime"
+    repo.set_gallery_state(db.conn(), legacy)
+    state = client.get("/api/gallery/state").json()
+    assert state["active_tab"] == "volumes"
+    assert state["order"] == "mtime"
+
+
+def test_gallery_state_active_tab_is_per_library(tmp_path):
+    # The active tab is part of each library's own state: A leaves on one
+    # tab, B on another, and each keeps its own even after partial updates.
+    cfg_a = make_cfg(tmp_path / "data-a")
+    cfg_b = make_cfg(tmp_path / "data-b")
+    with TestClient(create_app(cfg_a)) as ca, TestClient(create_app(cfg_b)) as cb:
+        r = ca.put("/api/gallery/state", json={"active_tab": "gallery"})
+        assert r.status_code == 200, r.text
+        r = cb.put("/api/gallery/state", json={"active_tab": "jobs"})
+        assert r.status_code == 200, r.text
+
+        assert ca.get("/api/gallery/state").json()["active_tab"] == "gallery"
+        assert cb.get("/api/gallery/state").json()["active_tab"] == "jobs"
+
+        # Partial updates in each library do not affect the tab.
+        r = ca.put("/api/gallery/state", json={"q": "grad"})
+        assert r.status_code == 200, r.text
+        r = cb.put("/api/gallery/state", json={"order": "mtime"})
+        assert r.status_code == 200, r.text
+
+        assert ca.get("/api/gallery/state").json()["active_tab"] == "gallery"
+        assert cb.get("/api/gallery/state").json()["active_tab"] == "jobs"
 
 
 def test_gallery_state_accepts_boundary_q(client):

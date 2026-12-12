@@ -107,12 +107,40 @@ function setLibraryControlsBusy(busy) {
   $("#library-select").disabled = busy || $("#library-select").options.length < 2;
   $("#library-create").disabled = busy;
 }
+// Контролы галереи, изменяющие её состояние: отключаются на время
+// переключения, чтобы DOM не расходился с G.*. Защита от изменений «мимо
+// обработчика» — обёртки onGalleryChange — второй уровень на случай
+// программных изменений и уже запущенных асинхронных цепочек.
+const GALLERY_CONTROL_IDS = ["f-volume", "f-root", "f-folder", "f-up", "f-apply",
+  "f-view-all", "f-view-folders", "f-order", "f-status", "f-q", "pg-prev", "pg-next"];
+function setGalleryControlsBusy(busy) {
+  for (const id of GALLERY_CONTROL_IDS) {
+    const el = $("#" + id);
+    if (el) el.disabled = busy;
+  }
+  if (!busy) {
+    // Контролы, состояния которых управляет рендер, включаются обратно
+    // по фактическим данным, а не вслепую.
+    $("#f-up").disabled = !G.rootId || G.prefix === G.rootPath;
+    const pages = Math.max(1, Math.ceil(G.total / G.pageSize));
+    $("#pg-prev").disabled = G.page <= 1;
+    $("#pg-next").disabled = G.page >= pages;
+  }
+}
 $("#library-select").onchange = async () => {
   if (libraryOperationInProgress) return;
   const libraryId = $("#library-select").value;
   if (!libraryId) return;
   libraryOperationInProgress = true;
   setLibraryControlsBusy(true);
+  // Блокировка галереи выставляется ДО первого await: пользовательские
+  // изменения заблокированы на всю операцию переключения (включая диалог
+  // подтверждения), поэтому гарантированный PUT не снимет промежуточное
+  // состояние. Блокировка снимается в finally — при отмене, ошибке или
+  // неудачном переключении; при успешном переходе страница выгружается
+  // под блокировкой.
+  gallerySwitching = true;
+  setGalleryControlsBusy(true);
   try {
     const confirmed = await askAction({
       title: "Переключить библиотеку?",
@@ -121,14 +149,34 @@ $("#library-select").onchange = async () => {
     });
     if (!confirmed) return;
     $("#library-status").textContent = "Переключение…";
+    // Сначала гарантированное сохранение состояния в БД СТАРОЙ библиотеки
+    // (её worker ещё жив), и только потом остановка worker и переключение.
+    // При ошибке сохранения переключение не выполняется: старая библиотека
+    // остаётся активной.
+    try {
+      await flushGalleryState();
+    } catch (e) {
+      throw new Error("не удалось сохранить состояние галереи: " + e.message);
+    }
     const result = await managerApi("/switch", { method: "POST", json: { library_id: libraryId } });
     const url = workerUrl(result);
     if (!url) throw new Error("Менеджер не вернул корректный адрес worker");
+    // Переход подготовлен: pagehide больше не должен слать PUT — порт 8765
+    // уже слушает worker НОВОЙ библиотеки, чужому тому он его не примет.
+    galleryTransitionDone = true;
     window.location.href = url;
   } catch (error) {
+    galleryTransitionDone = false;
     status("Не удалось переключить библиотеку: " + error.message);
   } finally {
     libraryOperationInProgress = false;
+    // Блокировка снимается, если переход не состоялся: отмена подтверждения,
+    // ошибка сохранения или сбоя переключения. При успешном переходе
+    // страница выгружается, и галерея остаётся под блокировкой.
+    if (!galleryTransitionDone) {
+      gallerySwitching = false;
+      setGalleryControlsBusy(false);
+    }
     await refreshLibraryControl();
   }
 };
@@ -152,7 +200,20 @@ $("#library-form").onsubmit = async event => {
   confirm.disabled = true;
   confirm.textContent = "Создание…";
   $("#library-error").textContent = "";
+  // Блокировка галереи до первого await — как при простом переключении.
+  gallerySwitching = true;
+  setGalleryControlsBusy(true);
   try {
+    // Сначала сохраняется состояние ТЕКУЩЕЙ галереи: если сохранение
+    // не удалось, новая библиотека не создаётся — лишней зарегистрированной
+    // записи не остаётся, и старая библиотека продолжает работать.
+    // Только после успешного сохранения создаётся запись новой библиотеки
+    // и выполняется переключение worker.
+    try {
+      await flushGalleryState();
+    } catch (e) {
+      throw new Error("не удалось сохранить состояние галереи: " + e.message);
+    }
     const library = await managerApi("/libraries", {
       method: "POST", json: { name, data_dir: dataDir }
     });
@@ -161,12 +222,18 @@ $("#library-form").onsubmit = async event => {
     });
     const url = workerUrl(result);
     if (!url) throw new Error("Библиотека создана, но менеджер не вернул корректный адрес worker");
+    galleryTransitionDone = true;
     window.location.href = url;
   } catch (error) {
+    galleryTransitionDone = false;
     $("#library-error").textContent = error.message;
     await refreshLibraryControl();
   } finally {
     libraryOperationInProgress = false;
+    if (!galleryTransitionDone) {
+      gallerySwitching = false;
+      setGalleryControlsBusy(false);
+    }
     confirm.disabled = false;
     confirm.textContent = "Создать и переключиться";
   }
@@ -229,11 +296,32 @@ const jobDetails = job => {
 };
 
 let activeTab = "volumes";
+// Вкладки интерфейса, которые могут быть сохранены как активная для
+// библиотеки: значение хранится в собственном состоянии галереи этой
+// библиотеки (gallery_state_v1 в настройках её worker'а), поэтому при
+// возврате открывается вкладка, на которой пользователь уходил из неё.
+const GALLERY_TABS = ["volumes", "gallery", "jobs"];
+// Пользователь явно переключил вкладку в этой сессии. Только после
+// восстановления или явного переключения payload начинает нести active_tab:
+// дефолтная «volumes» при загрузке страницы не должна затирать сохранённую
+// вкладку до завершения восстановления.
+let galleryTabTouched = false;
 const activeScans = new Map();
+
+function applyTabUi(name) {
+  activeTab = name;
+  document.querySelectorAll("nav button[data-tab]").forEach(x =>
+    x.classList.toggle("active", x.dataset.tab === name));
+  document.querySelectorAll("section").forEach(s =>
+    s.hidden = s.id !== "tab-" + name);
+}
+
 document.querySelectorAll("nav button[data-tab]").forEach(b => b.onclick = async () => {
-  activeTab = b.dataset.tab;
-  document.querySelectorAll("nav button[data-tab]").forEach(x => x.classList.toggle("active", x === b));
-  document.querySelectorAll("section").forEach(s => s.hidden = s.id !== "tab-" + activeTab);
+  // Во время переключения библиотек новая навигация не начинается: иначе
+  // восстановление/загрузка стартовали бы уже после формирования payload.
+  if (galleryLocked()) return;
+  galleryTabTouched = true;
+  applyTabUi(b.dataset.tab);
   try {
     const token = beginNav();
     if (activeTab === "volumes") await loadVolumes(token);
@@ -418,6 +506,27 @@ let navSeq = 0;
 function beginNav() { return ++navSeq; }
 function navStale(token) { return token !== navSeq; }
 
+// Блокировка переключения: gallerySwitching выставляется вызывающим ДО
+// первого await (обработчики выбора/создания библиотеки), поэтому
+// пользовательские изменения заблокированы на всю операцию;
+// galleryTransitionDone означает, что переход подготовлен. Все пути
+// пользовательского изменения состояния галереи обёрнуты в onGalleryChange:
+// под блокировкой новые изменения не запускаются, а идущие цепочки
+// регистрируются в galleryNavInFlight — flushGalleryState дожидается их
+// завершения перед формированием payload, поэтому принудительный PUT
+// содержит последнее полностью согласованное состояние, а не промежуточное.
+const galleryNavInFlight = new Set();
+function galleryLocked() { return gallerySwitching || galleryTransitionDone; }
+function onGalleryChange(handler) {
+  return async (...args) => {
+    if (galleryLocked()) return;
+    const running = handler(...args);
+    galleryNavInFlight.add(running);
+    try { return await running; }
+    finally { galleryNavInFlight.delete(running); }
+  };
+}
+
 // Сброс выделения при смене контекста просмотра (том, корень, папка, режим
 // просмотра): массовые операции не должны случайно применяться к
 // изображениям, выбранным в прежнем контексте.
@@ -576,7 +685,7 @@ async function loadFolders(token) {
     : "Вложенных папок с проиндексированными изображениями нет.";
   up.disabled = G.prefix === G.rootPath;
 }
-$("#f-root").onchange = async () => {
+$("#f-root").onchange = onGalleryChange(async () => {
   const token = beginNav();
   clearGallerySelection();
   const volumeId = $("#f-volume").value;
@@ -588,8 +697,8 @@ $("#f-root").onchange = async () => {
   G.prefix = G.rootPath;
   G.page = 1;
   try { await loadFolders(token); await loadImages(token); } catch (err) { alert(err.message); }
-};
-$("#f-breadcrumb").onclick = async e => {
+});
+$("#f-breadcrumb").onclick = onGalleryChange(async e => {
   const b = e.target.closest("button[data-prefix]");
   if (!b) return;
   const target = b.dataset.prefix;
@@ -598,9 +707,9 @@ $("#f-breadcrumb").onclick = async e => {
   clearGallerySelection();
   G.prefix = target; G.page = 1;
   try { await loadFolders(token); await loadImages(token); } catch (err) { alert(err.message); }
-};
+});
 
-$("#f-volume").onchange = async () => {
+$("#f-volume").onchange = onGalleryChange(async () => {
   const token = beginNav();
   clearGallerySelection();
   G.volumeId = $("#f-volume").value;
@@ -610,8 +719,8 @@ $("#f-volume").onchange = async () => {
     if (G.viewMode === "folders") { await loadRoots(token); await loadFolders(token); }
     await loadImages(token);
   } catch (e) { alert(e.message); }
-};
-$("#f-folder").onchange = async () => {
+});
+$("#f-folder").onchange = onGalleryChange(async () => {
   const value = $("#f-folder").value;
   if (!value) return;
   const token = beginNav();
@@ -620,8 +729,8 @@ $("#f-folder").onchange = async () => {
   G.page = 1;
   try { await loadFolders(token); await loadImages(token); }
   catch (e) { alert(e.message); }
-};
-$("#f-up").onclick = async () => {
+});
+$("#f-up").onclick = onGalleryChange(async () => {
   if (!G.rootId || G.prefix === G.rootPath) return;
   const suffix = G.prefix.slice(G.rootPath.length).replace(/^\/+/, "");
   G.prefix = suffix.includes("/")
@@ -632,30 +741,80 @@ $("#f-up").onclick = async () => {
   G.page = 1;
   try { await loadFolders(token); await loadImages(token); }
   catch (e) { alert(e.message); }
-};
+});
 
 // --- Состояние галереи: восстановление и автосохранение (этап C) ---
 //
 // Состояние хранится на сервере отдельно для каждой библиотеки
 // (GET/PUT /api/gallery/state). Восстанавливается один раз — при первом
 // открытии вкладки «Галерея»: том, корень, папку, режим просмотра,
-// сортировку, направление, фильтр, поиск, затем позицию прокрутки через
-// якорь (anchor_image_id + anchor_offset_px). Все асинхронные шаги
-// защищены navSeq-токеном; устаревшие ответы отбрасываются полностью.
+// сортировку, направление, фильтр, поиск, активную вкладку, затем позицию
+// прокрутки через якорь (anchor_image_id + anchor_offset_px). Все
+// асинхронные шаги защищены navSeq-токеном; устаревшие ответы отбрасываются
+// полностью.
 //
-// Сохранение — только после завершения восстановления, с задержкой
-// (debounce); очередь запросов сериализуется, а тело запроса вычисляется
-// в момент отправки, поэтому запоздавший PUT старого состояния не может
-// перезаписать новое (last-state-wins). При выгрузке страницы
-// актуальное состояние уходит keepalive-запросом (sendBeacon не годится —
-// он умеет только POST).
+// Восстановление и сохранение управляются раздельными флагами (совместное
+// использование одного флага было причиной гонки, исправленной для
+// переключения библиотек):
+//
+//   galleryRestored       — начальное восстановление завершено хотя бы раз
+//                           (обработчик вкладки решает, восстанавливать ли
+//                           снова);
+//   galleryRestoreRunning — начальное восстановление сейчас выполняется;
+//   gallerySaveReady      — сохранение разрешено. Открывается и после
+//                           успешного восстановления, и после прерванного
+//                           пользовательской навигацией восстановления
+//                           (abandonGalleryRestore): иначе сохранение
+//                           оставалось заблокированным до конца сессии;
+//   galleryTransitionDone — переход к другой библиотеке подготовлен:
+//                           состояние сохранено в БД старой библиотеки, и
+//                           ни debounce, ни pagehide больше не сохраняют;
+//   gallerySwitching      — переключение выполняется: блокировка ставится
+//                           ДО первого await операции и запрещает всем
+//                           путям пользовательского изменения состояния
+//                           галереи (обработчики через onGalleryChange,
+//                           контролы через setGalleryControlsBusy);
+//   galleryTabTouched     — пользователь явно переключил вкладку в этой
+//                           сессии (объявлен рядом с activeTab). Только
+//                           после этого или после завершения восстановления
+//                           payload несёт active_tab: дефолтная «volumes»
+//                           при загрузке страницы не затирает сохранённую
+//                           вкладку библиотеки до восстановления.
+//
+// Если пользовательская навигация прерывает начальное восстановление,
+// устаревшее восстановление не меняет флаги, DOM и G.* актуальной
+// навигации; сохранённое состояние остаётся на сервере. Сохранение
+// разблокируется, и по завершении актуальной навигации оно сохраняет
+// фактическое состояние.
+//
+// Сохранение — с задержкой (debounce); очередь запросов сериализуется, а
+// тело запроса вычисляется в момент отправки, поэтому запоздавший PUT
+// старого состояния не может перезаписать новое (last-state-wins). Перед
+// переключением на другую библиотеку flushGalleryState() гарантированно
+// сохраняет текущее состояние в БД старой библиотеки до её остановки, и
+// только затем выполняется переключение. Блокировка переключения
+// (gallerySwitching) ставится вызывающим ДО первого await и запрещает всем
+// путям изменения состояния галереи: flushGalleryState дожидается идущего
+// восстановления и запущенных пользовательских навигационных цепочек
+// (galleryNavInFlight), отменяет debounce и лишь затем формирует payload —
+// в принудительный PUT попадает последнее полностью согласованное
+// состояние, а не промежуточное. При ошибке сохранения вызывающий снимает
+// блокировку, отменяет переключение, и старая библиотека продолжает
+// работать; при создании библиотеки ошибка сохранения означает, что новая
+// запись не создаётся вовсе. При выгрузке страницы актуальное состояние
+// уходит keepalive-запросом (sendBeacon не годится — он умеет только POST).
 //
 // Известные ограничения интерфейса: направление (asc/desc) не имеет
 // отдельного контрола и хранится в G.direction; серверная сортировка
 // «scanned» в выпадающем списке отсутствует, поэтому при восстановлении
 // заменяется на текущее значение («name»).
 
-let galleryRestored = false;        // восстановление завершено хотя бы раз
+let galleryRestored = false;        // начальное восстановление завершено хотя бы раз
+let galleryRestoreRunning = false;  // начальное восстановление сейчас выполняется
+let galleryRestorePromise = null;   // промис текущего восстановления (его ждёт переключение)
+let gallerySaveReady = false;       // сохранение разрешено
+let galleryTransitionDone = false;  // переход к другой библиотеке подготовлен
+let gallerySwitching = false;       // переключение выполняется: блокирует все пользовательские изменения галереи
 let galleryAnchorHold = false;      // во время восстановления якорем владеет restoreGalleryState
 let galleryAnchor = { imageId: null, offsetPx: 0 };
 let gallerySaveTimer = null;
@@ -687,7 +846,7 @@ function selectHasOption(sel, value) {
 }
 
 function galleryPayload() {
-  return {
+  const payload = {
     version: GALLERY_STATE_VERSION,
     volume_id: G.volumeId || $("#f-volume").value || null,
     root_id: G.rootId || null,
@@ -700,10 +859,27 @@ function galleryPayload() {
     anchor_image_id: galleryAnchor.imageId,
     anchor_offset_px: galleryAnchor.offsetPx,
   };
+  // Активная вкладка включается только когда она достоверно относится к
+  // этой сессии: восстановление завершено либо пользователь явно переключил
+  // вкладку. Иначе дефолтная «volumes», установленная при загрузке страницы,
+  // затирала бы сохранённую вкладку библиотеки до восстановления. Сервер
+  // объединяет payload с текущим состоянием, поэтому отсутствующее поле
+  // сохраняет прежнее значение.
+  if (galleryRestored || galleryTabTouched) payload.active_tab = activeTab;
+  return payload;
+}
+
+function galleryStateWorthSaving() {
+  // Сохранённое состояние восстановлено либо у галереи есть реальный
+  // контекст просмотра (выбранный носитель). Иначе снимок дефолтный/пустой
+  // и только затрёт сохранённое состояние, ничего не добавив (например,
+  // переключение сразу после открытия вкладки, до завершения восстановления).
+  return galleryRestored || !!G.volumeId;
 }
 
 function scheduleGallerySave() {
-  if (!AUTHED || !galleryRestored) return;
+  if (!AUTHED || !gallerySaveReady || gallerySwitching || galleryTransitionDone) return;
+  if (!galleryStateWorthSaving()) return;
   clearTimeout(gallerySaveTimer);
   gallerySaveTimer = setTimeout(() => {
     // Тело вычисляется в момент отправки: если за время ожидания состояние
@@ -716,7 +892,11 @@ function scheduleGallerySave() {
 }
 
 window.addEventListener("pagehide", () => {
-  if (!AUTHED || !galleryRestored) return;
+  // После подготовленного перехода (flushGalleryState + /switch) состояние
+  // уже лежит в БД старой библиотеки, а этот порт слушает worker новой —
+  // повторный PUT не нужен и ушёл бы не туда.
+  if (!AUTHED || !gallerySaveReady || galleryTransitionDone) return;
+  if (!galleryStateWorthSaving()) return;
   clearTimeout(gallerySaveTimer);
   gallerySaveQueue = gallerySaveQueue.then(() =>
     fetch("/api/gallery/state", {
@@ -727,6 +907,40 @@ window.addEventListener("pagehide", () => {
     })
   ).catch(() => {});
 });
+
+// Гарантированное сохранение перед переключением на другую библиотеку:
+// старый worker должен получить актуальное состояние до остановки.
+// Вызывающий выставляет gallerySwitching ДО первого await — пользовательские
+// изменения уже заблокированы. Здесь дожидются идущее начальное восстановление
+// и все запущенные пользовательские навигационные цепочки (galleryNavInFlight:
+// под блокировкой новые не могут начаться), отменяется ожидающий debounce,
+// ожидается очередь сохранений, и только затем отправляется актуальный payload
+// немедленным запросом — в PUT попадает последнее полностью согласованное
+// состояние, а не промежуточное. Тело вычисляется в момент отправки, поэтому
+// запоздавший PUT из очереди не перезапишет более новое состояние старым
+// снимком. При ошибке бросает исключение: вызывающий отменяет переключение и
+// снимает блокировку, старая библиотека остаётся активной. Возвращает true,
+// если состояние отправлено, false — если сохранять было нечего (дефолтный
+// снимок не трогает сохранённое).
+async function flushGalleryState() {
+  if (galleryRestorePromise) {
+    try { await galleryRestorePromise; } catch { /* ошибку восстановления показывает его вызывающий */ }
+  }
+  // Под блокировкой новые пользовательские навигации не запускаются
+  // (обработчики отклоняются), поэтому ожидания снимка идущих цепочек
+  // достаточно; цикл — страховка на цепочки, завершающиеся сразу после
+  // снимка.
+  while (galleryNavInFlight.size) {
+    await Promise.allSettled(Array.from(galleryNavInFlight));
+  }
+  clearTimeout(gallerySaveTimer);
+  await gallerySaveQueue;
+  if (!AUTHED || !gallerySaveReady || !galleryStateWorthSaving()) return false;
+  await gallerySaveQueue.then(() =>
+    api("/api/gallery/state", { method: "PUT", json: galleryPayload() })
+  );
+  return true;
+}
 
 function updateGalleryAnchorFromViewport() {
   // Якорь — верхняя карточка, не ушедшая полностью за верхний край окна.
@@ -757,7 +971,7 @@ function bindGalleryScrollSave() {
   if (galleryScrollBound) return;
   galleryScrollBound = true;
   window.addEventListener("scroll", () => {
-    if (!AUTHED || !galleryRestored || activeTab !== "gallery") return;
+    if (!AUTHED || !gallerySaveReady || galleryRestoreRunning || activeTab !== "gallery") return;
     updateGalleryAnchorFromViewport();
     scheduleGallerySave();
   }, { passive: true });
@@ -770,17 +984,64 @@ function applyGalleryViewMode(mode) {
   $("#folder-controls").hidden = mode !== "folders";
 }
 
+function enableGallerySaving() {
+  // Открывает разрешение на сохранение и привязывает сохранение по
+  // прокрутке. Вызывается и после успешного восстановления, и после
+  // прерванного навигацией — сохранение не должно оставаться заблокированным
+  // до конца сессии.
+  gallerySaveReady = true;
+  bindGalleryScrollSave();
+}
+
+function abandonGalleryRestore() {
+  // начальное восстановление прервано новой навигацией (действием
+  // пользователя или новой попыткой восстановления). Сохранённое состояние
+  // не применяется и остаётся на сервере; флаги, DOM и G.* актуальной
+  // навигации не трогаются. Сохранение разблокируется: по завершении
+  // актуальной навигации хук loadImages сохранит фактическое состояние.
+  enableGallerySaving();
+}
+
 async function restoreGalleryState() {
   const token = beginNav();
+  galleryRestoreRunning = true;
+  const running = runGalleryRestore(token).finally(() => {
+    galleryRestoreRunning = false;
+    if (galleryRestorePromise === running) galleryRestorePromise = null;
+  });
+  galleryRestorePromise = running;
+  try {
+    await running;
+  } catch (e) {
+    // Восстановление упало с ошибкой, и новую навигацию не начиналось:
+    // сохранение не блокируем на всю сессию — сохранённое состояние
+    // остаётся на сервере, сохранение откроет следующее действие
+    // пользователя.
+    if (!navStale(token) && !gallerySaveReady) enableGallerySaving();
+    throw e;
+  }
+}
+
+async function runGalleryRestore(token) {
   let saved = null;
   try { saved = await api("/api/gallery/state"); } catch (e) { saved = null; }
-  if (navStale(token)) return;
+  if (navStale(token)) return abandonGalleryRestore();
   if (!saved || typeof saved !== "object") saved = {};
+
+  // 0. Вкладка: сохранённая вкладка применяется, только если пользователь
+  //    с момента загрузки страницы не переключал вкладку явно (явный клик —
+  //    более свежее намерение). Если сохранённого значения в интерфейсе уже
+  //    нет, остаётся текущая вкладка (безопасное значение по умолчанию).
+  if (!galleryTabTouched) {
+    const savedTab = typeof saved.active_tab === "string" ? saved.active_tab : "";
+    if (savedTab && savedTab !== activeTab && GALLERY_TABS.includes(savedTab))
+      applyTabUi(savedTab);
+  }
 
   // 1. Том: сохранённый, если он ещё есть в списке; иначе первый доступный
   //    (безопасное значение по умолчанию, как и при первом запуске).
   const volumes = (await loadVolumes(token)) || [];
-  if (navStale(token)) return;
+  if (navStale(token)) return abandonGalleryRestore();
   if (volumes.length) {
     const volume = volumes.find(v => v.id === saved.volume_id) || volumes[0];
     $("#f-volume").value = volume.id;
@@ -794,7 +1055,7 @@ async function restoreGalleryState() {
   G.rootId = typeof saved.root_id === "string" ? saved.root_id : "";
   G.rootPath = ""; G.prefix = "";
   await loadRoots(token);
-  if (navStale(token)) return;
+  if (navStale(token)) return abandonGalleryRestore();
   if (typeof saved.prefix === "string" && saved.root_id === G.rootId && G.rootPath &&
       (saved.prefix === G.rootPath || saved.prefix.startsWith(G.rootPath + "/"))) {
     G.prefix = saved.prefix;
@@ -834,7 +1095,7 @@ async function restoreGalleryState() {
     rp.set("image_id", anchorId);
     let rank = null;
     try { rank = (await api("/api/gallery/rank?" + rp)).rank; } catch (e) { rank = null; }
-    if (navStale(token)) return;
+    if (navStale(token)) return abandonGalleryRestore();
     if (typeof rank === "number" && rank >= 0) {
       page = Math.floor(rank / G.pageSize) + 1;
       galleryAnchor = { imageId: anchorId, offsetPx: Number(saved.anchor_offset_px) || 0 };
@@ -850,13 +1111,13 @@ async function restoreGalleryState() {
   try {
     if (viewMode === "folders") await loadFolders(token);
     await loadImages(token);
-    if (navStale(token)) return;
+    if (navStale(token)) return abandonGalleryRestore();
     scrollToGalleryAnchor();
   } finally {
     galleryAnchorHold = false;
   }
   galleryRestored = true;
-  bindGalleryScrollSave();
+  enableGallerySaving();
   // 7. Очистить неактуальный якорь на сервере, чтобы он не всплывал снова.
   if (anchorCleared) scheduleGallerySave();
 }
@@ -937,14 +1198,16 @@ async function loadImages(token) {
   // Завершившуюся отрисовку использует и автосохранение состояния галереи:
   // якорь пересчитывается по реально видимой карточке, отправка — с задержкой.
   // Во время восстановления якорем владеет restoreGalleryState, поэтому
-  // сохранение по отрисовке откладывается до его конца.
-  if (AUTHED && galleryRestored && !galleryAnchorHold && activeTab === "gallery") {
+  // сохранение по отрисовке откладывается до его конца; после прерванного
+  // навигацией восстановления сохранение разрешено и срабатывает на этой
+  // отрисовке.
+  if (AUTHED && gallerySaveReady && !galleryRestoreRunning && !galleryAnchorHold && activeTab === "gallery") {
     updateGalleryAnchorFromViewport();
     scheduleGallerySave();
   }
 }
-$("#f-apply").onclick = async () => { const token = beginNav(); G.page = 1; try { if (G.viewMode === "folders") await loadFolders(token); await loadImages(token); } catch (e) { alert(e.message); } };
-$("#f-view-all").onclick = async () => {
+$("#f-apply").onclick = onGalleryChange(async () => { const token = beginNav(); G.page = 1; try { if (G.viewMode === "folders") await loadFolders(token); await loadImages(token); } catch (e) { alert(e.message); } });
+$("#f-view-all").onclick = onGalleryChange(async () => {
   const token = beginNav();
   G.viewMode = "all";
   $("#f-view-all").classList.add("active"); $("#f-view-folders").classList.remove("active");
@@ -952,8 +1215,8 @@ $("#f-view-all").onclick = async () => {
   clearGallerySelection();
   G.page = 1;
   try { await loadImages(token); } catch (e) { status(e.message); }
-};
-$("#f-view-folders").onclick = async () => {
+});
+$("#f-view-folders").onclick = onGalleryChange(async () => {
   const token = beginNav();
   G.viewMode = "folders";
   $("#f-view-folders").classList.add("active"); $("#f-view-all").classList.remove("active");
@@ -961,7 +1224,7 @@ $("#f-view-folders").onclick = async () => {
   clearGallerySelection();
   G.page = 1;
   try { await loadRoots(token); await loadFolders(token); await loadImages(token); } catch (e) { status(e.message); }
-};
+});
 $("#f-q").addEventListener("keydown", e => {
   if (e.key === "Enter") { e.preventDefault(); $("#f-apply").click(); }
 });
@@ -1179,8 +1442,11 @@ $("#semantic-clear").onclick = () => {
   $("#grid").hidden = false;
   document.querySelector(".pager").hidden = false;
 };
-$("#pg-prev").onclick = () => { if (G.page > 1) { G.page--; loadImages(); } };
-$("#pg-next").onclick = () => { if (G.page * G.pageSize < G.total) { G.page++; loadImages(); } };
+// Пагинация меняет видимую страницу и якорь — это изменение состояния
+// галереи: обёртка блокирует его во время переключения и регистрирует
+// цепочку для flushGalleryState.
+$("#pg-prev").onclick = onGalleryChange(async () => { if (G.page > 1) { G.page--; await loadImages(); } });
+$("#pg-next").onclick = onGalleryChange(async () => { if (G.page * G.pageSize < G.total) { G.page++; await loadImages(); } });
 
 const V = { idx: 0, items: G.items, gallery: true, scale: 1, tx: 0, ty: 0, drag: null };
 function vTransform() {
@@ -1324,7 +1590,9 @@ $("#viewer-similar").onclick = async () => {
   }
 };
 $("#viewer-close").onclick = closeViewer;
-$("#viewer-open-folder").onclick = async () => {
+// «Открыть папку» меняет том, корень, префикс, режим и страницу галереи —
+// это путь изменения состояния: под блокировкой переключения не запускается.
+$("#viewer-open-folder").onclick = onGalleryChange(async () => {
   // The viewer displays V.items; for search results that list is not the
   // gallery list, so indexing into G.items would open the wrong folder.
   const item = V.items[V.idx];
@@ -1390,11 +1658,11 @@ $("#viewer-open-folder").onclick = async () => {
     $("#folder-controls").hidden = false;
 
     if (activeTab !== "gallery") {
-      activeTab = "gallery";
-      document.querySelectorAll('nav button[data-tab]').forEach(button =>
-        button.classList.toggle("active", button.dataset.tab === "gallery"));
-      document.querySelectorAll("section").forEach(section =>
-        section.hidden = section.id !== "tab-gallery");
+      // Переход на вкладку галереи по действию пользователя («открыть
+      // папку» из просмотрщика) — такое переключение фиксируется, чтобы
+      // сохранённая вкладка библиотеки обновила значение.
+      galleryTabTouched = true;
+      applyTabUi("gallery");
     }
     $("#viewer").hidden = true;
     await loadFolders(token);
@@ -1404,8 +1672,12 @@ $("#viewer-open-folder").onclick = async () => {
   } catch (err) {
     status("Не удалось открыть папку: " + err.message);
   }
-};
-const safeVStep = d => vStep(d).catch(err => status("Не удалось перейти к изображению: " + err.message));
+});
+// Переход просмотрщика через границу страницы меняет G.page и перезагружает
+// список — тоже изменение состояния галереи: под блокировкой не запускается,
+// а запущенная цепочка видна flushGalleryState.
+const trackedVStep = onGalleryChange(vStep);
+const safeVStep = d => trackedVStep(d).catch(err => status("Не удалось перейти к изображению: " + err.message));
 $("#viewer-prev").onclick = () => safeVStep(-1);
 $("#viewer-next").onclick = () => safeVStep(1);
 document.addEventListener("keydown", e => {
@@ -1496,5 +1768,31 @@ setInterval(async () => {
     if (!AUTHED) await showLogin();
     await loadVolumes(beginNav());
     await refreshLibraryControl();
+    await restoreInitialTab();
   } catch (e) { status(e.message); }
 })();
+
+// При загрузке страницы применяется сохранённая активная вкладка этой
+// библиотеки. Вкладка хранится в собственном состоянии галереи библиотеки
+// (каждый worker держит свой снимок gallery_state_v1), поэтому возврат в
+// библиотеку открывает вкладку, на которой пользователь уходил из неё.
+// Нет сохранённого состояния, оно не пришло или сохранённая вкладка в
+// интерфейсе больше не существует — остаётся вкладка по умолчанию
+// («volumes»). Здесь флаг galleryTabTouched не выставляется: применяется
+// сохранённое значение, а не новое намерение пользователя.
+async function restoreInitialTab() {
+  let saved = null;
+  try { saved = await api("/api/gallery/state"); } catch (e) { return; }
+  if (!saved || typeof saved !== "object") return;
+  const tab = typeof saved.active_tab === "string" ? saved.active_tab : "";
+  if (!tab || !GALLERY_TABS.includes(tab)) return;
+  if (tab === "gallery") {
+    // Пользователь ушёл на вкладке галереи: применяем вкладку и сразу
+    // восстанавливаем галерею, иначе осталась бы пустая секция.
+    applyTabUi("gallery");
+    restoreGalleryState().catch(e => status(e.message));
+    return;
+  }
+  if (tab !== activeTab) applyTabUi(tab);
+  if (tab === "jobs") loadJobs().catch(e => status(e.message));
+}
