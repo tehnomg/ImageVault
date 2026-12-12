@@ -29,6 +29,11 @@ FORCE_STOP_TIMEOUT_SECONDS = 5.0
 MANAGER_SERVICE = "imagevault-manager"
 # Non-zero, distinct exit code: the manager port is held by a foreign process.
 PORT_BUSY_EXIT_CODE = 71
+# A second launch that finds the lock held may be racing the first manager's
+# last-library restore (lock taken before the port is opened). Wait this long
+# for /health to appear before declaring the first manager stuck.
+MANAGER_JOIN_WAIT_SECONDS = 30.0
+MANAGER_JOIN_POLL_SECONDS = 0.5
 
 
 class ManagerError(RuntimeError):
@@ -147,6 +152,14 @@ def pid_alive(pid: int | None) -> bool:
         return False
 
 
+class ExclusiveAddressUseError(ManagerError):
+    """The platform refused the exclusive-address guard.
+
+    Raised instead of silently continuing: a manager without the guard can
+    share its port with a second instance, so the user must be told.
+    """
+
+
 class _ExclusiveHTTPServer(ThreadingHTTPServer):
     """HTTP server that fails instead of silently sharing its port.
 
@@ -154,17 +167,32 @@ class _ExclusiveHTTPServer(ThreadingHTTPServer):
     port that is already listening, producing two "owners" of 8764. With
     SO_EXCLUSIVEADDRUSE the second bind fails with OSError, which serve()
     turns into a clear error message.
+
+    allow_reuse_address is forced off: the base HTTPServer enables
+    SO_REUSEADDR in TCPServer.server_bind(), and on Windows re-enabling it
+    next to SO_EXCLUSIVEADDRUSE is exactly the ambiguity we remove.
+    A failure to set the option propagates as ExclusiveAddressUseError —
+    the server must not claim the guard works when it does not.
     """
 
     daemon_threads = True
+    allow_reuse_address = False
 
     def server_bind(self) -> None:
         if os.name == "nt":
-            so_exclusiveaddruse = 15  # winsock SIO constant, not in socket module
+            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if exclusive is None:
+                raise ExclusiveAddressUseError(
+                    "socket.SO_EXCLUSIVEADDRUSE отсутствует в этом Python; "
+                    "защита порта менеджера от второго экземпляра не может быть включена"
+                )
             try:
-                self.socket.setsockopt(socket.SOL_SOCKET, so_exclusiveaddruse, 1)
-            except OSError:
-                pass
+                self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+            except OSError as exc:
+                raise ExclusiveAddressUseError(
+                    f"Windows отклонил SO_EXCLUSIVEADDRUSE ({exc}); "
+                    "защита порта менеджера от второго экземпляра не может быть включена"
+                ) from exc
         super().server_bind()
 
 
@@ -665,6 +693,19 @@ def restore_last_library(manager: WorkerManager,
         return exc
 
 
+def _attach_to_running_manager(host: str, port: int, *, open_browser: bool) -> None:
+    """Join an already-running manager: report it, open the browser, return."""
+    owner = probe_manager(host, port) or {}
+    status = fetch_manager_status(host, port) or {}
+    target = "/gallery" if status.get("running") else "/"
+    log.info(
+        "ImageVault manager is already running (pid=%s); opening %s%s",
+        owner.get("pid"), host, target,
+    )
+    if open_browser:
+        webbrowser.open(f"http://{host}:{port}{target}")
+
+
 def serve(host: str = "127.0.0.1", port: int = 8764,
           registry_dir: Path | None = None, *, open_browser: bool = True) -> None:
     if host not in ("127.0.0.1", "localhost", "::1"):
@@ -673,24 +714,27 @@ def serve(host: str = "127.0.0.1", port: int = 8764,
     lock = ManagerLock(registry.directory)
 
     # Single-instance guard: probe the port first, then take the lock.
-    existing = probe_manager(host, port)
-    if existing is not None:
-        owner = existing.get("pid")
-        status = fetch_manager_status(host, port) or {}
-        target = "/gallery" if status.get("running") else "/"
-        log.info(
-            "ImageVault manager is already running (pid=%s); opening %s%s",
-            owner, host, target,
-        )
-        if open_browser:
-            webbrowser.open(f"http://{host}:{port}{target}")
+    if probe_manager(host, port) is not None:
+        _attach_to_running_manager(host, port, open_browser=open_browser)
         return
     if not lock.acquire():
         owner = ManagerLock.owner_pid(lock.path)
         if owner is not None and pid_alive(owner):
+            # The first manager may still be restoring its last library and
+            # has not opened the port yet (it holds the lock from the very
+            # start). Wait for /health instead of reporting a false failure,
+            # and never start a second worker in this window.
+            deadline = time.monotonic() + MANAGER_JOIN_WAIT_SECONDS
+            while time.monotonic() < deadline:
+                if probe_manager(host, port) is not None:
+                    _attach_to_running_manager(host, port, open_browser=open_browser)
+                    return
+                time.sleep(MANAGER_JOIN_POLL_SECONDS)
             raise SystemExit(
-                f"Менеджер библиотек уже запущен (pid {owner}), но порт {port} не отвечает. "
-                "Возможно, он слушает другой порт или завис — дождитесь его или завершите процесс."
+                f"Менеджер библиотек запускается (pid {owner}), но за "
+                f"{int(MANAGER_JOIN_WAIT_SECONDS)} с не открыл порт {port}. "
+                "Возможно, восстановление последней библиотеки зависло — "
+                "дождитесь его или завершите процесс с этим pid."
             )
         raise SystemExit(
             f"Менеджер библиотек занят процессом (pid {owner}) на порту {port}, "
@@ -704,6 +748,8 @@ def serve(host: str = "127.0.0.1", port: int = 8764,
         handler = type("ManagerHandler", (_ManagerHandler,), {"manager": manager})
         try:
             server = _ExclusiveHTTPServer((host, port), handler)
+        except ExclusiveAddressUseError as exc:
+            raise SystemExit(str(exc)) from exc
         except OSError as exc:
             raise SystemExit(
                 f"Порт {port} занят другим процессом (не менеджером ImageVault): {exc}. "

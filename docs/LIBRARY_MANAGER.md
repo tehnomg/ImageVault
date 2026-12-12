@@ -23,6 +23,15 @@ The manager listens on `http://127.0.0.1:8764`. It is a single instance:
    manager can never silently share 8764. A foreign (non-ImageVault) process
    on the port produces a clear "port occupied" error instead of a hang.
 
+There is a brief window in step 2→3: the first manager holds the lock while it
+restores the last-used library, before the port is open. A second launch that
+falls inside this window finds the lock held but `/health` not yet answering,
+so it does not report a false failure. It waits (bounded, `MANAGER_JOIN_WAIT_SECONDS`)
+for `/health` to appear, then attaches and exits normally; it never starts a
+second worker and never steals or removes the first manager's lock. If the
+owner is alive but the port never opens within the timeout, it reports a clear
+diagnostic naming the owner pid and the cause.
+
 It attempts to restore the registry's last-used library at startup and opens
 the browser at that library's gallery. If the registry is empty (first run) or
 the last-used library cannot start (disk offline, database lock conflict), the

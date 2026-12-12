@@ -424,6 +424,123 @@ def test_serve_reports_foreign_port_occupant(tmp_path):
         assert "занят" in str(exit_info.value)
 
 
+# ---------------------------------------------------------------- exclusive port ownership
+
+def test_exclusive_bind_rejects_second_server_while_first_serves(tmp_path):
+    """Реальное поведение сокета: второй bind отклоняется, первый обслуживает."""
+    from launcher.manager import _ExclusiveHTTPServer
+
+    # Повторное использование адреса исключено на уровне класса.
+    assert _ExclusiveHTTPServer.allow_reuse_address is False
+
+    registry = LibraryRegistry(tmp_path / "settings")
+    manager = WorkerManager(registry)
+    handler = type("BindConflictHandler", (_ManagerHandler,), {"manager": manager})
+    first = _ExclusiveHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=first.serve_forever, daemon=True)
+    thread.start()
+    port = first.server_port
+    try:
+        payload = probe_manager("127.0.0.1", port, timeout=2.0)
+        assert payload is not None  # первый экземпляр слушает
+        # Второй bind на тот же адрес и порт гарантированно завершается отказом.
+        with pytest.raises(OSError):
+            _ExclusiveHTTPServer(("127.0.0.1", port), handler)
+        # Первый продолжает обслуживать /health после отказа второго.
+        payload = probe_manager("127.0.0.1", port, timeout=2.0)
+        assert payload is not None
+    finally:
+        first.shutdown()
+        first.server_close()
+        thread.join(timeout=2)
+
+
+# ---------------------------------------------------------------- second-launch race
+
+def test_second_launch_waits_for_slow_restore_and_attaches(tmp_path, monkeypatch):
+    """Второй запуск в окне восстановления дожидается /health и подключается."""
+    import launcher.manager as manager_module
+
+    restore_started = threading.Event()
+
+    def slow_restore(mgr, reg):
+        restore_started.set()
+        time.sleep(3.0)  # искусственная задержка восстановления библиотеки
+        return None
+
+    monkeypatch.setattr(manager_module, "restore_last_library", slow_restore)
+
+    created_servers = []
+    real_server_class = manager_module._ExclusiveHTTPServer
+
+    class SpyServer(real_server_class):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created_servers.append(self)
+
+    monkeypatch.setattr(manager_module, "_ExclusiveHTTPServer", SpyServer)
+
+    worker_inits = []
+    real_init = manager_module.WorkerManager.__init__
+
+    def counting_init(self, *args, **kwargs):
+        worker_inits.append(self)
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(manager_module.WorkerManager, "__init__", counting_init)
+
+    registry_dir = tmp_path / "reg"
+    host = "127.0.0.1"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind((host, 0))
+        port = probe.getsockname()[1]
+
+    first_thread = threading.Thread(
+        target=serve, args=(host, port, registry_dir),
+        kwargs={"open_browser": False}, daemon=True,
+    )
+    first_thread.start()
+    assert restore_started.wait(timeout=5.0)
+    time.sleep(0.3)  # первый держит lock, но порт ещё не открыт
+    assert probe_manager(host, port, timeout=1.0) is None
+
+    # Второй запуск попадает в это окно: он должен дождаться и подключиться.
+    start = time.monotonic()
+    serve(host, port, registry_dir=registry_dir, open_browser=False)
+    elapsed = time.monotonic() - start
+    assert elapsed < 20.0
+    assert len(worker_inits) == 1  # второй worker не запускался
+    assert probe_manager(host, port, timeout=2.0) is not None  # первый жив
+
+    created_servers[0].shutdown()
+    first_thread.join(timeout=10.0)
+    assert not first_thread.is_alive()
+
+
+def test_second_launch_reports_stuck_owner_after_timeout(tmp_path, monkeypatch):
+    """Владелец блокировки жив, но /health так и не появился — понятная диагностика."""
+    import launcher.manager as manager_module
+
+    monkeypatch.setattr(manager_module, "MANAGER_JOIN_WAIT_SECONDS", 1.0)
+    monkeypatch.setattr(manager_module, "MANAGER_JOIN_POLL_SECONDS", 0.2)
+
+    registry = LibraryRegistry(tmp_path / "reg")
+    holder = ManagerLock(registry.directory)
+    assert holder.acquire()  # имитируем первый менеджер до открытия порта
+    host = "127.0.0.1"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind((host, 0))
+        port = probe.getsockname()[1]
+    try:
+        with pytest.raises(SystemExit) as exit_info:
+            serve(host, port, registry_dir=registry.directory, open_browser=False)
+        message = str(exit_info.value)
+        assert "pid" in message
+        assert "не открыл порт" in message
+    finally:
+        holder.release()
+
+
 # ---------------------------------------------------------------- app.py startup contract
 
 def test_app_lifespan_lock_conflict_sets_startup_error(tmp_path):
