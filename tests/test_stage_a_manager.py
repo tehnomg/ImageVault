@@ -11,6 +11,7 @@ import http.client
 import json
 import os
 import socket
+import subprocess
 import threading
 import time
 import urllib.error
@@ -42,9 +43,33 @@ from launcher.registry import LibraryRegistry
 class _FakeProcess:
     def __init__(self, pid=101):
         self.pid = pid
+        self.stopped = False
 
     def poll(self):
         return None
+
+    def wait(self, timeout=None):
+        self.stopped = True
+        return 0
+
+
+class _NeverStopProcess:
+    """Worker that survives terminate/kill: stop always fails."""
+
+    def __init__(self, pid=889):
+        self.pid = pid
+
+    def poll(self):
+        return None
+
+    def wait(self, timeout=None):
+        raise subprocess.TimeoutExpired(cmd="worker", timeout=timeout)
+
+    def terminate(self):
+        pass
+
+    def kill(self):
+        pass
 
 
 def _start_manager_server(tmp_path, manager):
@@ -79,7 +104,7 @@ def _get_raw(base, path):
 
 # ---------------------------------------------------------------- registry.detach
 
-def test_registry_detach_keeps_files_and_supports_reregistration(tmp_path):
+def test_registry_detach_keeps_entry_and_files(tmp_path):
     registry = LibraryRegistry(tmp_path / "settings")
     first_dir = tmp_path / "first"
     first_dir.mkdir()
@@ -96,26 +121,51 @@ def test_registry_detach_keeps_files_and_supports_reregistration(tmp_path):
     registry.mark_used(second["id"])
     assert registry.last_used()["id"] == second["id"]
 
-    # Отключение не активной библиотеки: last_used не меняется.
+    # Отключение не активной библиотеки: запись остаётся, state=detached.
     registry.detach(first["id"])
-    assert [item["id"] for item in registry.list_libraries()] == [second["id"]]
+    items = registry.list_libraries()
+    assert [item["id"] for item in items] == [first["id"], second["id"]]
+    assert items[0]["state"] == "detached"
+    assert items[1]["state"] == "connected"
     assert registry.last_used()["id"] == second["id"]
     assert db_path.read_bytes() == original  # файлы не тронуты
     assert first_dir.is_dir()
 
-    # Отключение активной (последней использованной): роль переходит второй.
+    # Отключение активной (последней использованной): указатель уходит на
+    # подключённые записи; здесь таких нет — None.
     registry.detach(second["id"])
-    assert registry.list_libraries() == []
+    items = registry.list_libraries()
+    assert [item["state"] for item in items] == ["detached", "detached"]
     assert registry.last_used() is None
     assert second_dir.is_dir()
 
-    # Повторная регистрация прежнего каталога: имя и путь свободны.
-    again = registry.register("Первая", first_dir)
-    assert again["id"] != first["id"]
+    # Повторное подключение прежнего каталога: тот же id, state=connected.
+    again = registry.import_library("Первая", first_dir)
+    assert again["id"] == first["id"]
+    assert again["state"] == "connected"
     assert db_path.read_bytes() == original
+
+    # register() на занятый каталог по-прежнему даёт понятную ошибку.
+    with pytest.raises(ValueError, match="already registered"):
+        registry.register("Третья", first_dir)
 
     with pytest.raises(KeyError):
         registry.detach("no-such-id")
+
+
+def test_restore_skips_detached_last_library(tmp_path):
+    registry = LibraryRegistry(tmp_path / "settings")
+    data_dir = tmp_path / "library"
+    data_dir.mkdir()
+    library = registry.register("Отключаемая", data_dir)
+    registry.mark_used(library["id"])
+    registry.detach(library["id"])
+
+    manager = WorkerManager(registry)
+    started = []
+    manager.start = lambda library_id: started.append(library_id) or {"running": True}
+    assert restore_last_library(manager, registry) is None
+    assert started == []
 
 
 # ---------------------------------------------------------------- ManagerLock
@@ -234,7 +284,7 @@ def test_manager_root_always_serves_ui_and_gallery_redirects(tmp_path):
 
 # ---------------------------------------------------------------- detach endpoint
 
-def test_detach_endpoint_removes_registration_without_deleting(tmp_path):
+def test_detach_endpoint_keeps_entry_without_deleting(tmp_path):
     registry = LibraryRegistry(tmp_path / "settings")
     data_dir = tmp_path / "library"
     data_dir.mkdir()
@@ -250,8 +300,10 @@ def test_detach_endpoint_removes_registration_without_deleting(tmp_path):
         assert status == 200
         assert payload["detached"] is True
         assert payload["library"]["id"] == library["id"]
-        assert registry.list_libraries() == []
-        assert registry.get(library["id"]) is None
+        item = registry.get(library["id"])
+        assert item is not None
+        assert item["state"] == "detached"
+        assert [entry["id"] for entry in registry.list_libraries()] == [library["id"]]
         # Ничего не удалено на диске.
         assert db_path.read_bytes() == original
         assert sorted(p.name for p in data_dir.iterdir()) == ["imagevault.db"]
@@ -273,16 +325,44 @@ def test_detach_endpoint_removes_registration_without_deleting(tmp_path):
         thread.join(timeout=2)
 
 
-def test_detach_of_active_library_is_rejected_with_reason(tmp_path):
+def test_detach_of_active_library_stops_worker_then_detaches(tmp_path):
     registry = LibraryRegistry(tmp_path / "settings")
     data_dir = tmp_path / "library"
     data_dir.mkdir()
     library = registry.register("Активная", data_dir)
 
     manager = WorkerManager(registry)
-    manager.process = _FakeProcess(888)
+    process = _FakeProcess(888)
+    manager.process = process
     manager.library = library
-    manager.port = 8767
+    manager.port = None  # у фиктивного worker-а нет endpoint'а shutdown
+
+    server, thread, base = _start_manager_server(tmp_path, manager)
+    try:
+        status, payload = _post(base, "/libraries/detach", {"library_id": library["id"]})
+        assert status == 200
+        assert payload["detached"] is True
+        # Worker остановлен ДО изменения состояния.
+        assert process.stopped is True
+        assert manager.status()["running"] is False
+        assert manager.status()["library"] is None
+        assert registry.get(library["id"])["state"] == "detached"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_detach_of_active_library_failure_keeps_state(tmp_path):
+    registry = LibraryRegistry(tmp_path / "settings")
+    data_dir = tmp_path / "library"
+    data_dir.mkdir()
+    library = registry.register("Активная", data_dir)
+
+    manager = WorkerManager(registry)
+    manager.process = _NeverStopProcess(889)
+    manager.library = library
+    manager.port = None
 
     server, thread, base = _start_manager_server(tmp_path, manager)
     try:
@@ -295,9 +375,9 @@ def test_detach_of_active_library_is_rejected_with_reason(tmp_path):
         with pytest.raises(urllib.error.HTTPError) as error:
             urllib.request.urlopen(request, timeout=5)
         assert error.value.code == 409
-        body = error.value.read().decode("utf-8")
-        assert "активна" in body
-        # Библиотека осталась в реестре и в статусе.
+        # Состояние не изменено: worker не остановлен, запись подключена.
+        assert registry.get(library["id"])["state"] == "connected"
+        assert manager.status()["running"] is True
         status_code, status_payload = _get_raw(base, "/status")[:2]
         assert json.loads(status_payload)["library"]["id"] == library["id"]
     finally:

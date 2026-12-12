@@ -307,6 +307,14 @@ class WorkerManager:
         library = self.registry.get(library_id)
         if library is None:
             raise ManagerError(f"Unknown library id: {library_id}")
+        if library.get("state", "connected") == "detached":
+            # Opening a detached library reattaches it: the invariant is
+            # that a running worker implies a connected state.
+            library = self.registry.reattach(library_id)
+            log.info(
+                "Reattached detached library on open: %s (id=%s)",
+                library.get("name"), library_id,
+            )
         data_dir = Path(library["data_dir"])
         self._validate_library_directory(data_dir)
 
@@ -440,18 +448,25 @@ class WorkerManager:
             return self._start_unlocked(library_id)
 
     def detach(self, library_id: str) -> dict:
-        """Remove a library from the registry; its files stay untouched."""
+        """Mark a library detached; its files and registry entry stay.
+
+        An active library's worker is stopped FIRST and the state changes
+        only after the worker confirms shutdown: a detached library must
+        never keep a running worker. A failed stop leaves the state
+        untouched and surfaces as an error.
+        """
         with self._operation_lock:
+            if self.registry.get(library_id) is None:
+                raise ManagerError(f"Unknown library id: {library_id}")
             if (
                 self.process is not None
                 and self.process.poll() is None
                 and self.library
                 and self.library["id"] == library_id
             ):
-                raise ManagerError(
-                    "Библиотека активна: сначала остановите её worker "
-                    "(кнопка «Остановить worker» или переключение на другую библиотеку)."
-                )
+                # Stops the worker; raises ManagerError (state untouched)
+                # when the worker survives terminate/kill.
+                self._stop_unlocked()
             try:
                 item = self.registry.detach(library_id)
             except KeyError:
@@ -644,7 +659,7 @@ class _ManagerHandler(BaseHTTPRequestHandler):
                         raise ManagerError(
                             f"existing library database was not found: {db_path}"
                         )
-                    result = self.manager.registry.register(name, path)
+                    result = self.manager.registry.import_library(name, path)
                     log.info(
                         "Registered existing library %s at %s (id=%s)",
                         result["name"], result["data_dir"], result["id"],
@@ -684,6 +699,11 @@ def restore_last_library(manager: WorkerManager,
     """
     last_used = registry.last_used()
     if last_used is None:
+        return None
+    if last_used.get("state", "connected") != "connected":
+        # A detached last-used library is not restored automatically;
+        # the user picks another one in the manager UI.
+        log.info("Last-used library %s is detached; skipping restore", last_used["id"])
         return None
     try:
         manager.start(last_used["id"])
