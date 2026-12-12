@@ -52,7 +52,13 @@ function makeEl(name) {
     getBoundingClientRect() {
       return { top: 0, bottom: 100, left: 0, right: 100, width: 100, height: 100 };
     },
-    querySelector(sel) { return elFor(name + " " + sel); },
+    // Кэш вложенных стаби свой для каждого элемента: у карточек галереи
+    // свои .chk/img-стабы, обработчики независимы (как в реальном DOM).
+    querySelector(sel) {
+      if (!t.__qs) t.__qs = new Map();
+      if (!t.__qs.has(sel)) t.__qs.set(sel, makeEl(name + " " + sel));
+      return t.__qs.get(sel);
+    },
     // Управляемый набор вложенных элементов: тест выставляет __qsa(sel)
     // до рендера, чтобы обработчики повесились на известные стабы.
     querySelectorAll(sel) { return t.__qsa ? t.__qsa(sel) : []; },
@@ -321,6 +327,31 @@ function fireDoc(ev, e) { (docListeners[ev] || []).forEach(fn => fn(e)); }
 function fireWin(ev, e) { (winListeners[ev] || []).forEach(fn => fn(e || {})); }
 function fireEl(sel, ev, e) {
   elFor(sel).__listeners.filter(l => l.type === ev).forEach(l => l.fn(e || {}));
+}
+
+// Вызвать именованный обработчик стаба (onclick/ondblclick) с заданными
+// свойствами события (detail, ctrlKey, …). Возвращает false, если обработчик
+// не назначен.
+function fire(el, type, props = {}) {
+  const fn = el["on" + type];
+  if (typeof fn !== "function") return false;
+  fn(Object.assign({ type, stopPropagation() {}, preventDefault() {} }, props));
+  return true;
+}
+
+// Цепочка всплытия: обработчики вызываются от target вверх по chain;
+// stopPropagation в обработчике прекращает всплытие (как в реальном DOM).
+function fireBubble(chain, type, props = {}) {
+  let stopped = false;
+  const ev = Object.assign({
+    type, stopPropagation() { stopped = true; }, preventDefault() {},
+  }, props);
+  for (const node of chain) {
+    const fn = node["on" + type];
+    if (typeof fn === "function") fn(ev);
+    if (stopped) break;
+  }
+  return stopped;
 }
 
 async function waitForInit() {
@@ -1151,10 +1182,14 @@ async function main() {
   assert.ok(cardS8 && typeof cardS8.onclick === "function",
     "карточка галереи отрисована с обработчиком");
   cardS8.click();
+  // Одинарный клик открывает инспектор с задержкой (ожидание двойного клика).
+  await sleep(run("CARD_CLICK_DELAY_MS") + 80);
   await settle(4);
   assert.strictEqual(run("SEARCH.withSample"), true,
     "клик по карточке не переключает активность образца");
   assert.strictEqual(run("inspItem && inspItem.id"), "g1");
+  assert.strictEqual($("#viewer").classList.contains("vis"), false,
+    "одинарный клик по карточке не открывает просмотрщик");
   quietSaving();
 
   // S9. Состояние библиотеки: активность и образец восстанавливаются из
@@ -1206,6 +1241,110 @@ async function main() {
     "повторный клик не пересоздаёт открытый образец");
   assert.strictEqual(run("SEARCH.withSample"), false,
     "активность в совместном поиске по-прежнему переключается кликом");
+  quietSaving();
+
+  // S11. Клики по карточкам галереи: одинарный — инспектор, двойной —
+  // просмотрщик, Ctrl+клик — просмотрщик, чекбокс — только выделение.
+  const DELAY = run("CARD_CLICK_DELAY_MS");
+  st.images = {
+    items: [
+      { id: "g1", filename: "g1.jpg", relative_path: "fotos/g1.jpg",
+        mtime_ns: 1, volume_status: "online", scan_status: "ok" },
+      { id: "g2", filename: "g2.jpg", relative_path: "fotos/g2.jpg",
+        mtime_ns: 1, volume_status: "online", scan_status: "ok" },
+    ],
+    total: 2,
+  };
+  const gridBefore = $("#grid").children.length;
+  await run("loadImages()");
+  const cards = $("#grid").children.slice(gridBefore);
+  assert.strictEqual(cards.length, 2, "две карточки отрисованы");
+  assert.strictEqual(typeof cards[0].onclick, "function", "карточки имеют onclick");
+  assert.strictEqual(typeof cards[0].ondblclick, "function", "карточки имеют ondblclick");
+  // Для syncSelectionMarks список карточек должен быть актуальным
+  // (в R-сценариях gridCards — устаревшие плоские стабы).
+  gridCards = cards;
+  // Исходное состояние: панель закрыта, просмотрщик закрыт, выделения нет.
+  run(`inspItem = null; renderInspector(); G.selection.clear();
+       syncSelectionMarks(); updateSelBar();
+       $("#viewer").classList.remove("vis");`);
+
+  // 1–2. Одинарный клик: инспектор открывается (с задержкой), просмотрщик — нет.
+  fire(cards[0], "click", { detail: 1 });
+  assert.strictEqual($("#viewer").classList.contains("vis"), false,
+    "одинарный клик не открывает просмотрщик");
+  await sleep(DELAY + 80); await settle(2);
+  assert.strictEqual(run("inspItem && inspItem.id"), "g1",
+    "одинарный клик открывает инспектор");
+  assert.strictEqual($("#insp").classList.contains("hidden"), false,
+    "панель инспектора видима");
+  assert.strictEqual($("#viewer").classList.contains("vis"), false,
+    "просмотрщик по-прежнему закрыт");
+
+  // 3. Двойной клик: просмотрщик открывается, отложенный инспектор — нет.
+  run("inspItem = null; renderInspector();");
+  fire(cards[1], "click", { detail: 1 });
+  fire(cards[1], "click", { detail: 2 });
+  assert.ok(fire(cards[1], "dblclick", { detail: 2 }), "ondblclick назначен");
+  await sleep(DELAY + 80); await settle(2);
+  assert.strictEqual($("#viewer").classList.contains("vis"), true,
+    "двойной клик открывает просмотрщик");
+  assert.strictEqual(run("inspItem"), null,
+    "двойной клик не оставляет пользователя в инспекторе");
+
+  // 4. Ctrl+клик: просмотрщик открывается сразу, без ожидания двойного клика.
+  $("#viewer").classList.remove("vis");
+  fire(cards[0], "click", { ctrlKey: true, detail: 1 });
+  assert.strictEqual($("#viewer").classList.contains("vis"), true,
+    "Ctrl+клик открывает просмотрщик");
+  assert.strictEqual(run("inspItem"), null,
+    "Ctrl+клик не открывает инспектор");
+  // Ctrl+двойной клик: просмотрщик не ломается повторными событиями.
+  fire(cards[0], "click", { ctrlKey: true, detail: 1 });
+  fire(cards[0], "click", { ctrlKey: true, detail: 2 });
+  fire(cards[0], "dblclick", { ctrlKey: true, detail: 2 });
+  await sleep(DELAY + 80); await settle(2);
+  assert.strictEqual($("#viewer").classList.contains("vis"), true,
+    "Ctrl+двойной клик оставляет просмотрщик открытым");
+  assert.strictEqual(run("inspItem"), null,
+    "Ctrl+двойной клик не открывает инспектор");
+
+  // 5–6. Чекбокс: только выделение; клик и двойной клик по чекбоксу не
+  // всплывают до карточки (ни инспектор, ни просмотрщик).
+  $("#viewer").classList.remove("vis");
+  const chk = cards[0].querySelector(".chk");
+  assert.ok(fire(chk, "click"), "chk.onclick назначен");
+  assert.strictEqual(run("G.selection.has('g1')"), true,
+    "клик по чекбоксу выделяет карточку");
+  assert.strictEqual(run("G.selection.has('g2')"), false,
+    "выделена только карточка чекбокса");
+  await sleep(DELAY + 80); await settle(2);
+  assert.strictEqual(run("inspItem"), null,
+    "клик по чекбоксу не открывает инспектор");
+  assert.strictEqual($("#viewer").classList.contains("vis"), false,
+    "клик по чекбоксу не открывает просмотрщик");
+  fireBubble([chk, cards[0]], "dblclick", { detail: 2 });
+  assert.strictEqual($("#viewer").classList.contains("vis"), false,
+    "двойной клик по чекбоксу не открывает просмотрщик");
+  assert.strictEqual(run("inspItem"), null,
+    "двойной клик по чекбоксу не открывает инспектор");
+  assert.strictEqual(run("G.selection.has('g1')"), true,
+    "двойной клик по чекбоксу не снимает выделение");
+
+  // 7. После закрытия просмотрщика повторные клики работают корректно.
+  fire(cards[1], "dblclick", { detail: 2 });
+  assert.strictEqual($("#viewer").classList.contains("vis"), true,
+    "двойной клик снова открывает просмотрщик");
+  $("#vClose").click();
+  assert.strictEqual($("#viewer").classList.contains("vis"), false,
+    "просмотрщик закрыт");
+  fire(cards[1], "click", { detail: 1 });
+  await sleep(DELAY + 80); await settle(2);
+  assert.strictEqual(run("inspItem && inspItem.id"), "g2",
+    "одинарный клик после закрытия просмотрщика открывает инспектор");
+  fire(cards[0], "dblclick", { detail: 2 });
+  assert.strictEqual($("#viewer").classList.contains("vis"), true,
+    "двойной клик после закрытия просмотрщика открывает просмотрщик");
   quietSaving();
 
   console.log("ALL WEB APP CHECKS PASSED");

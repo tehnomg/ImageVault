@@ -1297,6 +1297,10 @@ function renderPager() {
   $("#pgNext").disabled = G.page >= pages;
 }
 
+// Задержка одинарного клика по карточке галереи: должна превышать интервал
+// между двумя click-событиями двойного клика (обычно < 250 мс).
+const CARD_CLICK_DELAY_MS = 250;
+
 async function loadImages(token) {
   if (token === undefined) token = navSeq;
   if (navStale(token)) return;
@@ -1381,16 +1385,38 @@ async function loadImages(token) {
         if (btn.dataset.act === "similar") { setMode("sample"); runSearch(); }
       };
     });
-    // Чекбокс выделяет отдельное изображение и не открывает просмотрщик.
-    card.querySelector(".chk").onclick = event => {
+    // Чекбокс выделяет отдельное изображение и не открывает панель или
+    // просмотрщик; двойной клик по чекбоксу не всплывает до карточки.
+    const chk = card.querySelector(".chk");
+    chk.onclick = event => {
       event.stopPropagation();
       if (G.selection.has(it.id)) G.selection.delete(it.id);
       else if (eligibleForSelection(it) && G.selection.size < 500) G.selection.add(it.id);
       syncSelectionMarks();
       updateSelBar();
     };
-    card.onclick = () => {
-      setInspector(it);
+    chk.ondblclick = event => { event.stopPropagation(); };
+    // Одинарный клик открывает инспектор, двойной — просмотрщик. Браузер при
+    // двойном клике присылает два события click перед dblclick, поэтому
+    // одинарный клик откладывается на таймер: если приходит второй click или
+    // dblclick, отложенный открываемый инспектора отменяется. Ctrl+клик
+    // открывает просмотрщик сразу, без ожидания.
+    card.clickTimer = null;
+    card.onclick = event => {
+      if (event.ctrlKey || event.metaKey) {
+        if (card.clickTimer) { clearTimeout(card.clickTimer); card.clickTimer = null; }
+        openViewer(G.items[i], i, G.items);
+        return;
+      }
+      if (card.clickTimer) clearTimeout(card.clickTimer);
+      card.clickTimer = setTimeout(() => {
+        card.clickTimer = null;
+        setInspector(it);
+      }, CARD_CLICK_DELAY_MS);
+    };
+    card.ondblclick = event => {
+      if (card.clickTimer) { clearTimeout(card.clickTimer); card.clickTimer = null; }
+      if (event.ctrlKey || event.metaKey) return; // просмотрщик уже открыт Ctrl-кликом
       openViewer(G.items[i], i, G.items);
     };
     grid.appendChild(card);
