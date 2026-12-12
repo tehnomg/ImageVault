@@ -1612,7 +1612,15 @@ async function openSampleInInspector() {
   const s = SEARCH.sample;
   if (!s) return;
   const key = samplePreviewKey();
-  if (inspItem && inspItem.samplePreviewKey === key) return; // уже открыт
+  if (inspItem && inspItem.samplePreviewKey === key) {
+    // Клик по чипу гарантированно показывает образец справа: если панель
+    // была скрыта кнопкой переключения, возвращаем её видимость.
+    if ($("#insp").classList.contains("hidden")) {
+      $("#insp").classList.remove("hidden");
+      $("#inspToggle").classList.add("on");
+    }
+    return;
+  }
   if (s.image_id) {
     const found = G.items.find(x => x.id === s.image_id);
     const it = found

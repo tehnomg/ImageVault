@@ -1180,6 +1180,34 @@ async function main() {
   assert.strictEqual(run("SEARCH.sample && SEARCH.sample.image_id"), "a1");
   quietSaving();
 
+  // S10. Повторное открытие после скрытия панели: образец открыт в
+  // инспекторе, панель скрыта кнопкой переключения — клик по чипу обязан
+  // снова показать панель (не ранний выход по совпадению ключа).
+  run(`SEARCH.sample = { image_id: "a1", name: "a1.jpg" };
+       SEARCH.withSample = false; SEARCH.mode = "text"; updateSearchUi();
+       $("#insp").classList.remove("hidden");
+       $("#inspToggle").classList.add("on");`);
+  $("#smpThumb").click();
+  assert.strictEqual($("#insp").classList.contains("hidden"), false,
+    "образец открыт в панели");
+  assert.strictEqual(run("inspItem && inspItem.samplePreviewKey"), "local:a1",
+    "инспектор помечен ключом образца");
+  const inspS10 = run("inspItem");
+  $("#inspToggle").click();
+  assert.strictEqual($("#insp").classList.contains("hidden"), true,
+    "кнопка переключения скрывает панель");
+  assert.strictEqual($("#inspToggle").classList.contains("on"), false);
+  $("#smpThumb").click();
+  assert.strictEqual($("#insp").classList.contains("hidden"), false,
+    "клик по чипу снова показывает скрытую панель");
+  assert.strictEqual($("#inspToggle").classList.contains("on"), true,
+    "кнопка панели синхронизирована с видимостью");
+  assert.strictEqual(run("inspItem"), inspS10,
+    "повторный клик не пересоздаёт открытый образец");
+  assert.strictEqual(run("SEARCH.withSample"), false,
+    "активность в совместном поиске по-прежнему переключается кликом");
+  quietSaving();
+
   console.log("ALL WEB APP CHECKS PASSED");
   process.exit(0);
 }
