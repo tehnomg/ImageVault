@@ -53,7 +53,9 @@ function makeEl(name) {
       return { top: 0, bottom: 100, left: 0, right: 100, width: 100, height: 100 };
     },
     querySelector(sel) { return elFor(name + " " + sel); },
-    querySelectorAll() { return []; },
+    // Управляемый набор вложенных элементов: тест выставляет __qsa(sel)
+    // до рендера, чтобы обработчики повесились на известные стабы.
+    querySelectorAll(sel) { return t.__qsa ? t.__qsa(sel) : []; },
     closest() { return null; },
     replaceWith() {},
   };
@@ -972,6 +974,35 @@ async function main() {
   assert.strictEqual($("#wizNext").disabled, false);
   run(`closeOv("ovWizard")`);
   assert.strictEqual($("#ovWizard").classList.contains("vis"), false);
+
+  // ---------------------------------------------------------------
+  // W2. Навигатор: «Добавить диск…», «Открыть» и шаг «Зарегистрируйте
+  // носитель». До исправления эти элементы были мёртвыми; все три должны
+  // открывать существующий мастер подключения.
+  // ---------------------------------------------------------------
+  await run(`$("#navAddDisk").onclick()`);
+  assert.strictEqual($("#ovWizard").classList.contains("vis"), true,
+    "«Добавить диск…» открывает мастер");
+  run(`closeOv("ovWizard")`);
+  await run(`$("#navWizard").onclick()`);
+  assert.strictEqual($("#ovWizard").classList.contains("vis"), true,
+    "«Открыть» открывает мастер");
+  run(`closeOv("ovWizard")`);
+
+  // Новая библиотека (носителей нет): шаг 1 шагов помечен кликабельным
+  // и открывает мастер.
+  const navStepLines = [makeEl("navstepline")];
+  $("#navSteps").__qsa = sel => (sel === ".stepline[data-wiz]" ? navStepLines : []);
+  st.volumes = [];
+  await run("loadVolumes()");
+  assert.ok($("#navSteps").innerHTML.includes("data-wiz"),
+    "шаг «Зарегистрируйте носитель» помечен как кликабельный");
+  assert.strictEqual(typeof navStepLines[0].onclick, "function",
+    "на шаг «Зарегистрируйте носитель» повешен обработчик");
+  navStepLines[0].onclick();
+  assert.strictEqual($("#ovWizard").classList.contains("vis"), true,
+    "шаг «Зарегистрируйте носитель» открывает мастер");
+  run(`closeOv("ovWizard")`);
 
   console.log("ALL WEB APP CHECKS PASSED");
   process.exit(0);

@@ -170,6 +170,12 @@ $("#navLibs").onclick = e => {
   if (t) switchLibrary(t.dataset.swlib);
 };
 
+// Кнопки навигатора открывают существующий мастер подключения: шаг 0
+// позволяет выбрать уже подключённый носитель или указать путь к новому,
+// поэтому «Добавить диск…» и «Открыть» ведут в один и тот же мастер.
+$("#navAddDisk").onclick = () => openWizard();
+$("#navWizard").onclick = () => openWizard();
+
 function renderNavTree() {
   const box = $("#navTree");
   const vols = volumeCache.current;
@@ -222,7 +228,10 @@ function renderNavSteps() {
   const box = $("#navSteps");
   const vols = volumeCache.current;
   if (!vols.length) {
-    box.innerHTML = '<div class="stepline"><span class="st now">1</span> Зарегистрируйте носитель</div>';
+    // Новая библиотека: шаг 1 тоже открывает мастер — иначе навигатор
+    // выглядит мёртвым до первого зарегистрированного носителя.
+    box.innerHTML = '<div class="stepline" data-wiz><span class="st now">1</span> Зарегистрируйте носитель</div>';
+    box.querySelectorAll(".stepline[data-wiz]").forEach(s => { s.onclick = () => openWizard(); });
     return;
   }
   let html = '<div class="stepline"><span class="st done">1</span> Носитель зарегистрирован</div>';
