@@ -243,6 +243,20 @@ function route(url, opts = {}) {
              blob: async () => new Blob([bytes]) };
   }
   if (u.startsWith("/api/sample")) return reply(st.sample);
+  // --- Мастер: выбор папок и добавление корней (сценарий W3) ---
+  if (u.endsWith("/roots/pick") && (opts.method || "GET").toUpperCase() === "POST") {
+    return reply(st.pickResult || { cancelled: true });
+  }
+  const rootsAddMatch = u.match(/^\/api\/volumes\/([^\/]+)\/roots$/);
+  if (rootsAddMatch && (opts.method || "GET").toUpperCase() === "POST") {
+    return reply(st.rootAddResult || { id: "root-stub" });
+  }
+  const scanMatch = u.match(/^\/api\/roots\/([^\/]+)\/scan$/);
+  if (scanMatch && (opts.method || "GET").toUpperCase() === "POST") {
+    st.scanCalls = st.scanCalls || [];
+    st.scanCalls.push(u);
+    return reply({ job_id: "job-" + scanMatch[1] });
+  }
   // --- Изображения ---
   if (u.startsWith("/api/images?")) {
     if (st.imagesFail) return reply({ message: "каталог недоступен" }, { ok: false, status: 500 });
@@ -1651,6 +1665,59 @@ async function main() {
   assert.strictEqual(run("inspItem"), null,
     "отменённый таймер не открыл Inspector со старым изображением");
   run("openViewer = OV16_ORIG;");
+  quietSaving();
+
+  // ---------------------------------------------------------------
+  // W3. Мастер: прямой выбор источников на шаге «Источники» и скан только
+  // по явному клику на шаге «Подтверждение». Клик «Выбрать папки» СРАЗУ
+  // вызывает POST /{vid}/roots/pick (без промежуточной кнопки «Далее»);
+  // cancelled:true оставляет пользователя на шаге; «Добавить весь носитель»
+  // вызывает POST /{vid}/roots {relative_path:""}; переход к подтверждению;
+  // скан запускается только кликом «Сканировать».
+  // ---------------------------------------------------------------
+  st.volumes = [{ id: "vol-w3", label: "Тест (D:)", status: "online" }];
+  await run("loadVolumes()");
+  await run("openWizard()");
+  assert.strictEqual(run("wizState.step"), 0);
+  // Шаг носителя: выбираем подключённый носитель и идём дальше.
+  const volItems = $("#wizBody").querySelectorAll(".pitem[data-vol]");
+  assert.ok(volItems.length >= 1, "список носителей отрисован");
+  volItems[0].onclick();
+  await run(`$("#wizNext").onclick()`);
+  assert.strictEqual(run("wizState.step"), 1, "переход на шаг «Источники»");
+  // Шаг «Источники»: два прямых действия.
+  const pickBtn = $("#wizBody").querySelector("#wizPick");
+  const fullBtn = $("#wizBody").querySelector("#wizFull");
+  assert.ok(pickBtn && typeof pickBtn.onclick === "function",
+    "кнопка «Выбрать папки» имеет обработчик");
+  assert.ok(fullBtn && typeof fullBtn.onclick === "function",
+    "кнопка «Добавить весь носитель» имеет обработчик");
+  // (а) Клик «Выбрать папки» СРАЗУ вызывает pick: диалог отменён → остаёмся.
+  st.pickResult = { cancelled: true };
+  await pickBtn.onclick();
+  assert.strictEqual(run("wizState.step"), 1,
+    "отмена выбора папок оставляет на шаге «Источники»");
+  // (б) Клик «Выбрать папки» с успехом → подтверждение.
+  st.pickResult = { cancelled: false, added: [{ id: "root-w3a" }] };
+  await pickBtn.onclick();
+  assert.strictEqual(run("wizState.step"), 2,
+    "успешный выбор папок переходит к подтверждению");
+  // (в) Скан запускается только явным кликом «Сканировать».
+  st.scanCalls = [];
+  await run(`$("#wizNext").onclick()`);
+  assert.ok(st.scanCalls.some(c => c.includes("/api/roots/root-w3a/scan")),
+    "скан запущен для выбранного корня");
+  // (г) «Добавить весь носитель»: прямой вызов roots {relative_path:""}.
+  await run("openWizard()");
+  const volItems2 = $("#wizBody").querySelectorAll(".pitem[data-vol]");
+  volItems2[0].onclick();
+  await run(`$("#wizNext").onclick()`);
+  assert.strictEqual(run("wizState.step"), 1);
+  st.rootAddResult = { id: "root-w3full" };
+  await fullBtn.onclick();
+  assert.strictEqual(run("wizState.step"), 2,
+    "добавление всего носителя переходит к подтверждению");
+  run(`closeOv("ovWizard")`);
   quietSaving();
 
   console.log("ALL WEB APP CHECKS PASSED");

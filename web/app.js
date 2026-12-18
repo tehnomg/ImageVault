@@ -2721,7 +2721,7 @@ $("#inspToggle").onclick = () => {
 
 // ===== Мастер подключения папок =====
 
-const WIZ_STEPS = ["Носитель", "Папки", "Сканирование"];
+const WIZ_STEPS = ["Носитель", "Источники", "Подтверждение"];
 let wizState = null;
 
 function openWizard() {
@@ -2779,17 +2779,21 @@ function renderWizStep() {
       };
     });
   } else if (wizState.step === 1) {
+    // Шаг «Источники»: два прямых действия без промежуточной кнопки «Далее».
+    // «Выбрать папки» СРАЗУ открывает нативный диалог Windows (мультивыбор);
+    // «Добавить весь носитель» добавляет корень всего носителя. После успеха —
+    // переход к шагу подтверждения; при отмене диалога остаёмся на шаге.
     body.innerHTML =
       "<p>Носитель: <b>" + esc(wizState.volumeLabel) + "</b></p>" +
-      '<div class="opt" id="wizPick"><div><div class="tt">Выбрать папки на диске</div>' +
-      '<div class="dd">Системный выбор одной или нескольких папок; каждая станет корнем каталога.</div></div></div>' +
-      '<div class="opt" id="wizFull"><div><div class="tt">Весь носитель целиком</div>' +
+      '<div class="opt" id="wizPick"><div><div class="tt">Выбрать папки</div>' +
+      '<div class="dd">Откроется системный выбор одной или нескольких папок; каждая станет корнем каталога.</div></div></div>' +
+      '<div class="opt" id="wizFull"><div><div class="tt">Добавить весь носитель</div>' +
       '<div class="dd">В каталог будет добавлен корень всего носителя.</div></div></div>' +
       '<div class="err" id="wizError"></div>';
     $("#wizPick").classList.toggle("on", wizState.mode === "pick");
     $("#wizFull").classList.toggle("on", wizState.mode === "full");
-    $("#wizPick").onclick = () => { wizState.mode = "pick"; renderWizStep(); };
-    $("#wizFull").onclick = () => { wizState.mode = "full"; renderWizStep(); };
+    $("#wizPick").onclick = () => wizAddSources("pick");
+    $("#wizFull").onclick = () => wizAddSources("full");
   } else {
     const roots = wizState.roots;
     body.innerHTML =
@@ -2831,28 +2835,9 @@ $("#wizNext").onclick = async () => {
       wizState.step = 1;
       wizState.mode = "";
     } else if (wizState.step === 1) {
+      // Прямое действие уже выполнено в wizAddSources; «Далее» на этом шаге
+      // не нужно — но если пользователь нажал его без выбора, просим выбрать.
       if (!wizState.mode) { wizError("Выберите, как добавлять папки."); return; }
-      let addedIds = [];
-      if (wizState.mode === "pick") {
-        const result = await api("/api/volumes/" + wizState.volumeId + "/roots/pick", { method: "POST" });
-        if (result.cancelled) { wizState.busy = false; $("#wizNext").disabled = false; return; }
-        addedIds = (result.added || []).map(r => r.id);
-      } else {
-        const root = await api("/api/volumes/" + wizState.volumeId + "/roots", {
-          method: "POST", json: { relative_path: "" },
-        });
-        if (root && root.id) addedIds = [root.id];
-      }
-      const { items } = await api("/api/volumes/" + wizState.volumeId + "/roots");
-      wizState.roots = items;
-      wizState.newRootIds = new Set(addedIds);
-      wizState.scanIds = new Set(addedIds);
-      delete volumeRootsCache[wizState.volumeId];
-      await loadVolumes();
-      await loadRoots();
-      renderNavTree();
-      renderCrumb();
-      wizState.step = 2;
     } else {
       const ids = Array.from(wizState.scanIds);
       if (!ids.length) { wizError("Отметьте хотя бы одну папку."); return; }
@@ -2877,6 +2862,49 @@ $("#wizNext").onclick = async () => {
   }
   renderWizStep();
 };
+
+// Прямое действие шага «Источники»: mode "pick" — нативный мультивыбор папок
+// (POST /{vid}/roots/pick), mode "full" — корень всего носителя
+// (POST /{vid}/roots {relative_path:""}). После успеха — шаг подтверждения;
+// при cancelled:true пользователь остаётся на шаге. Общая блокировка busy,
+// как у wizNext, чтобы не запустить два действия одновременно.
+async function wizAddSources(mode) {
+  if (!wizState || wizState.busy) return;
+  wizState.busy = true;
+  const next = $("#wizNext");
+  if (next) next.disabled = true;
+  try {
+    let addedIds = [];
+    if (mode === "pick") {
+      const result = await api("/api/volumes/" + wizState.volumeId + "/roots/pick", { method: "POST" });
+      if (result.cancelled) return; // отмена диалога — остаёмся на шаге
+      addedIds = (result.added || []).map(r => r.id);
+    } else {
+      const root = await api("/api/volumes/" + wizState.volumeId + "/roots", {
+        method: "POST", json: { relative_path: "" },
+      });
+      if (root && root.id) addedIds = [root.id];
+    }
+    const { items } = await api("/api/volumes/" + wizState.volumeId + "/roots");
+    wizState.roots = items;
+    wizState.newRootIds = new Set(addedIds);
+    wizState.scanIds = new Set(addedIds);
+    delete volumeRootsCache[wizState.volumeId];
+    await loadVolumes();
+    await loadRoots();
+    renderNavTree();
+    renderCrumb();
+    wizState.mode = mode;
+    wizState.step = 2;
+  } catch (e) {
+    wizError(e.message);
+  } finally {
+    wizState.busy = false;
+    const next2 = $("#wizNext");
+    if (next2) next2.disabled = false;
+  }
+  renderWizStep();
+}
 
 // ===== Палитра команд =====
 
