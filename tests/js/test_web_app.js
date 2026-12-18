@@ -52,7 +52,13 @@ function makeEl(name) {
     getBoundingClientRect() {
       return { top: 0, bottom: 100, left: 0, right: 100, width: 100, height: 100 };
     },
-    querySelector(sel) { return elFor(name + " " + sel); },
+    // Кэш вложенных стаби свой для каждого элемента: у карточек галереи
+    // свои .chk/img-стабы, обработчики независимы (как в реальном DOM).
+    querySelector(sel) {
+      if (!t.__qs) t.__qs = new Map();
+      if (!t.__qs.has(sel)) t.__qs.set(sel, makeEl(name + " " + sel));
+      return t.__qs.get(sel);
+    },
     // Управляемый набор вложенных элементов: тест выставляет __qsa(sel)
     // до рендера, чтобы обработчики повесились на известные стабы.
     querySelectorAll(sel) { return t.__qsa ? t.__qsa(sel) : []; },
@@ -147,6 +153,7 @@ const st = {
   byImage: { items: [] },
   similar: { items: [] },
   sample: { sample: null },
+  sampleImage: { bytes: "fake-image-bytes", fail404: false },
   jobs: { items: [], paused: false },
   manager: {
     status: { running: true, library: { id: "lib-1", name: "Основная" } },
@@ -224,6 +231,17 @@ function route(url, opts = {}) {
   }
   if (u.startsWith("/api/ocr/search")) return reply(st.ocr);
   if (u.startsWith("/api/sample/similar")) return reply(st.similar);
+  if (u === "/api/sample/image") {
+    if (st.sampleImage && st.sampleImage.fail404) {
+      return { ok: false, status: 404, statusText: "Not Found",
+               json: async () => ({ error: "not_found" }),
+               blob: async () => new Blob([]) };
+    }
+    const bytes = (st.sampleImage && st.sampleImage.bytes) || "fake-image-bytes";
+    return { ok: true, status: 200, statusText: "OK",
+             json: async () => ({ ok: true }), text: async () => String(bytes),
+             blob: async () => new Blob([bytes]) };
+  }
   if (u.startsWith("/api/sample")) return reply(st.sample);
   // --- Изображения ---
   if (u.startsWith("/api/images?")) {
@@ -248,6 +266,15 @@ function fetchStub(url, opts = {}) {
 
 // ===== Контекст vm и запуск приложения =====
 
+// Node-версия URL.createObjectURL требует instance of Blob, а стаб-Blob им
+// не является — подменяем статические методы, сохраняя конструктор (new URL
+// используется в приложении).
+let urlStubSeq = 0;
+class StubURL extends URL {
+  static createObjectURL() { return "blob:stub-" + (++urlStubSeq); }
+  static revokeObjectURL() {}
+}
+
 const context = vm.createContext({
   document: documentStub,
   window: windowStub,
@@ -257,7 +284,7 @@ const context = vm.createContext({
   requestAnimationFrame: fn => { fn(0); return 0; },
   alert: () => {},
   console,
-  URL, URLSearchParams,
+  URL: StubURL, URLSearchParams,
   Blob: class Blob { constructor(parts) { this.parts = parts; } },
   Intl,
 });
@@ -300,6 +327,31 @@ function fireDoc(ev, e) { (docListeners[ev] || []).forEach(fn => fn(e)); }
 function fireWin(ev, e) { (winListeners[ev] || []).forEach(fn => fn(e || {})); }
 function fireEl(sel, ev, e) {
   elFor(sel).__listeners.filter(l => l.type === ev).forEach(l => l.fn(e || {}));
+}
+
+// Вызвать именованный обработчик стаба (onclick/ondblclick) с заданными
+// свойствами события (detail, ctrlKey, …). Возвращает false, если обработчик
+// не назначен.
+function fire(el, type, props = {}) {
+  const fn = el["on" + type];
+  if (typeof fn !== "function") return false;
+  fn(Object.assign({ type, stopPropagation() {}, preventDefault() {} }, props));
+  return true;
+}
+
+// Цепочка всплытия: обработчики вызываются от target вверх по chain;
+// stopPropagation в обработчике прекращает всплытие (как в реальном DOM).
+function fireBubble(chain, type, props = {}) {
+  let stopped = false;
+  const ev = Object.assign({
+    type, stopPropagation() { stopped = true; }, preventDefault() {},
+  }, props);
+  for (const node of chain) {
+    const fn = node["on" + type];
+    if (typeof fn === "function") fn(ev);
+    if (stopped) break;
+  }
+  return stopped;
 }
 
 async function waitForInit() {
@@ -1003,6 +1055,387 @@ async function main() {
   assert.strictEqual($("#ovWizard").classList.contains("vis"), true,
     "шаг «Зарегистрируйте носитель» открывает мастер");
   run(`closeOv("ovWizard")`);
+
+  // ---------------------------------------------------------------
+  // S1..S9. Образец: три независимых состояния (наличие, активность,
+  // просмотр), клик по чипу, глобальный образец без локального id,
+  // сохранение активности в состоянии библиотеки.
+  // ---------------------------------------------------------------
+  // S1. Нет образца — чип скрыт, ложного активного состояния нет.
+  run(`SEARCH.sample = null; SEARCH.withSample = false; SEARCH.mode = "text";
+       updateSearchUi();`);
+  assert.strictEqual($("#smpChip").classList.contains("hidden"), true);
+  assert.strictEqual($("#smpThumb").classList.contains("active"), false,
+    "без образца нет ложного активного состояния");
+
+  // S2. Локальный образец: клик по чипу в совместном поиске включает
+  // активность и открывает образец в правой панели; галерея и поиск не
+  // меняются.
+  run(`SEARCH.sample = { image_id: "a1", name: "a1.jpg" };
+       SEARCH.withSample = false; updateSearchUi();`);
+  assert.strictEqual($("#smpChip").classList.contains("hidden"), false);
+  assert.strictEqual($("#smpThumb").classList.contains("active"), false);
+  const markS2 = fetchLog.length;
+  $("#smpThumb").click();
+  assert.strictEqual(run("SEARCH.withSample"), true,
+    "клик по чипу в совместном поиске включает активность");
+  assert.strictEqual($("#smpThumb").classList.contains("active"), true,
+    "активность показана контуром");
+  assert.strictEqual($("#insp").classList.contains("hidden"), false,
+    "образец открыт в правой панели");
+  assert.strictEqual(run("inspItem && inspItem.id"), "a1");
+  assert.strictEqual(run("G.selection.has('a1')"), false,
+    "клик по чипу не меняет выбор карточек галереи");
+  assert.strictEqual(
+    fetchLog.slice(markS2).filter(f => f.url.startsWith("/api/images?")).length, 0,
+    "переключение активности не запускает поиск автоматически");
+  // Локальный preview без relative_path: кнопка «папки» отключена.
+  assert.ok($("#insp").innerHTML.includes('id="iFolder" type="button" disabled'),
+    "для образца без пути кнопка «Открыть папку» отключена");
+  quietSaving();
+
+  // S3. Повторные клики: активность переключается, образец не удаляется,
+  // инспектор не закрывается и не пересоздаётся.
+  const inspS3 = run("inspItem");
+  $("#smpThumb").click();
+  assert.strictEqual(run("SEARCH.withSample"), false);
+  assert.strictEqual($("#smpThumb").classList.contains("active"), false,
+    "выключение активности снимает контур");
+  assert.strictEqual(run("SEARCH.sample && SEARCH.sample.image_id"), "a1",
+    "выключение активности не удаляет образец");
+  $("#smpThumb").click();
+  assert.strictEqual(run("inspItem"), inspS3,
+    "повторный клик не пересоздаёт открытый в панели образец");
+  assert.strictEqual(run("SEARCH.withSample"), true);
+  quietSaving();
+
+  // S4. Режим «По образцу»: контур горит постоянно, клик не переключает
+  // активность, только открывает образец справа.
+  run(`SEARCH.mode = "sample"; updateSearchUi();`);
+  assert.strictEqual($("#smpThumb").classList.contains("active"), true,
+    "в режиме «По образцу» активность постоянна");
+  const withBefore = run("SEARCH.withSample");
+  $("#smpThumb").click();
+  assert.strictEqual(run("SEARCH.withSample"), withBefore,
+    "клик по чипу в режиме «По образцу» не переключает активность");
+  assert.strictEqual($("#smpThumb").classList.contains("active"), true);
+  run(`SEARCH.mode = "text"; updateSearchUi();`);
+  quietSaving();
+
+  // S5. «Убрать образец» — полное удаление: нет образца и активности.
+  run("clearSample()");
+  assert.strictEqual(run("SEARCH.sample"), null);
+  assert.strictEqual(run("SEARCH.withSample"), false);
+  assert.strictEqual($("#smpThumb").classList.contains("active"), false);
+  assert.strictEqual($("#smpChip").classList.contains("hidden"), true);
+  quietSaving();
+
+  // S6. Глобальный образец без локального id: изображение загружается из
+  // /api/sample/image (blob URL); клик открывает его в панели с отключёнными
+  // действиями, требующими локальный каталог.
+  st.sample = { sample: { name: "g.png", source_library: "Lib A",
+                          created_at: "2026-01-01T00:00:00Z" } };
+  st.sampleImage = { bytes: "fake-image-bytes", fail404: false };
+  run(`SEARCH.sample = { image_id: null, name: "g.png", global: true, source: "Lib A" };
+       SEARCH.withSample = false; renderSampleThumb(); updateSearchUi();`);
+  await settle(6);
+  assert.strictEqual($("#smpThumb").style.visibility, "",
+    "глобальный образец получил изображение из хранилища");
+  assert.ok(String($("#smpThumb").src).startsWith("blob:"),
+    "изображение глобального образца отдаётся blob URL");
+  assert.strictEqual($("#smpThumb").classList.contains("active"), false);
+  $("#smpThumb").click();
+  await settle(6);
+  assert.strictEqual(run("SEARCH.withSample"), true,
+    "клик по чипу с глобальным образцом включает активность");
+  assert.strictEqual(run("inspItem && inspItem.globalSample"), true);
+  assert.strictEqual(run("inspItem && inspItem.id"), null);
+  const htmlS6 = $("#insp").innerHTML;
+  assert.ok(htmlS6.includes("глобальный образец"),
+    "панель помечает глобальный образец");
+  assert.ok(htmlS6.includes('id="iOpen" type="button" disabled'),
+    "действия без локального id отключены");
+  assert.ok(htmlS6.includes('id="iFolder" type="button" disabled'));
+  quietSaving();
+
+  // S7. 404 от endpoint образца: запасной вид с источником, состояние не
+  // очищается.
+  st.sampleImage = { fail404: true };
+  run(`globalSampleBlobUrl = null; globalSampleBlobKey = "";
+       renderSampleThumb();`);
+  await settle(6);
+  assert.ok(run("SEARCH.sample") && run("SEARCH.sample.image_id") === null,
+    "404 не очищает состояние образца");
+  assert.strictEqual($("#smpThumb").style.visibility, "hidden",
+    "при 404 показан запасной вид");
+  assert.ok($("#smpSrc").textContent.includes("Глобальный образец"));
+  quietSaving();
+
+  // S8. Клик по обычной карточке галереи не переключает активность образца.
+  run(`SEARCH.sample = { image_id: "a1", name: "a1.jpg" };
+       SEARCH.withSample = true; updateSearchUi();`);
+  st.images = { items: [{ id: "g1", filename: "g1.jpg", relative_path: "fotos/g1.jpg",
+                          mtime_ns: 1, volume_status: "online", scan_status: "ok" }],
+                total: 1 };
+  await run("loadImages()");
+  const cardS8 = $("#grid").children[$("#grid").children.length - 1];
+  assert.ok(cardS8 && typeof cardS8.onclick === "function",
+    "карточка галереи отрисована с обработчиком");
+  cardS8.click();
+  // Одинарный клик открывает инспектор с задержкой (ожидание двойного клика).
+  await sleep(run("CARD_CLICK_DELAY_MS") + 80);
+  await settle(4);
+  assert.strictEqual(run("SEARCH.withSample"), true,
+    "клик по карточке не переключает активность образца");
+  assert.strictEqual(run("inspItem && inspItem.id"), "g1");
+  assert.strictEqual($("#viewer").classList.contains("vis"), false,
+    "одинарный клик по карточке не открывает просмотрщик");
+  quietSaving();
+
+  // S9. Состояние библиотеки: активность и образец восстанавливаются из
+  // своего сохранённого состояния (search_with_sample), не глобально.
+  // Глобальный образец в хранилище отсутствует, иначе loadGlobalSample()
+  // честно перезаписывает сохранённый локальный образец глобальным.
+  st.sample = { sample: null };
+  st.images = { items: [{ id: "a1", filename: "a1.jpg", relative_path: "fotos/a1.jpg",
+                          mtime_ns: 1, volume_status: "online", scan_status: "ok" }],
+                total: 1 };
+  st.galleryState = {
+    version: 1, volume_id: "vol-1", root_id: "r1", prefix: "", view_mode: "all",
+    order: "name", direction: "asc", status: "", search_q: "", search_mode: "text",
+    search_with_sample: true, sample: { image_id: "a1", name: "a1.jpg" },
+    anchor_image_id: null,
+  };
+  await run("restoreGalleryState()");
+  await settle(6);
+  assert.strictEqual(run("SEARCH.withSample"), true,
+    "активность образца восстановлена из состояния библиотеки");
+  assert.strictEqual($("#smpThumb").classList.contains("active"), true,
+    "контур активности восстановлен");
+  assert.strictEqual(run("SEARCH.sample && SEARCH.sample.image_id"), "a1");
+  quietSaving();
+
+  // S10. Повторное открытие после скрытия панели: образец открыт в
+  // инспекторе, панель скрыта кнопкой переключения — клик по чипу обязан
+  // снова показать панель (не ранний выход по совпадению ключа).
+  run(`SEARCH.sample = { image_id: "a1", name: "a1.jpg" };
+       SEARCH.withSample = false; SEARCH.mode = "text"; updateSearchUi();
+       $("#insp").classList.remove("hidden");
+       $("#inspToggle").classList.add("on");`);
+  $("#smpThumb").click();
+  assert.strictEqual($("#insp").classList.contains("hidden"), false,
+    "образец открыт в панели");
+  assert.strictEqual(run("inspItem && inspItem.samplePreviewKey"), "local:a1",
+    "инспектор помечен ключом образца");
+  const inspS10 = run("inspItem");
+  $("#inspToggle").click();
+  assert.strictEqual($("#insp").classList.contains("hidden"), true,
+    "кнопка переключения скрывает панель");
+  assert.strictEqual($("#inspToggle").classList.contains("on"), false);
+  $("#smpThumb").click();
+  assert.strictEqual($("#insp").classList.contains("hidden"), false,
+    "клик по чипу снова показывает скрытую панель");
+  assert.strictEqual($("#inspToggle").classList.contains("on"), true,
+    "кнопка панели синхронизирована с видимостью");
+  assert.strictEqual(run("inspItem"), inspS10,
+    "повторный клик не пересоздаёт открытый образец");
+  assert.strictEqual(run("SEARCH.withSample"), false,
+    "активность в совместном поиске по-прежнему переключается кликом");
+  quietSaving();
+
+  // S11. Клики по карточкам галереи: одинарный — инспектор, двойной —
+  // просмотрщик, Ctrl+клик — просмотрщик, чекбокс — только выделение.
+  const DELAY = run("CARD_CLICK_DELAY_MS");
+  st.images = {
+    items: [
+      { id: "g1", filename: "g1.jpg", relative_path: "fotos/g1.jpg",
+        mtime_ns: 1, volume_status: "online", scan_status: "ok" },
+      { id: "g2", filename: "g2.jpg", relative_path: "fotos/g2.jpg",
+        mtime_ns: 1, volume_status: "online", scan_status: "ok" },
+    ],
+    total: 2,
+  };
+  const gridBefore = $("#grid").children.length;
+  await run("loadImages()");
+  const cards = $("#grid").children.slice(gridBefore);
+  assert.strictEqual(cards.length, 2, "две карточки отрисованы");
+  assert.strictEqual(typeof cards[0].onclick, "function", "карточки имеют onclick");
+  assert.strictEqual(typeof cards[0].ondblclick, "function", "карточки имеют ondblclick");
+  // Для syncSelectionMarks список карточек должен быть актуальным
+  // (в R-сценариях gridCards — устаревшие плоские стабы).
+  gridCards = cards;
+  // Исходное состояние: панель закрыта, просмотрщик закрыт, выделения нет.
+  run(`inspItem = null; renderInspector(); G.selection.clear();
+       syncSelectionMarks(); updateSelBar();
+       $("#viewer").classList.remove("vis");`);
+
+  // 1–2. Одинарный клик: инспектор открывается (с задержкой), просмотрщик — нет.
+  fire(cards[0], "click", { detail: 1 });
+  assert.strictEqual($("#viewer").classList.contains("vis"), false,
+    "одинарный клик не открывает просмотрщик");
+  await sleep(DELAY + 80); await settle(2);
+  assert.strictEqual(run("inspItem && inspItem.id"), "g1",
+    "одинарный клик открывает инспектор");
+  assert.strictEqual($("#insp").classList.contains("hidden"), false,
+    "панель инспектора видима");
+  assert.strictEqual($("#viewer").classList.contains("vis"), false,
+    "просмотрщик по-прежнему закрыт");
+
+  // 3. Двойной клик: просмотрщик открывается, отложенный инспектор — нет.
+  run("inspItem = null; renderInspector();");
+  fire(cards[1], "click", { detail: 1 });
+  fire(cards[1], "click", { detail: 2 });
+  assert.ok(fire(cards[1], "dblclick", { detail: 2 }), "ondblclick назначен");
+  await sleep(DELAY + 80); await settle(2);
+  assert.strictEqual($("#viewer").classList.contains("vis"), true,
+    "двойной клик открывает просмотрщик");
+  assert.strictEqual(run("inspItem"), null,
+    "двойной клик не оставляет пользователя в инспекторе");
+
+  // 4. Ctrl+клик: просмотрщик открывается сразу, без ожидания двойного клика.
+  $("#viewer").classList.remove("vis");
+  fire(cards[0], "click", { ctrlKey: true, detail: 1 });
+  assert.strictEqual($("#viewer").classList.contains("vis"), true,
+    "Ctrl+клик открывает просмотрщик");
+  assert.strictEqual(run("inspItem"), null,
+    "Ctrl+клик не открывает инспектор");
+  // Ctrl+двойной клик: просмотрщик не ломается повторными событиями.
+  fire(cards[0], "click", { ctrlKey: true, detail: 1 });
+  fire(cards[0], "click", { ctrlKey: true, detail: 2 });
+  fire(cards[0], "dblclick", { ctrlKey: true, detail: 2 });
+  await sleep(DELAY + 80); await settle(2);
+  assert.strictEqual($("#viewer").classList.contains("vis"), true,
+    "Ctrl+двойной клик оставляет просмотрщик открытым");
+  assert.strictEqual(run("inspItem"), null,
+    "Ctrl+двойной клик не открывает инспектор");
+
+  // 5–6. Чекбокс: только выделение; клик и двойной клик по чекбоксу не
+  // всплывают до карточки (ни инспектор, ни просмотрщик).
+  $("#viewer").classList.remove("vis");
+  const chk = cards[0].querySelector(".chk");
+  assert.ok(fire(chk, "click"), "chk.onclick назначен");
+  assert.strictEqual(run("G.selection.has('g1')"), true,
+    "клик по чекбоксу выделяет карточку");
+  assert.strictEqual(run("G.selection.has('g2')"), false,
+    "выделена только карточка чекбокса");
+  await sleep(DELAY + 80); await settle(2);
+  assert.strictEqual(run("inspItem"), null,
+    "клик по чекбоксу не открывает инспектор");
+  assert.strictEqual($("#viewer").classList.contains("vis"), false,
+    "клик по чекбоксу не открывает просмотрщик");
+  fireBubble([chk, cards[0]], "dblclick", { detail: 2 });
+  assert.strictEqual($("#viewer").classList.contains("vis"), false,
+    "двойной клик по чекбоксу не открывает просмотрщик");
+  assert.strictEqual(run("inspItem"), null,
+    "двойной клик по чекбоксу не открывает инспектор");
+  assert.strictEqual(run("G.selection.has('g1')"), true,
+    "двойной клик по чекбоксу не снимает выделение");
+
+  // 7. После закрытия просмотрщика повторные клики работают корректно.
+  fire(cards[1], "dblclick", { detail: 2 });
+  assert.strictEqual($("#viewer").classList.contains("vis"), true,
+    "двойной клик снова открывает просмотрщик");
+  $("#vClose").click();
+  assert.strictEqual($("#viewer").classList.contains("vis"), false,
+    "просмотрщик закрыт");
+  fire(cards[1], "click", { detail: 1 });
+  await sleep(DELAY + 80); await settle(2);
+  assert.strictEqual(run("inspItem && inspItem.id"), "g2",
+    "одинарный клик после закрытия просмотрщика открывает инспектор");
+  fire(cards[0], "dblclick", { detail: 2 });
+  assert.strictEqual($("#viewer").classList.contains("vis"), true,
+    "двойной клик после закрытия просмотрщика открывает просмотрщик");
+  quietSaving();
+
+  // S12. Гонка отложенного таймера: обновление галереи до истечения
+  // задержки не должно открывать Inspector со старым изображением; клики
+  // по карточкам новой галереи работают как обычно.
+  run("inspItem = null; renderInspector();");
+  st.images = {
+    items: [
+      { id: "h1", filename: "h1.jpg", relative_path: "fotos/h1.jpg",
+        mtime_ns: 1, volume_status: "online", scan_status: "ok" },
+      { id: "h2", filename: "h2.jpg", relative_path: "fotos/h2.jpg",
+        mtime_ns: 1, volume_status: "online", scan_status: "ok" },
+    ],
+    total: 2,
+  };
+  let gridBefore12 = $("#grid").children.length;
+  await run("loadImages()");
+  const cards12a = $("#grid").children.slice(gridBefore12);
+  assert.strictEqual(cards12a.length, 2, "карточки первой галереи отрисованы");
+  // Одинарный клик по первой карточке: таймер ещё не истёк.
+  fire(cards12a[0], "click", { detail: 1 });
+  assert.strictEqual(run("inspItem"), null,
+    "инспектор ещё не открыт до истечения задержки");
+  // До истечения задержки — реальное обновление галереи другим набором.
+  st.images = {
+    items: [
+      { id: "h3", filename: "h3.jpg", relative_path: "fotos/h3.jpg",
+        mtime_ns: 1, volume_status: "online", scan_status: "ok" },
+    ],
+    total: 1,
+  };
+  gridBefore12 = $("#grid").children.length;
+  await run("loadImages()");
+  const cards12b = $("#grid").children.slice(gridBefore12);
+  assert.strictEqual(cards12b.length, 1, "карточки новой галереи отрисованы");
+  gridCards = cards12b;
+  // Ждём задержку: старый таймер отменён, Inspector не открылся.
+  await sleep(DELAY + 80); await settle(4);
+  assert.strictEqual(run("inspItem"), null,
+    "устаревший таймер не открывает инспектор со старым изображением");
+  // Клик по карточке новой галереи: инспектор открывается с новым изображением.
+  fire(cards12b[0], "click", { detail: 1 });
+  await sleep(DELAY + 80); await settle(4);
+  assert.strictEqual(run("inspItem && inspItem.id"), "h3",
+    "клик по карточке новой галереи открывает инспектор");
+  // Реестр таймеров не накапливает устаревшие записи: сработавший таймер
+  // удалён из cardClickTimers.
+  assert.strictEqual(run("cardClickTimers.length"), 0,
+    "сработавший таймер удалён из реестра cardClickTimers");
+  quietSaving();
+
+  // S13. Реестр cardClickTimers: отменённые таймеры (двойной клик,
+  // Ctrl+клик) удаляются из реестра; актуальный таймер остаётся.
+  st.images = {
+    items: [
+      { id: "k1", filename: "k1.jpg", relative_path: "fotos/k1.jpg",
+        mtime_ns: 1, volume_status: "online", scan_status: "ok" },
+      { id: "k2", filename: "k2.jpg", relative_path: "fotos/k2.jpg",
+        mtime_ns: 1, volume_status: "online", scan_status: "ok" },
+    ],
+    total: 2,
+  };
+  let gridBefore13 = $("#grid").children.length;
+  await run("loadImages()");
+  const cards13 = $("#grid").children.slice(gridBefore13);
+  assert.strictEqual(cards13.length, 2, "карточки отрисованы");
+  gridCards = cards13;
+  // Двойной клик: отложенный таймер отменён и удалён из реестра.
+  fire(cards13[0], "click", { detail: 1 });
+  assert.strictEqual(run("cardClickTimers.length"), 1,
+    "одинарный клик зарегистрировал таймер в реестре");
+  fire(cards13[0], "dblclick", { detail: 2 });
+  assert.strictEqual(run("cardClickTimers.length"), 0,
+    "двойной клик удалил отменённый таймер из реестра");
+  // Ctrl+клик: отложенный таймер тоже удалён из реестра.
+  fire(cards13[1], "click", { detail: 1 });
+  assert.strictEqual(run("cardClickTimers.length"), 1,
+    "одинарный клик зарегистрировал таймер в реестре");
+  fire(cards13[1], "click", { ctrlKey: true, detail: 1 });
+  assert.strictEqual(run("cardClickTimers.length"), 0,
+    "Ctrl+клик удалил отменённый таймер из реестра");
+  // Актуальный таймер остаётся в реестре до срабатывания.
+  fire(cards13[0], "click", { detail: 1 });
+  assert.strictEqual(run("cardClickTimers.length"), 1,
+    "активный таймер присутствует в реестре");
+  await sleep(DELAY + 80); await settle(4);
+  assert.strictEqual(run("cardClickTimers.length"), 0,
+    "после срабатывания реестр пуст");
+  assert.strictEqual(run("inspItem && inspItem.id"), "k1",
+    "инспектор открыт актуальным изображением");
+  quietSaving();
 
   console.log("ALL WEB APP CHECKS PASSED");
   process.exit(0);
