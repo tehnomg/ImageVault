@@ -1570,6 +1570,89 @@ async function main() {
     "клик по «✕» не открывает Inspector");
   quietSaving();
 
+  // S16. Выдача поиска: клики по карточкам результатов работают так же, как
+  // в галерее — одинарный клик открывает Inspector с выбранным похожим
+  // изображением (с задержкой), двойной — просмотрщик РОВНО ОДИН раз,
+  // Ctrl+клик — просмотрщик сразу. Новый renderSearchResults отменяет
+  // накопленные таймеры (единый реестр cardClickTimers).
+  const DELAY16 = run("CARD_CLICK_DELAY_MS");
+  run(`inspItem = null; renderInspector();
+       $("#viewer").classList.remove("vis");`);
+  st.semantic = { items: [
+    { image_id: "s1", filename: "s1.jpg", relative_path: "fotos/s1.jpg", score: 0.9 },
+    { image_id: "s2", filename: "s2.jpg", relative_path: "fotos/s2.jpg", score: 0.8 },
+  ] };
+  searchModeButtons[1].click(); // режим «По смыслу»
+  $("#qInput").value = "похожие";
+  await run("runSearch()");
+  await settle(4);
+  assert.strictEqual(run("SEARCH.snapshot.items.length"), 2,
+    "выдача поиска содержит два результата");
+  const gridBefore16 = $("#grid").children.length;
+  const cells16 = $("#grid").children.slice(gridBefore16)
+    .filter(c => String(c.className).indexOf("card") === 0);
+  assert.strictEqual(cells16.length, 2, "карточки выдачи отрисованы");
+  gridCards = cells16;
+  // Счётчик открытий просмотрщика: обёртка вокруг openViewer.
+  run(`var OV16_COUNT = 0;
+       var OV16_ORIG = openViewer;
+       openViewer = function (it, i, items) { OV16_COUNT++; return OV16_ORIG(it, i, items); };`);
+
+  // (а) Одинарный клик: Inspector открывается с задержкой и показывает
+  // ВЫБРАННОЕ похожее изображение (galleryLike-объект ячейки), а не образец.
+  fire(cells16[0], "click", { detail: 1 });
+  assert.strictEqual(run("inspItem"), null,
+    "инспектор ещё не открыт до истечения задержки");
+  await sleep(DELAY16 + 80); await settle(2);
+  assert.strictEqual(run("inspItem && inspItem.id"), "s1",
+    "одинарный клик открывает Inspector с выбранным похожим изображением");
+  assert.strictEqual($("#insp").classList.contains("hidden"), false,
+    "панель инспектора видима");
+  assert.strictEqual($("#viewer").classList.contains("vis"), false,
+    "одинарный клик не открывает просмотрщик");
+  assert.strictEqual(run("OV16_COUNT"), 0,
+    "одинарный клик не открывал просмотрщик");
+
+  // (б) Двойной клик: просмотрщик открывается РОВНО ОДИН раз; отложенный
+  // инспектор не остаётся.
+  run("inspItem = null; renderInspector(); OV16_COUNT = 0;");
+  fire(cells16[1], "click", { detail: 1 });
+  fire(cells16[1], "click", { detail: 2 });
+  assert.ok(fire(cells16[1], "dblclick", { detail: 2 }), "ondblclick назначен");
+  await sleep(DELAY16 + 80); await settle(2);
+  assert.strictEqual(run("OV16_COUNT"), 1,
+    "двойной клик открывает просмотрщик ровно один раз");
+  assert.strictEqual($("#viewer").classList.contains("vis"), true,
+    "просмотрщик открыт после двойного клика");
+  assert.strictEqual(run("inspItem"), null,
+    "двойной клик не оставляет пользователя в инспекторе");
+
+  // (в) Ctrl+клик: просмотрщик открывается сразу, без ожидания.
+  run("OV16_COUNT = 0;");
+  fire(cells16[0], "click", { ctrlKey: true, detail: 1 });
+  assert.strictEqual(run("OV16_COUNT"), 1,
+    "Ctrl+клик открывает просмотрщик сразу");
+  assert.strictEqual($("#viewer").classList.contains("vis"), true,
+    "просмотрщик виден после Ctrl+клика");
+  assert.strictEqual(run("inspItem"), null,
+    "Ctrl+клик не открывает инспектор");
+
+  // (г) Новый renderSearchResults отменяет накопленные таймеры: клик по
+  // карточке первой выдачи, затем повторный рендер — реестр пуст и старый
+  // таймер не открывает Inspector.
+  run("inspItem = null; renderInspector();");
+  fire(cells16[0], "click", { detail: 1 });
+  assert.strictEqual(run("cardClickTimers.length"), 1,
+    "одинарный клик зарегистрировал таймер в реестре");
+  await run("renderSearchResults()");
+  assert.strictEqual(run("cardClickTimers.length"), 0,
+    "новый renderSearchResults отменил накопленные таймеры");
+  await sleep(DELAY16 + 80); await settle(2);
+  assert.strictEqual(run("inspItem"), null,
+    "отменённый таймер не открыл Inspector со старым изображением");
+  run("openViewer = OV16_ORIG;");
+  quietSaving();
+
   console.log("ALL WEB APP CHECKS PASSED");
   process.exit(0);
 }

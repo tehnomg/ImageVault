@@ -1328,6 +1328,51 @@ function dropCardClickTimer(id) {
   if (i >= 0) cardClickTimers.splice(i, 1);
 }
 
+// Общая обвязка кликов карточки: одинаковый клик открывает инспектор с
+// задержкой CARD_CLICK_DELAY_MS, двойной — просмотрщик, Ctrl/Meta+клик —
+// просмотрщик сразу. Браузер при двойном клике присылает два события click
+// перед dblclick, поэтому одинарный клик откладывается на таймер: если
+// приходит второй click или dblclick, отложенный открываемый инспектора
+// отменяется. Используется и галереей (loadImages), и выдачей поиска
+// (renderSearchResults); таймеры обеих отрисовок живут в одном реестре
+// cardClickTimers и отменяются при замене сетки.
+//   getItem()    — элемент, который откроет Инспектор;
+//   viewerTarget() — { items, index } для просмотра: список и индекс элемента.
+function bindCardClicks(card, it, getItem, viewerTarget) {
+  card.clickTimer = null;
+  // Отмена отложенного таймера карточки: clearTimeout + удаление
+  // идентификатора из реестра cardClickTimers.
+  const clearCardClickTimer = () => {
+    if (!card.clickTimer) return;
+    clearTimeout(card.clickTimer);
+    dropCardClickTimer(card.clickTimer);
+    card.clickTimer = null;
+  };
+  card.onclick = event => {
+    if (event.ctrlKey || event.metaKey) {
+      clearCardClickTimer();
+      const t = viewerTarget();
+      openViewer(t.items[t.index], t.index, t.items);
+      return;
+    }
+    clearCardClickTimer();
+    card.clickTimer = setTimeout(() => {
+      dropCardClickTimer(card.clickTimer);
+      card.clickTimer = null;
+      setInspector(getItem());
+    }, CARD_CLICK_DELAY_MS);
+    // Таймер хранится в списке текущей отрисовки: при обновлении сетки
+    // (замена innerHTML) вызывающий отменяет все накопленные таймеры.
+    cardClickTimers.push(card.clickTimer);
+  };
+  card.ondblclick = event => {
+    clearCardClickTimer();
+    if (event.ctrlKey || event.metaKey) return; // просмотрщик уже открыт Ctrl-кликом
+    const t = viewerTarget();
+    openViewer(t.items[t.index], t.index, t.items);
+  };
+}
+
 async function loadImages(token) {
   if (token === undefined) token = navSeq;
   if (navStale(token)) return;
@@ -1446,41 +1491,10 @@ async function loadImages(token) {
       updateSelBar();
     };
     chk.ondblclick = event => { event.stopPropagation(); };
-    // Одинарный клик открывает инспектор, двойной — просмотрщик. Браузер при
-    // двойном клике присылает два события click перед dblclick, поэтому
-    // одинарный клик откладывается на таймер: если приходит второй click или
-    // dblclick, отложенный открываемый инспектора отменяется. Ctrl+клик
-    // открывает просмотрщик сразу, без ожидания.
-    card.clickTimer = null;
-    // Отмена отложенного таймера карточки: clearTimeout + удаление
-    // идентификатора из реестра cardClickTimers.
-    const clearCardClickTimer = () => {
-      if (!card.clickTimer) return;
-      clearTimeout(card.clickTimer);
-      dropCardClickTimer(card.clickTimer);
-      card.clickTimer = null;
-    };
-    card.onclick = event => {
-      if (event.ctrlKey || event.metaKey) {
-        clearCardClickTimer();
-        openViewer(G.items[i], i, G.items);
-        return;
-      }
-      clearCardClickTimer();
-      card.clickTimer = setTimeout(() => {
-        dropCardClickTimer(card.clickTimer);
-        card.clickTimer = null;
-        setInspector(it);
-      }, CARD_CLICK_DELAY_MS);
-      // Таймер хранится в списке текущей отрисовки: при обновлении сетки
-      // (замена innerHTML) loadImages отменяет все накопленные таймеры.
-      cardClickTimers.push(card.clickTimer);
-    };
-    card.ondblclick = event => {
-      clearCardClickTimer();
-      if (event.ctrlKey || event.metaKey) return; // просмотрщик уже открыт Ctrl-кликом
-      openViewer(G.items[i], i, G.items);
-    };
+    // Одинаковый клик открывает инспектор, двойной — просмотрщик,
+    // Ctrl/Meta+клик — просмотрщик сразу. Общая обвязка для галереи и выдачи
+    // поиска (см. bindCardClicks).
+    bindCardClicks(card, it, () => G.items[i], () => ({ items: G.items.slice(), index: i }));
     grid.appendChild(card);
   }
   renderPager();
@@ -1912,6 +1926,9 @@ function renderSearchResults() {
   grid.hidden = false;
   $("#folders").classList.add("hidden");
   document.querySelector(".pager").hidden = true;
+  // Карточки будут заменены: отменяем отложенные одинарные клики по старым,
+  // иначе их таймеры откроют Inspector с изображениями прежней выдачи.
+  takeCardClickTimers().forEach(t => clearTimeout(t));
   grid.innerHTML = "";
   const items = snap ? snap.items : [];
   const snapSampleId = snap && snap.snapshot ? snap.snapshot.sampleId : null;
@@ -1965,16 +1982,18 @@ function renderSearchResults() {
         if (btn.dataset.act === "similar") { setMode("sample"); runSearch(); }
       };
     });
-    cell.onclick = () => {
-      const list = items.slice();
-      const galleryLike = list.map(x => ({
-        id: x.id, filename: x.filename, relative_path: x.relative_path || "",
-        volume_id: null, scan_status: "ok",
-        volume_status: x.source_verified ? "online" : "offline",
-      }));
-      const target = galleryLike[i];
-      openViewer(target, i, galleryLike);
-    };
+    // Одинаковый клик открывает инспектор с выбранным похожим изображением,
+    // двойной — просмотрщик, Ctrl/Meta+клик — просмотрщик сразу. Общая
+    // обвязка с галереей (см. bindCardClicks). Инспектору и просмотрщику
+    // передаётся galleryLike-объект ячейки: у результатов поиска нет полей
+    // местоположения, openViewer восстанавливает их из каталога.
+    const list = items.slice();
+    const galleryLike = list.map(x => ({
+      id: x.id, filename: x.filename, relative_path: x.relative_path || "",
+      volume_id: null, scan_status: "ok",
+      volume_status: x.source_verified ? "online" : "offline",
+    }));
+    bindCardClicks(cell, galleryLike[i], () => galleryLike[i], () => ({ items: galleryLike, index: i }));
     grid.appendChild(cell);
   }
 }
