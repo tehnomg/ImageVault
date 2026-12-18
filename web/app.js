@@ -73,6 +73,46 @@ const volumeCache = { current: [] };
 const volumeRootsCache = {};   // volumeId -> roots[] (undefined — ещё не загружены)
 const activeScans = new Map(); // rootId -> jobId идущего сканирования
 
+// ===== Отображение носителей (только представление; id/guid/якорь не трогаем) =====
+// API /api/volumes возвращает label (метка тома или null), media_type
+// (fixed/removable/network/cdrom/ramdisk/unknown — GetDriveTypeW на Windows)
+// и anchor (буква диска с слэшем, UNC-путь или путь каталога). Букву и метку
+// показываем вместе как «METKA (H:)»; без метки — родовой тип по media_type.
+// Тип носителя показывается отдельной подписью. При переподключении съёмного
+// диска буква может измениться — внутренняя идентификация (id/guid/match_identity)
+// на букву не опирается, поэтому отображение её не учитывает.
+
+const VOLUME_TYPE_LABELS = {
+  fixed: "Локальный диск",
+  removable: "Съёмный диск",
+  network: "Сетевой диск",
+  cdrom: "CD/DVD-дисковод",
+  ramdisk: "RAM-диск",
+};
+
+function volumeTypeLabel(v) {
+  if (!v) return "";
+  return VOLUME_TYPE_LABELS[v.media_type] || "Носитель";
+}
+
+// Буква диска из якоря: «H:\\» или «H:/» → «H:»; UNC и пути каталогов — null.
+function volumeDriveLetter(anchor) {
+  const m = /^([A-Za-z]):[\\/]/.exec(String(anchor || ""));
+  return m ? m[1].toUpperCase() + ":" : null;
+}
+
+// Человекочитаемое имя носителя для списков: «METKA (H:)» при метке и букве,
+// иначе родовой тип с буквой («Съёмный диск (D:)»), иначе якорь/имя.
+function volumeDisplayName(v) {
+  if (!v) return "—";
+  const letter = volumeDriveLetter(v.anchor);
+  const label = String(v.label || "").trim();
+  if (label && letter) return label + " (" + letter + ")";
+  if (letter) return volumeTypeLabel(v) + " (" + letter + ")";
+  if (label) return label;
+  return v.anchor || v.id || "—";
+}
+
 function searchLibraryLabel() {
   if (!managerState.ok || !managerState.activeId) return "";
   const lib = managerState.libraries.find(l => l.id === managerState.activeId);
@@ -190,7 +230,8 @@ function renderNavTree() {
     let html = '<div class="ti' + (selected ? " on" : "") + '" data-vol="' + esc(v.id) + '" title="' + esc(v.anchor || "") + '">' +
       '<span class="car">' + (roots && roots.length ? "▸" : "") + "</span>" +
       '<span class="dot ' + (v.status === "online" ? "online" : "offline") + '"></span>' +
-      '<span class="nm">' + esc(v.label || v.anchor || v.id) + "</span>" +
+      '<span class="nm">' + esc(volumeDisplayName(v)) + "</span>" +
+      '<span class="tag" title="' + esc(volumeTypeLabel(v)) + '">' + esc(volumeTypeLabel(v)) + "</span>" +
       '<span class="mic">' +
       '<button class="nbtn" data-nact="addroot" data-vid="' + esc(v.id) + '" title="Выбрать папки и подключить">папки…</button>' +
       '<button class="nbtn" data-nact="addroot-full" data-vid="' + esc(v.id) + '" title="Подключить весь носитель">диск</button>' +
@@ -264,7 +305,7 @@ function renderCrumb() {
   // без учёта регистра и ведущих слешей (пути в каталоге регистронезависимы).
   const norm = s => String(s || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   const base = norm(G.rootPath);
-  const crumbs = [{ label: vol.label || vol.anchor || "Носитель", prefix: "" }];
+  const crumbs = [{ label: volumeDisplayName(vol), prefix: "" }];
   if (base) {
     let acc = "";
     for (const part of base.split("/").filter(Boolean)) {
@@ -2253,6 +2294,8 @@ function normalizeViewerMetadata(meta, item) {
   } catch {}
   return {
     filename: meta.filename || item.filename || "",
+    // Метка тома из каталога — как есть; человекочитаемое имя с буквой диска
+    // показывает список носителей (volumeDisplayName), здесь это сводка файла.
     volumeLabel: meta.volume_label || "",
     volumeStatus: meta.volume_status || item.volume_status || "",
     relativePath: meta.relative_path || item.relative_path || "",
@@ -2721,7 +2764,7 @@ $("#inspToggle").onclick = () => {
 
 // ===== Мастер подключения папок =====
 
-const WIZ_STEPS = ["Носитель", "Папки", "Сканирование"];
+const WIZ_STEPS = ["Носитель", "Источники", "Подтверждение"];
 let wizState = null;
 
 function openWizard() {
@@ -2762,7 +2805,8 @@ function renderWizStep() {
       (vols.length ? '<div class="plist">' + vols.map(v => {
         const on = v.id === wizState.volumeId;
         return '<div class="pitem" data-vol="' + esc(v.id) + '" style="' + (on ? "border-color:#4a6a9a" : "") + '">' +
-          '<span class="nm">' + esc(v.label || v.path || v.id) + "</span>" +
+          '<span class="nm">' + esc(volumeDisplayName(v)) + "</span>" +
+          '<span class="tag" title="' + esc(volumeTypeLabel(v)) + '">' + esc(volumeTypeLabel(v)) + "</span>" +
           '<span class="tag ' + (v.status === "online" ? "ok" : "warn") + '">' +
           esc(v.status === "online" ? "онлайн" : (v.status || "—")) + "</span></div>";
       }).join("") + "</div>" : '<p class="hint">Подключённых носителей нет — укажите путь ниже.</p>') +
@@ -2774,22 +2818,26 @@ function renderWizStep() {
         wizState.volumeId = p.dataset.vol;
         wizState.newPath = "";
         const v = (volumeCache.current || []).find(x => x.id === p.dataset.vol);
-        wizState.volumeLabel = v ? (v.label || v.path || v.id) : p.dataset.vol;
+        wizState.volumeLabel = v ? volumeDisplayName(v) : p.dataset.vol;
         renderWizStep();
       };
     });
   } else if (wizState.step === 1) {
+    // Шаг «Источники»: два прямых действия без промежуточной кнопки «Далее».
+    // «Выбрать папки» СРАЗУ открывает нативный диалог Windows (мультивыбор);
+    // «Добавить весь носитель» добавляет корень всего носителя. После успеха —
+    // переход к шагу подтверждения; при отмене диалога остаёмся на шаге.
     body.innerHTML =
       "<p>Носитель: <b>" + esc(wizState.volumeLabel) + "</b></p>" +
-      '<div class="opt" id="wizPick"><div><div class="tt">Выбрать папки на диске</div>' +
-      '<div class="dd">Системный выбор одной или нескольких папок; каждая станет корнем каталога.</div></div></div>' +
-      '<div class="opt" id="wizFull"><div><div class="tt">Весь носитель целиком</div>' +
+      '<div class="opt" id="wizPick"><div><div class="tt">Выбрать папки</div>' +
+      '<div class="dd">Откроется системный выбор одной или нескольких папок; каждая станет корнем каталога.</div></div></div>' +
+      '<div class="opt" id="wizFull"><div><div class="tt">Добавить весь носитель</div>' +
       '<div class="dd">В каталог будет добавлен корень всего носителя.</div></div></div>' +
       '<div class="err" id="wizError"></div>';
     $("#wizPick").classList.toggle("on", wizState.mode === "pick");
     $("#wizFull").classList.toggle("on", wizState.mode === "full");
-    $("#wizPick").onclick = () => { wizState.mode = "pick"; renderWizStep(); };
-    $("#wizFull").onclick = () => { wizState.mode = "full"; renderWizStep(); };
+    $("#wizPick").onclick = () => wizAddSources("pick");
+    $("#wizFull").onclick = () => wizAddSources("full");
   } else {
     const roots = wizState.roots;
     body.innerHTML =
@@ -2825,34 +2873,19 @@ $("#wizNext").onclick = async () => {
           method: "POST", json: { path, create_marker: false, allow_system_marker: false },
         });
         wizState.volumeId = volume.id;
-        wizState.volumeLabel = volume.label || volume.path || volume.id;
+        // После регистрации носитель есть в каталоге: берём его человекочитаемое
+        // имя из свежего списка (loadVolumes ниже обновит volumeCache), а не из
+        // ответа API, где может не быть media_type/anchor.
+        const fresh = (volumeCache.current || []).find(x => x.id === volume.id);
+        wizState.volumeLabel = fresh ? volumeDisplayName(fresh) : (volume.label || volume.path || volume.id);
         await loadVolumes();
       }
       wizState.step = 1;
       wizState.mode = "";
     } else if (wizState.step === 1) {
+      // Прямое действие уже выполнено в wizAddSources; «Далее» на этом шаге
+      // не нужно — но если пользователь нажал его без выбора, просим выбрать.
       if (!wizState.mode) { wizError("Выберите, как добавлять папки."); return; }
-      let addedIds = [];
-      if (wizState.mode === "pick") {
-        const result = await api("/api/volumes/" + wizState.volumeId + "/roots/pick", { method: "POST" });
-        if (result.cancelled) { wizState.busy = false; $("#wizNext").disabled = false; return; }
-        addedIds = (result.added || []).map(r => r.id);
-      } else {
-        const root = await api("/api/volumes/" + wizState.volumeId + "/roots", {
-          method: "POST", json: { relative_path: "" },
-        });
-        if (root && root.id) addedIds = [root.id];
-      }
-      const { items } = await api("/api/volumes/" + wizState.volumeId + "/roots");
-      wizState.roots = items;
-      wizState.newRootIds = new Set(addedIds);
-      wizState.scanIds = new Set(addedIds);
-      delete volumeRootsCache[wizState.volumeId];
-      await loadVolumes();
-      await loadRoots();
-      renderNavTree();
-      renderCrumb();
-      wizState.step = 2;
     } else {
       const ids = Array.from(wizState.scanIds);
       if (!ids.length) { wizError("Отметьте хотя бы одну папку."); return; }
@@ -2877,6 +2910,49 @@ $("#wizNext").onclick = async () => {
   }
   renderWizStep();
 };
+
+// Прямое действие шага «Источники»: mode "pick" — нативный мультивыбор папок
+// (POST /{vid}/roots/pick), mode "full" — корень всего носителя
+// (POST /{vid}/roots {relative_path:""}). После успеха — шаг подтверждения;
+// при cancelled:true пользователь остаётся на шаге. Общая блокировка busy,
+// как у wizNext, чтобы не запустить два действия одновременно.
+async function wizAddSources(mode) {
+  if (!wizState || wizState.busy) return;
+  wizState.busy = true;
+  const next = $("#wizNext");
+  if (next) next.disabled = true;
+  try {
+    let addedIds = [];
+    if (mode === "pick") {
+      const result = await api("/api/volumes/" + wizState.volumeId + "/roots/pick", { method: "POST" });
+      if (result.cancelled) return; // отмена диалога — остаёмся на шаге
+      addedIds = (result.added || []).map(r => r.id);
+    } else {
+      const root = await api("/api/volumes/" + wizState.volumeId + "/roots", {
+        method: "POST", json: { relative_path: "" },
+      });
+      if (root && root.id) addedIds = [root.id];
+    }
+    const { items } = await api("/api/volumes/" + wizState.volumeId + "/roots");
+    wizState.roots = items;
+    wizState.newRootIds = new Set(addedIds);
+    wizState.scanIds = new Set(addedIds);
+    delete volumeRootsCache[wizState.volumeId];
+    await loadVolumes();
+    await loadRoots();
+    renderNavTree();
+    renderCrumb();
+    wizState.mode = mode;
+    wizState.step = 2;
+  } catch (e) {
+    wizError(e.message);
+  } finally {
+    wizState.busy = false;
+    const next2 = $("#wizNext");
+    if (next2) next2.disabled = false;
+  }
+  renderWizStep();
+}
 
 // ===== Палитра команд =====
 
