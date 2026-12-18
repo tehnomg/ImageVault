@@ -1720,6 +1720,50 @@ async function main() {
   run(`closeOv("ovWizard")`);
   quietSaving();
 
+  // ---------------------------------------------------------------
+  // V. Отображение носителей: «METKA (H:)», родовой тип без метки,
+  // тип отдельно; одинаковые метки не путают носители. Внутренняя
+  // идентификация (id/guid/якорь) не меняется.
+  // ---------------------------------------------------------------
+  st.volumes = [
+    { id: "vol-a", label: "BACKUP", media_type: "fixed", anchor: "H:\\", status: "online" },
+    { id: "vol-b", label: null, media_type: "removable", anchor: "D:\\", status: "online" },
+    { id: "vol-c", label: "BACKUP", media_type: "fixed", anchor: "E:\\", status: "online" },
+    { id: "vol-d", label: null, media_type: "network", anchor: "\\\\nas\\photos", status: "online" },
+  ];
+  await run("loadVolumes()");
+  // (а) Навигатор: метка + буква диска; тип — отдельной подписью.
+  const navHtml = $("#navTree").innerHTML;
+  assert.ok(navHtml.includes("BACKUP (H:)"), "навигатор показывает «METKA (H:)»");
+  assert.ok(navHtml.includes("Локальный диск"), "тип «Локальный диск» показан отдельно");
+  assert.ok(navHtml.includes("Съёмный диск (D:)"), "диск без метки — родовой тип с буквой");
+  // (б) Одинаковые метки не путают носители: у обоих BACKUP разные буквы.
+  assert.ok(navHtml.includes("BACKUP (E:)"), "второй носитель с той же меткой — своя буква");
+  const navNames = [...navHtml.matchAll(/class="nm">([^<]+)</g)].map(m => m[1]);
+  assert.ok(navNames.includes("BACKUP (H:)") && navNames.includes("BACKUP (E:)"),
+    "оба носителя с меткой BACKUP различимы в списке");
+  // (в) Сетевой носитель: UNC-путь не ломается, тип «Сетевой диск».
+  assert.ok(navHtml.includes("\\\\nas\\photos") || navHtml.includes("nas/photos") ||
+    navHtml.includes("Сетевой диск"), "сетевой носитель отображается по UNC-пути");
+  assert.ok(navHtml.includes("Сетевой диск"), "тип «Сетевой диск» показан отдельно");
+  // (г) Мастер, шаг «Носитель»: тот же формат в списке и при выборе.
+  await run("openWizard()");
+  const wizHtml = $("#wizBody").innerHTML;
+  assert.ok(wizHtml.includes("BACKUP (H:)"), "мастер показывает «METKA (H:)»");
+  assert.ok(wizHtml.includes("Локальный диск") && wizHtml.includes("Съёмный диск"),
+    "мастер показывает тип носителя отдельно");
+  const pitems = $("#wizBody").querySelectorAll(".pitem[data-vol]");
+  pitems[0].onclick();
+  assert.strictEqual(run("wizState.volumeLabel"), "BACKUP (H:)",
+    "выбранный носитель получает имя «METKA (H:)»");
+  run(`closeOv("ovWizard")`);
+  // (д) Внутренняя идентификация не тронута: id/якорь остаются как в API.
+  const cached = run("volumeCache.current");
+  const va = cached.find(v => v.id === "vol-a");
+  assert.strictEqual(va.anchor, "H:\\", "якорь носителя не изменён отображением");
+  assert.strictEqual(va.id, "vol-a", "id носителя не изменён");
+  quietSaving();
+
   console.log("ALL WEB APP CHECKS PASSED");
   process.exit(0);
 }

@@ -73,6 +73,46 @@ const volumeCache = { current: [] };
 const volumeRootsCache = {};   // volumeId -> roots[] (undefined — ещё не загружены)
 const activeScans = new Map(); // rootId -> jobId идущего сканирования
 
+// ===== Отображение носителей (только представление; id/guid/якорь не трогаем) =====
+// API /api/volumes возвращает label (метка тома или null), media_type
+// (fixed/removable/network/cdrom/ramdisk/unknown — GetDriveTypeW на Windows)
+// и anchor (буква диска с слэшем, UNC-путь или путь каталога). Букву и метку
+// показываем вместе как «METKA (H:)»; без метки — родовой тип по media_type.
+// Тип носителя показывается отдельной подписью. При переподключении съёмного
+// диска буква может измениться — внутренняя идентификация (id/guid/match_identity)
+// на букву не опирается, поэтому отображение её не учитывает.
+
+const VOLUME_TYPE_LABELS = {
+  fixed: "Локальный диск",
+  removable: "Съёмный диск",
+  network: "Сетевой диск",
+  cdrom: "CD/DVD-дисковод",
+  ramdisk: "RAM-диск",
+};
+
+function volumeTypeLabel(v) {
+  if (!v) return "";
+  return VOLUME_TYPE_LABELS[v.media_type] || "Носитель";
+}
+
+// Буква диска из якоря: «H:\\» или «H:/» → «H:»; UNC и пути каталогов — null.
+function volumeDriveLetter(anchor) {
+  const m = /^([A-Za-z]):[\\/]/.exec(String(anchor || ""));
+  return m ? m[1].toUpperCase() + ":" : null;
+}
+
+// Человекочитаемое имя носителя для списков: «METKA (H:)» при метке и букве,
+// иначе родовой тип с буквой («Съёмный диск (D:)»), иначе якорь/имя.
+function volumeDisplayName(v) {
+  if (!v) return "—";
+  const letter = volumeDriveLetter(v.anchor);
+  const label = String(v.label || "").trim();
+  if (label && letter) return label + " (" + letter + ")";
+  if (letter) return volumeTypeLabel(v) + " (" + letter + ")";
+  if (label) return label;
+  return v.anchor || v.id || "—";
+}
+
 function searchLibraryLabel() {
   if (!managerState.ok || !managerState.activeId) return "";
   const lib = managerState.libraries.find(l => l.id === managerState.activeId);
@@ -190,7 +230,8 @@ function renderNavTree() {
     let html = '<div class="ti' + (selected ? " on" : "") + '" data-vol="' + esc(v.id) + '" title="' + esc(v.anchor || "") + '">' +
       '<span class="car">' + (roots && roots.length ? "▸" : "") + "</span>" +
       '<span class="dot ' + (v.status === "online" ? "online" : "offline") + '"></span>' +
-      '<span class="nm">' + esc(v.label || v.anchor || v.id) + "</span>" +
+      '<span class="nm">' + esc(volumeDisplayName(v)) + "</span>" +
+      '<span class="tag" title="' + esc(volumeTypeLabel(v)) + '">' + esc(volumeTypeLabel(v)) + "</span>" +
       '<span class="mic">' +
       '<button class="nbtn" data-nact="addroot" data-vid="' + esc(v.id) + '" title="Выбрать папки и подключить">папки…</button>' +
       '<button class="nbtn" data-nact="addroot-full" data-vid="' + esc(v.id) + '" title="Подключить весь носитель">диск</button>' +
@@ -264,7 +305,7 @@ function renderCrumb() {
   // без учёта регистра и ведущих слешей (пути в каталоге регистронезависимы).
   const norm = s => String(s || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   const base = norm(G.rootPath);
-  const crumbs = [{ label: vol.label || vol.anchor || "Носитель", prefix: "" }];
+  const crumbs = [{ label: volumeDisplayName(vol), prefix: "" }];
   if (base) {
     let acc = "";
     for (const part of base.split("/").filter(Boolean)) {
@@ -2253,6 +2294,8 @@ function normalizeViewerMetadata(meta, item) {
   } catch {}
   return {
     filename: meta.filename || item.filename || "",
+    // Метка тома из каталога — как есть; человекочитаемое имя с буквой диска
+    // показывает список носителей (volumeDisplayName), здесь это сводка файла.
     volumeLabel: meta.volume_label || "",
     volumeStatus: meta.volume_status || item.volume_status || "",
     relativePath: meta.relative_path || item.relative_path || "",
@@ -2762,7 +2805,8 @@ function renderWizStep() {
       (vols.length ? '<div class="plist">' + vols.map(v => {
         const on = v.id === wizState.volumeId;
         return '<div class="pitem" data-vol="' + esc(v.id) + '" style="' + (on ? "border-color:#4a6a9a" : "") + '">' +
-          '<span class="nm">' + esc(v.label || v.path || v.id) + "</span>" +
+          '<span class="nm">' + esc(volumeDisplayName(v)) + "</span>" +
+          '<span class="tag" title="' + esc(volumeTypeLabel(v)) + '">' + esc(volumeTypeLabel(v)) + "</span>" +
           '<span class="tag ' + (v.status === "online" ? "ok" : "warn") + '">' +
           esc(v.status === "online" ? "онлайн" : (v.status || "—")) + "</span></div>";
       }).join("") + "</div>" : '<p class="hint">Подключённых носителей нет — укажите путь ниже.</p>') +
@@ -2774,7 +2818,7 @@ function renderWizStep() {
         wizState.volumeId = p.dataset.vol;
         wizState.newPath = "";
         const v = (volumeCache.current || []).find(x => x.id === p.dataset.vol);
-        wizState.volumeLabel = v ? (v.label || v.path || v.id) : p.dataset.vol;
+        wizState.volumeLabel = v ? volumeDisplayName(v) : p.dataset.vol;
         renderWizStep();
       };
     });
@@ -2829,7 +2873,11 @@ $("#wizNext").onclick = async () => {
           method: "POST", json: { path, create_marker: false, allow_system_marker: false },
         });
         wizState.volumeId = volume.id;
-        wizState.volumeLabel = volume.label || volume.path || volume.id;
+        // После регистрации носитель есть в каталоге: берём его человекочитаемое
+        // имя из свежего списка (loadVolumes ниже обновит volumeCache), а не из
+        // ответа API, где может не быть media_type/anchor.
+        const fresh = (volumeCache.current || []).find(x => x.id === volume.id);
+        wizState.volumeLabel = fresh ? volumeDisplayName(fresh) : (volume.label || volume.path || volume.id);
         await loadVolumes();
       }
       wizState.step = 1;
