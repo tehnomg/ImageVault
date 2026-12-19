@@ -1799,19 +1799,41 @@ async function main() {
   assert.strictEqual($("#insp").classList.contains("rail"), false,
     "повторный клик ◨ разворачивает инспектор");
   assert.strictEqual($("#inspToggle").classList.contains("on"), false);
-  // (в) Узкая ширина (640–899): клик ◧ открывает оверлей (.open), рельс
-  // снимается; повторный клик — обратно в рельс.
+  // (в) Узкая ширина (640–899): навигатор по умолчанию ВИДИМЫЙ рельс; клик ◧
+  // снимает rail и открывает оверлей (.open); повторный клик снимает .open и
+  // возвращает в рельс. Кнопка #navToggle достижима (не offscreen).
   windowStub.innerWidth = 800;
+  run("initPanelState()");
+  assert.strictEqual($("#nav").classList.contains("rail"), true,
+    "при 640–899 навигатор по умолчанию в рельсе (кнопка видна)");
   $("#navToggle").click();
   assert.strictEqual($("#nav").classList.contains("open"), true,
-    "на узкой ширине ◧ открывает оверлей навигатора");
+    "клик ◧ из рельса открывает оверлей навигатора");
   assert.strictEqual($("#nav").classList.contains("rail"), false,
     "оверлей не рельс");
   $("#navToggle").click();
   assert.strictEqual($("#nav").classList.contains("open"), false,
-    "повторный клик прячет оверлей (возврат в рельс)");
+    "повторный клик прячет оверлей");
+  assert.strictEqual($("#nav").classList.contains("rail"), true,
+    "возврат в рельс после закрытия оверлея");
+  // (г) Узкая ширина <640: инспектор по умолчанию ВИДИМЫЙ рельс; клик ◨
+  // открывает right-оверлей (.open); повторный — возвращает в рельс.
+  windowStub.innerWidth = 466;
+  run("initPanelState()");
+  assert.strictEqual($("#insp").classList.contains("rail"), true,
+    "при <640 инспектор по умолчанию в рельсе (кнопка видна)");
+  $("#inspToggle").click();
+  assert.strictEqual($("#insp").classList.contains("open"), true,
+    "клик ◨ из рельса открывает оверлей инспектора");
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "оверлей инспектора не рельс");
+  $("#inspToggle").click();
+  assert.strictEqual($("#insp").classList.contains("open"), false,
+    "повторный клик прячет оверлей инспектора");
+  assert.strictEqual($("#insp").classList.contains("rail"), true,
+    "возврат инспектора в рельс после закрытия оверлея");
   windowStub.innerWidth = 1200;
-  // (г) Заголовок инспектора — «Инспектор» и кнопка ◨ в шапке.
+  // (д) Заголовок инспектора — «Инспектор» и кнопка ◨ в шапке.
   run("renderEmptyInspector()");
   const inspHtml = $("#insp").innerHTML;
   assert.ok(inspHtml.includes("Инспектор"), "заголовок инспектора — «Инспектор»");

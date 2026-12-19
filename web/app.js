@@ -2647,12 +2647,20 @@ function collapseInspectorPanel() {
 
 function toggleInspectorPanel() {
   if (window.innerWidth < 640) {
-    // Узкий экран: инспектор — оверлей; клик ◨ показывает/прячет его.
+    // Узкий экран: инспектор по умолчанию ВИДИМЫЙ рельс; клик ◨ снимает rail
+    // и открывает right-оверлей (.open), повторный клик снимает .open и
+    // возвращает в рельс.
     const box = $("#insp");
-    const open = box.classList.toggle("open");
-    box.classList.remove("rail");
-    $("#inspToggle").classList.toggle("on", !open);
-    if (open && !inspItem) renderEmptyInspector();
+    const wasRail = box.classList.contains("rail") && !box.classList.contains("open");
+    if (wasRail) {
+      box.classList.remove("rail");
+      box.classList.add("open");
+      if (!inspItem) renderEmptyInspector();
+    } else {
+      box.classList.remove("open");
+      box.classList.add("rail");
+    }
+    $("#inspToggle").classList.toggle("on", !box.classList.contains("open"));
     return;
   }
   if (inspectorCollapsed()) showInspectorPanel();
@@ -3070,17 +3078,25 @@ document.addEventListener("keydown", e => {
 // ===== Навигатор и общие клавиши =====
 
 // Кнопка ◧ в шапке навигатора. На широком экране (>899px) — рельс 44px
-// (.rail, .on = свёрнута). На узком (640–899px) — по умолчанию рельс; клик
-// открывает fixed-оверлей (.open), повторный клик возвращает в рельс.
+// (.rail, .on = свёрнута). На узком (640–899px) — по умолчанию ВИДИМЫЙ рельс;
+// клик снимает rail и открывает fixed-оверлей (.open), повторный клик снимает
+// .open и возвращает в рельс.
 $("#navToggle").onclick = () => {
   const nav = $("#nav");
   if (window.innerWidth > 899) {
     const collapsed = nav.classList.toggle("rail");
     $("#navToggle").classList.toggle("on", collapsed);
   } else {
-    const open = nav.classList.toggle("open");
-    nav.classList.remove("rail");
-    $("#navToggle").classList.toggle("on", !open);
+    // Узкий экран: rail → оверлей → rail.
+    const wasRail = nav.classList.contains("rail") && !nav.classList.contains("open");
+    if (wasRail) {
+      nav.classList.remove("rail");
+      nav.classList.add("open");
+    } else {
+      nav.classList.remove("open");
+      nav.classList.add("rail");
+    }
+    $("#navToggle").classList.toggle("on", !nav.classList.contains("open"));
   }
 };
 
@@ -3116,6 +3132,20 @@ async function initAfterAuth() {
   }
 }
 
+// Начальное состояние панелей по ширине окна. На узких экранах панели
+// должны быть ВИДИМЫМИ рельсами 44px с доступной кнопкой, иначе кнопка
+// оказывается за краем и панель нельзя открыть:
+//   ≥900px — обе панели колонками (без .rail);
+//   640–899px — навигатор в рельсе (.nav.rail), инспектор колонкой;
+//   <640px — навигатор в рельсе, инспектор тоже в рельсе (.insp.rail).
+// Перерисовка при resize не обязательна (мок-допустимо); важно именно
+// начальное состояние.
+function initPanelState() {
+  const w = window.innerWidth;
+  if (w < 900) $("#nav").classList.add("rail");
+  if (w < 640) $("#insp").classList.add("rail");
+}
+
 (async () => {
   try {
     renderCaps();
@@ -3126,6 +3156,7 @@ async function initAfterAuth() {
     renderNavTree();
     updateSearchUi();
     renderEmptyInspector();
+    initPanelState();
     const s = await (await fetch("/api/auth/status")).json();
     $("#logout").hidden = !s.auth_required;
     AUTHED = s.authenticated;
