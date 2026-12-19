@@ -60,8 +60,23 @@ function makeEl(name) {
       return t.__qs.get(sel);
     },
     // Управляемый набор вложенных элементов: тест выставляет __qsa(sel)
-    // до рендера, чтобы обработчики повесились на известные стабы.
-    querySelectorAll(sel) { return t.__qsa ? t.__qsa(sel) : []; },
+    // до рендера, чтобы обработчики повесились на известные стабы. Без
+    // __qsa — фильтрация распарсенных innerHTML-детей по ".class" и
+    // ".class[атрибут]" (достаточно для мастера носителей).
+    querySelectorAll(sel) {
+      if (t.__qsa) return t.__qsa(sel);
+      const cm = /^\.([\w-]+)(?:\[([\w-]+)\])?$/.exec(sel);
+      if (!cm) return [];
+      return t.children.filter(c => {
+        const cn = String(c.className || "");
+        if (cn.split(/\s+/).indexOf(cm[1]) < 0) return false;
+        if (cm[2]) {
+          const dk = cm[2].replace(/^data-/, "");
+          return c.dataset && c.dataset[dk] !== undefined && c.dataset[dk] !== "";
+        }
+        return true;
+      });
+    },
     closest() { return null; },
     replaceWith() {},
   };
@@ -71,7 +86,27 @@ function makeEl(name) {
       if (!(p in o)) o[p] = makeEl(name + "?");
       return o[p];
     },
-    set(o, p, v) { o[p] = v; return true; },
+    set(o, p, v) {
+      // Минимальный парсер: при установке innerHTML добавляет стабы-детей
+      // (класс/dataset из атрибутов), чтобы querySelectorAll после рендера
+      // возвращал реальные для теста элементы (мастер носителей и т.п.).
+      // Children не очищаются: S16 опирается на «старые + новые».
+      if (p === "innerHTML" && typeof v === "string" && v) {
+        const re = /<([a-zA-Z]\w*)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*\/?>/g;
+        let m;
+        while ((m = re.exec(v))) {
+          const el = makeEl(m[1]);
+          const cm = /class="([^"]*)"/.exec(m[2]);
+          if (cm) el.className = cm[1];
+          const dm = /data-([\w-]+)="([^"]*)"/g;
+          let d;
+          while ((d = dm.exec(m[2]))) el.dataset[d[1]] = d[2];
+          o.children.push(el);
+        }
+      }
+      o[p] = v;
+      return true;
+    },
   });
 }
 
@@ -129,6 +164,25 @@ const windowStub = {
   open(url) { this.openedUrls.push(String(url)); },
   addEventListener: (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); },
 };
+
+// matchMedia-заглушка: matches вычисляется из текущего innerWidth, change-
+// слушатели копятся, resizeTo(w) меняет ширину и рассылает change (как
+// настоящий браузер при пересечении breakpoint).
+const mqListeners = [];
+windowStub.matchMedia = q => {
+  const m = /max-width:\s*(\d+)px/.exec(q);
+  const limit = m ? Number(m[1]) : Infinity;
+  return {
+    media: q,
+    get matches() { return windowStub.innerWidth <= limit; },
+    addEventListener: (ev, fn) => { if (ev === "change") mqListeners.push(fn); },
+    removeEventListener: () => {},
+  };
+};
+function resizeTo(w) {
+  windowStub.innerWidth = w;
+  for (const fn of mqListeners) fn({ matches: true });
+}
 
 // ===== Маршрутизатор fetch =====
 
@@ -1598,13 +1652,18 @@ async function main() {
     { image_id: "s1", filename: "s1.jpg", relative_path: "fotos/s1.jpg", score: 0.9 },
     { image_id: "s2", filename: "s2.jpg", relative_path: "fotos/s2.jpg", score: 0.8 },
   ] };
+  // D1 оставил стейт gates включённым: каждый semantic-запрос висел бы в
+  // нерезолвнутом промисе. Выключаем gates для честной выдачи S16.
+  st.semanticGates = null;
   searchModeButtons[1].click(); // режим «По смыслу»
   $("#qInput").value = "похожие";
+  // Счёт детей grid фиксируем ДО рендера: стаб innerHTML не очищает children,
+  // поэтому новые карточки — это slice от прежнего размера.
+  const gridBefore16 = $("#grid").children.length;
   await run("runSearch()");
   await settle(4);
   assert.strictEqual(run("SEARCH.snapshot.items.length"), 2,
     "выдача поиска содержит два результата");
-  const gridBefore16 = $("#grid").children.length;
   const cells16 = $("#grid").children.slice(gridBefore16)
     .filter(c => String(c.className).indexOf("card") === 0);
   assert.strictEqual(cells16.length, 2, "карточки выдачи отрисованы");
@@ -1681,15 +1740,18 @@ async function main() {
   await run("loadVolumes()");
   await run("openWizard()");
   assert.strictEqual(run("wizState.step"), 0);
-  // Шаг носителя: выбираем подключённый носитель и идём дальше.
-  const volItems = $("#wizBody").querySelectorAll(".pitem[data-vol]");
+  // Шаг носителя: выбираем подключённый носитель и идём дальше. Позиция в
+  // списке ненадёжна (стабы накапливаются): фильтруем по data-vol.
+  const volItems = $("#wizBody").querySelectorAll(".pitem[data-vol]")
+    .filter(p => p.dataset.vol === "vol-w3");
   assert.ok(volItems.length >= 1, "список носителей отрисован");
   volItems[0].onclick();
   await run(`$("#wizNext").onclick()`);
   assert.strictEqual(run("wizState.step"), 1, "переход на шаг «Источники»");
-  // Шаг «Источники»: два прямых действия.
-  const pickBtn = $("#wizBody").querySelector("#wizPick");
-  const fullBtn = $("#wizBody").querySelector("#wizFull");
+  // Шаг «Источники»: два прямых действия. Обработчики app.js вешает на
+  // глобальные $("#wizPick")/$("#wizFull") (тот же elCache, что и в тесте).
+  const pickBtn = $("#wizPick");
+  const fullBtn = $("#wizFull");
   assert.ok(pickBtn && typeof pickBtn.onclick === "function",
     "кнопка «Выбрать папки» имеет обработчик");
   assert.ok(fullBtn && typeof fullBtn.onclick === "function",
@@ -1711,7 +1773,8 @@ async function main() {
     "скан запущен для выбранного корня");
   // (г) «Добавить весь носитель»: прямой вызов roots {relative_path:""}.
   await run("openWizard()");
-  const volItems2 = $("#wizBody").querySelectorAll(".pitem[data-vol]");
+  const volItems2 = $("#wizBody").querySelectorAll(".pitem[data-vol]")
+    .filter(p => p.dataset.vol === "vol-w3");
   volItems2[0].onclick();
   await run(`$("#wizNext").onclick()`);
   assert.strictEqual(run("wizState.step"), 1);
@@ -1754,10 +1817,14 @@ async function main() {
   assert.ok(wizHtml.includes("BACKUP (H:)"), "мастер показывает «METKA (H:)»");
   assert.ok(wizHtml.includes("Локальный диск") && wizHtml.includes("Съёмный диск"),
     "мастер показывает тип носителя отдельно");
+  // Стабы innerHTML накапливаются между рендерами: берём пitem нужного
+  // носителя по data-vol, а не по позиции.
   const pitems = $("#wizBody").querySelectorAll(".pitem[data-vol]");
-  pitems[0].onclick();
+  const pitemA = pitems.filter(p => p.dataset.vol === "vol-a")[0];
+  assert.ok(pitemA, "мастер показывает носитель vol-a");
+  pitemA.onclick();
   assert.strictEqual(run("wizState.volumeLabel"), "BACKUP (H:)",
-    "выбранный носитель получает имя «METKA (H:)»");
+    "выбранный носитель получает имя «BACKUP (H:)»");
   run(`closeOv("ovWizard")`);
   // (д) Внутренняя идентификация не тронута: id/якорь остаются как в API.
   const cached = run("volumeCache.current");
@@ -1802,8 +1869,9 @@ async function main() {
   // (в) Узкая ширина (640–899): навигатор по умолчанию ВИДИМЫЙ рельс; клик ◧
   // снимает rail и открывает оверлей (.open); повторный клик снимает .open и
   // возвращает в рельс. Кнопка #navToggle достижима (не offscreen).
-  windowStub.innerWidth = 800;
-  run("initPanelState()");
+  resizeTo(800);
+  run("userNavOpen = null; userInspOpen = null;");
+  run("applyPanelState()");
   assert.strictEqual($("#nav").classList.contains("rail"), true,
     "при 640–899 навигатор по умолчанию в рельсе (кнопка видна)");
   $("#navToggle").click();
@@ -1818,8 +1886,9 @@ async function main() {
     "возврат в рельс после закрытия оверлея");
   // (г) Узкая ширина <640: инспектор по умолчанию ВИДИМЫЙ рельс; клик ◨
   // открывает right-оверлей (.open); повторный — возвращает в рельс.
-  windowStub.innerWidth = 466;
-  run("initPanelState()");
+  resizeTo(466);
+  run("userNavOpen = null; userInspOpen = null;");
+  run("applyPanelState()");
   assert.strictEqual($("#insp").classList.contains("rail"), true,
     "при <640 инспектор по умолчанию в рельсе (кнопка видна)");
   $("#inspToggle").click();
@@ -1832,7 +1901,7 @@ async function main() {
     "повторный клик прячет оверлей инспектора");
   assert.strictEqual($("#insp").classList.contains("rail"), true,
     "возврат инспектора в рельс после закрытия оверлея");
-  windowStub.innerWidth = 1200;
+  resizeTo(1200);
   // (д) Заголовок инспектора — «Инспектор» и кнопка ◨ в шапке.
   run("renderEmptyInspector()");
   const inspHtml = $("#insp").innerHTML;
@@ -1842,6 +1911,63 @@ async function main() {
   assert.ok(inspHtml.includes("phead"), "шапка инспектора использует общую геометрию .phead");
   quietSaving();
 
+  // ---------------------------------------------------------------
+  // R. Задача №4: пересчёт breakpoint в обе стороны + сохранение
+  // пользовательского состояния при resize и пересечениях.
+  // ---------------------------------------------------------------
+  resizeTo(1200);
+  run("userNavOpen = null; userInspOpen = null;");
+  run("applyPanelState()");
+  assert.strictEqual($("#nav").classList.contains("rail"), false, "1200: навигатор колонкой");
+  assert.strictEqual($("#insp").classList.contains("rail"), false, "1200: инспектор колонкой");
+  // 1280 → 820: навигатор в рельс, инспектор колонкой.
+  resizeTo(820);
+  assert.strictEqual($("#nav").classList.contains("rail"), true, "820: навигатор в рельсе");
+  assert.strictEqual($("#insp").classList.contains("rail"), false, "820: инспектор колонкой");
+  // 820 → 1280: возврат навигатора.
+  resizeTo(1280);
+  assert.strictEqual($("#nav").classList.contains("rail"), false, "1280: навигатор снова колонкой");
+  // 1280 → 466: обе панели в рельсах.
+  resizeTo(466);
+  assert.strictEqual($("#nav").classList.contains("rail"), true, "466: навигатор в рельсе");
+  assert.strictEqual($("#insp").classList.contains("rail"), true, "466: инспектор в рельсе");
+  // 466 → 820: инспектор колонкой, навигатор рельс.
+  resizeTo(820);
+  assert.strictEqual($("#insp").classList.contains("rail"), false, "820: инспектор колонкой");
+  // 466 → 820 → 1280: полное восстановление широкого режима.
+  resizeTo(1280);
+  assert.strictEqual($("#nav").classList.contains("rail"), false);
+  assert.strictEqual($("#insp").classList.contains("rail"), false);
+  // Ручное закрытие + resize внутри той же полосы: выбор не сбрасывается.
+  $("#navToggle").click();
+  assert.strictEqual($("#nav").classList.contains("rail"), true, "ручное закрытие навигатора");
+  resizeTo(1100);
+  assert.strictEqual($("#nav").classList.contains("rail"), true,
+    "resize внутри полосы не сбрасывает ручной выбор");
+  // Переход через breakpoint после ручного закрытия: выбор сохранён.
+  resizeTo(820);
+  assert.strictEqual($("#nav").classList.contains("rail"), true, "ручной выбор переживает breakpoint");
+  // Ручное открытие на узкой + переход на широкую: колонка развёрнута.
+  $("#navToggle").click();
+  assert.strictEqual($("#nav").classList.contains("open"), true, "оверлей на узкой ширине");
+  resizeTo(1280);
+  assert.strictEqual($("#nav").classList.contains("open"), false, "на широкой оверлей снят");
+  assert.strictEqual($("#nav").classList.contains("rail"), false, "ручное открытие переживает breakpoint");
+  // Инспектор: ручное закрытие → 466 (остаётся рельс) → ручное открытие → 1280.
+  $("#inspToggle").click();
+  assert.strictEqual($("#insp").classList.contains("rail"), true, "ручное закрытие инспектора");
+  resizeTo(466);
+  assert.strictEqual($("#insp").classList.contains("rail"), true, "инспектор остаётся в рельсе");
+  $("#inspToggle").click();
+  assert.strictEqual($("#insp").classList.contains("open"), true, "оверлей инспектора на 466");
+  resizeTo(1280);
+  assert.strictEqual($("#insp").classList.contains("open"), false);
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "ручное открытие инспектора переживает breakpoint");
+  // .on синхронны с фактическим состоянием (обе развёрнуты).
+  assert.strictEqual($("#navToggle").classList.contains("on"), false);
+  assert.strictEqual($("#inspToggle").classList.contains("on"), false);
+
   console.log("ALL WEB APP CHECKS PASSED");
   process.exit(0);
 }
@@ -1850,4 +1976,11 @@ main().catch(err => {
   console.error((err && err.stack) || err);
   process.exit(1);
 });
+
+// Watchdog: если main зависнет (нерезолвнутый gate и т.п.), процесс раньше
+// молча выходил с кодом 0. Теперь через 120 с — честная ошибка.
+setTimeout(() => {
+  console.error("HARNESS TIMEOUT: main не завершился за 120 с");
+  process.exit(1);
+}, 120000);
 

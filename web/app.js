@@ -2626,45 +2626,35 @@ let inspMeta = null;   // нормализованные метаданные, �
 // Панель инспектора: свёрнута в рельс 44px (.rail) или развёрнута. На узких
 // экранах (<640px) свёрнутая панель — right-оверлей за краем (.open показывает).
 // Семантика кнопки #inspToggle: .on = панель СВЁРНУТА (едино для ◧/◨).
+//
+// Задача №4: состояние панелей = адаптивное (matchMedia-полосы 900/640) +
+// пользовательское (userNavOpen/userInspOpen, null = по адаптивному умолчанию).
+// Единая идемпотентная applyPanelState() выводит классы .rail/.open/.on;
+// listeners matchMedia срабатывают только на пересечении breakpoint, поэтому
+// мелкий resize внутри полосы ничего не сбрасывает.
 function inspectorCollapsed() {
   const box = $("#insp");
   return box.classList.contains("rail") || box.classList.contains("hidden");
 }
 
 function showInspectorPanel() {
-  const box = $("#insp");
-  box.classList.remove("rail", "hidden");
-  $("#inspToggle").classList.remove("on");
+  userInspOpen = true;
+  applyPanelState();
   if (!inspItem) renderEmptyInspector();
 }
 
 function collapseInspectorPanel() {
-  const box = $("#insp");
-  box.classList.add("rail");
-  box.classList.remove("open");
-  $("#inspToggle").classList.add("on");
+  userInspOpen = false;
+  applyPanelState();
 }
 
 function toggleInspectorPanel() {
-  if (window.innerWidth < 640) {
-    // Узкий экран: инспектор по умолчанию ВИДИМЫЙ рельс; клик ◨ снимает rail
-    // и открывает right-оверлей (.open), повторный клик снимает .open и
-    // возвращает в рельс.
-    const box = $("#insp");
-    const wasRail = box.classList.contains("rail") && !box.classList.contains("open");
-    if (wasRail) {
-      box.classList.remove("rail");
-      box.classList.add("open");
-      if (!inspItem) renderEmptyInspector();
-    } else {
-      box.classList.remove("open");
-      box.classList.add("rail");
-    }
-    $("#inspToggle").classList.toggle("on", !box.classList.contains("open"));
-    return;
-  }
-  if (inspectorCollapsed()) showInspectorPanel();
-  else collapseInspectorPanel();
+  const box = $("#insp");
+  const tiny = MQ_TINY.matches;
+  const expanded = tiny ? box.classList.contains("open") : !box.classList.contains("rail");
+  userInspOpen = !expanded;
+  applyPanelState();
+  if (userInspOpen && !inspItem) renderEmptyInspector();
 }
 
 // Пустое состояние панели: шапка с кнопкой ◨ и подсказка. Вызывается, когда
@@ -3083,21 +3073,10 @@ document.addEventListener("keydown", e => {
 // .open и возвращает в рельс.
 $("#navToggle").onclick = () => {
   const nav = $("#nav");
-  if (window.innerWidth > 899) {
-    const collapsed = nav.classList.toggle("rail");
-    $("#navToggle").classList.toggle("on", collapsed);
-  } else {
-    // Узкий экран: rail → оверлей → rail.
-    const wasRail = nav.classList.contains("rail") && !nav.classList.contains("open");
-    if (wasRail) {
-      nav.classList.remove("rail");
-      nav.classList.add("open");
-    } else {
-      nav.classList.remove("open");
-      nav.classList.add("rail");
-    }
-    $("#navToggle").classList.toggle("on", !nav.classList.contains("open"));
-  }
+  const narrow = MQ_NARROW.matches;
+  const expanded = narrow ? nav.classList.contains("open") : !nav.classList.contains("rail");
+  userNavOpen = !expanded;
+  applyPanelState();
 };
 
 // Escape закрывает по приоритету: палитра → оверлей → (просмотрщик —
@@ -3132,19 +3111,41 @@ async function initAfterAuth() {
   }
 }
 
-// Начальное состояние панелей по ширине окна. На узких экранах панели
-// должны быть ВИДИМЫМИ рельсами 44px с доступной кнопкой, иначе кнопка
-// оказывается за краем и панель нельзя открыть:
-//   ≥900px — обе панели колонками (без .rail);
-//   640–899px — навигатор в рельсе (.nav.rail), инспектор колонкой;
-//   <640px — навигатор в рельсе, инспектор тоже в рельсе (.insp.rail).
-// Перерисовка при resize не обязательна (мок-допустимо); важно именно
-// начальное состояние.
-function initPanelState() {
-  const w = window.innerWidth;
-  if (w < 900) $("#nav").classList.add("rail");
-  if (w < 640) $("#insp").classList.add("rail");
+// Задача №4: адаптивное состояние панелей + пересчёт при пересечении
+// breakpoint в обе стороны. Полосы: ≥900 — обе колонками; 640–899 — навигатор
+// рельс+оверлей, инспектор колонкой; <640 — инспектор рельс+оверлей.
+// Пользовательский выбор (userNavOpen/userInspOpen) переживает пересечение
+// полосы там, где это логично; внутри полосы resize ничего не меняет.
+const MQ_NARROW = window.matchMedia("(max-width: 899px)");
+const MQ_TINY = window.matchMedia("(max-width: 639px)");
+let userNavOpen = null;
+let userInspOpen = null;
+
+// expanded в узкой полосе = оверлей (.open), в широкой = колонка без .rail;
+// collapsed = рельс 44px с видимой кнопкой.
+function panelExpanded(box, expanded, narrow) {
+  if (narrow) {
+    box.classList.toggle("open", expanded);
+    box.classList.toggle("rail", !expanded);
+  } else {
+    box.classList.remove("open");
+    box.classList.toggle("rail", !expanded);
+  }
 }
+
+function applyPanelState() {
+  const narrowNav = MQ_NARROW.matches;
+  const tiny = MQ_TINY.matches;
+  const navExp = userNavOpen !== null ? userNavOpen : !narrowNav;
+  const inspExp = userInspOpen !== null ? userInspOpen : !tiny;
+  panelExpanded($("#nav"), navExp, narrowNav);
+  panelExpanded($("#insp"), inspExp, tiny);
+  $("#navToggle").classList.toggle("on", !navExp);
+  $("#inspToggle").classList.toggle("on", !inspExp);
+}
+
+MQ_NARROW.addEventListener("change", applyPanelState);
+MQ_TINY.addEventListener("change", applyPanelState);
 
 (async () => {
   try {
@@ -3156,7 +3157,7 @@ function initPanelState() {
     renderNavTree();
     updateSearchUi();
     renderEmptyInspector();
-    initPanelState();
+    applyPanelState();
     const s = await (await fetch("/api/auth/status")).json();
     $("#logout").hidden = !s.auth_required;
     AUTHED = s.authenticated;
