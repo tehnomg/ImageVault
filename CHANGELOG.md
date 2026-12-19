@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 ### Added
+- Standard library home directory (PR #59): `%USERPROFILE%\ImageVault.lib` on Windows and
+  `~/.imagevault-lib` on POSIX (override: `IMAGEVAULT_LIBRARY_HOME`). New libraries are
+  pre-filled inside the home container by the manager UI; the container itself is not a
+  library, nesting inside it is exactly one level, and any valid location outside the
+  container is allowed. Location rules are validated server-side on create and import.
+- Library unregister and user-performed physical deletion (PR #60): «Убрать из реестра»
+  removes only the registry entry (files stay on disk; the library can be re-imported);
+  «Удалить с диска» validates (exact-name confirmation, trusted registry path, safety
+  checks), stops the owned worker, performs a fail-closed DB lock check and opens the
+  folder in Windows Explorer. The user deletes the folder through the Recycle Bin and
+  unregisters the entry separately. Windows only; POSIX returns a clear error.
 - Loopback-only library process manager with persistent library registry, last-used library restoration, worker start/stop/switch lifecycle, and a recovery page when no worker is active.
 - Browser library selector and new-library workflow; each library has an independent data directory and SQLite database. The existing worker-owned `DatabaseProcessLock` remains the sole database ownership lock.
 - Restored transactional SQLite migrations and added migration 0003 for OCR, semantic embeddings, classifications and duplicate confirmations. Existing version-2 databases upgrade forward; verified databases from the former canonical-schema build are adopted without rewriting catalog data. `database/schema.sql` remains frozen as a legacy fingerprint reference.
