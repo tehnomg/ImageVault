@@ -1,5 +1,5 @@
 from __future__ import annotations
-import logging, math, uuid
+import json, logging, math, uuid
 from pathlib import Path
 
 from PIL import Image
@@ -994,9 +994,29 @@ class CatalogService:
                 raise ServiceError("offline", f"image volume is offline: {iid}")
             if row["scan_status"] != "ok":
                 raise ServiceError("bad_request", f"image is not readable in catalog: {iid}")
-        return repo.create_job(
-            self.db.conn(), "embedding_images", {"image_ids": ids}, priority=5,
-        )
+        # Dedup guard для одиночных запросов (путь UI «поставить образец в
+        # очередь»): пока изображение уже pending/running внутри
+        # embedding_images-задания, повторный запрос возвращает id этого
+        # задания вместо дубля (идемпотентная повторная постановка).
+        # Пакетные запросы сохраняют прежнюю семантику: одно новое задание
+        # содержит весь переданный список, поэтому один запрос всегда
+        # соответствует одному заданию со всеми запрошенными изображениями.
+        # BEGIN IMMEDIATE сериализует проверку с конкурентными вставками.
+        with self.db.tx() as conn:
+            if len(ids) == 1:
+                rows = conn.execute(
+                    "SELECT id, payload_json FROM jobs WHERE kind='embedding_images' "
+                    "AND status IN ('pending','running') ORDER BY created_at"
+                ).fetchall()
+                for row in rows:
+                    try:
+                        qids = [str(q) for q in
+                                json.loads(row["payload_json"]).get("image_ids", [])]
+                    except (TypeError, ValueError):
+                        continue
+                    if ids[0] in qids:
+                        return row["id"]
+            return repo.create_job(conn, "embedding_images", {"image_ids": ids}, priority=5)
 
     def request_embedding_root(self, root_id: str) -> str:
         conn = self.db.conn()
@@ -1306,7 +1326,7 @@ class CatalogService:
                 with self.db.tx() as tx:
                     repo.mark_analyses_stale(tx, image_id)
             raise ServiceError(
-                "conflict",
+                "embedding_not_ready",
                 "This image has no current embedding. Run its embedding job, then retry."
             )
         dtype = "<f4" if cached["vector_dtype"] == "float32" else "<f2"

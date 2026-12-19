@@ -225,6 +225,12 @@ const st = {
   sample: { sample: null },
   sampleImage: { bytes: "fake-image-bytes", fail404: false },
   jobs: { items: [], paused: false },
+  // Сценарии «поиск во время индексирования»: список заданий для
+  // /api/jobs/{id}, журнал постановок embeddings и переопределения ответа
+  // /api/images/{id}/similar (в том числе ошибки с кодом).
+  jobsList: [],
+  embedEnqueues: [],
+  similarCatalog: {},
   manager: {
     status: { running: true, library: { id: "lib-1", name: "Основная" } },
     libraries: { libraries: [{ id: "lib-1", name: "Основная", data_dir: "E:\\lib1" }],
@@ -291,7 +297,25 @@ function route(url, opts = {}) {
   if (u.startsWith("/api/jobs")) {
     if (u === "/api/jobs/pause") { st.jobs.paused = true; return reply({ ok: true }); }
     if (u === "/api/jobs/resume") { st.jobs.paused = false; return reply({ ok: true }); }
-    return reply(st.jobs);
+    // Активные задания сценариев (jobsList) и обычные (st.jobs.items)
+    // видны одинаково: и списком, и по идентификатору.
+    const allJobs = st.jobsList.concat(st.jobs.items || []);
+    const jobMatch = u.match(/^\/api\/jobs\/([^\/?]+)$/);
+    if (jobMatch) {
+      const job = allJobs.find(j => j.id === jobMatch[1]);
+      if (job) return reply(job);
+      return reply({ message: "задание не найдено" }, { ok: false, status: 404 });
+    }
+    return reply({ items: allJobs, paused: st.jobs.paused });
+  }
+  if (u === "/api/embeddings/images" && (opts.method || "GET").toUpperCase() === "POST") {
+    const payload = JSON.parse(opts.body || "{}");
+    st.embedEnqueues.push(payload);
+    const job = st.embedEnqueueResult ||
+      { id: "embed-job-" + st.embedEnqueues.length, kind: "embedding_images",
+        status: "pending", payload_json: JSON.stringify({ image_ids: payload.image_ids || [] }) };
+    st.jobsList.push(job);
+    return reply({ job_id: job.id });
   }
   // --- Папки, поиск, образцы ---
   if (u.startsWith("/api/images/folders")) return reply({ items: st.folders });
@@ -333,6 +357,18 @@ function route(url, opts = {}) {
     if (st.imagesFail) return reply({ message: "каталог недоступен" }, { ok: false, status: 500 });
     if (st.imagesGate) return new Promise(resolve => st.imagesGate.push(resolve));
     return reply(st.images);
+  }
+  const similarMatch = u.match(/^\/api\/images\/([^\/?]+)\/similar/);
+  if (similarMatch && (opts.method || "GET").toUpperCase() === "GET") {
+    const id = decodeURIComponent(similarMatch[1]);
+    const override = st.similarCatalog[id];
+    if (override && override.__error) {
+      return reply(
+        { error: override.__error, message: override.__message || "ошибка" },
+        { ok: false, status: override.__status || 409 }
+      );
+    }
+    return reply(override || st.similar);
   }
   const imgMatch = u.match(/^\/api\/images\/([^\/?]+)/);
   if (imgMatch) {
@@ -2107,6 +2143,115 @@ async function main() {
   resizeTo(466);
   assert.strictEqual($("#insp").classList.contains("rail"), true,
     "466: правило №58 не применяется, инспектор в рельсе");
+  quietSaving();
+
+  // ---------------------------------------------------------------
+  // E-sample. Поиск во время индексирования: «у образца нет embedding» —
+  // состояние, а не фатальная ошибка. Галерея не затирается, действия
+  // предлагаются в строке статуса; дедуп по активным заданиям.
+  // ---------------------------------------------------------------
+  run(`SEARCH.mode = "sample";
+       SEARCH.sample = { image_id: "img-sample", name: "образец" };`);
+  st.similarCatalog = {
+    "img-sample": { __error: "embedding_not_ready",
+                    __message: "This image has no current embedding. Run its embedding job, then retry." },
+  };
+  st.jobsList = [];
+  st.embedEnqueues = [];
+
+  // E1. образца нет в индексе: объяснение в статусе, кнопка очереди,
+  // сетка галерея остаётся нетронутой.
+  const gridBeforeE = $("#grid").innerHTML;
+  await run("runSearch()");
+  assert.strictEqual($("#searchBar").hidden, false, "E1: строка поиска видна");
+  assert.ok($("#semantic-status").textContent.includes("ещё нет embedding"),
+    "E1: понятное объяснение состояния");
+  assert.ok($("#sampleEmbedAction").innerHTML.includes("Поставить образец в очередь"),
+    "E1: предложена постановка образца в очередь");
+  assert.strictEqual($("#grid").innerHTML, gridBeforeE,
+    "E1: сетка не заменена полноэкранной ошибкой");
+  const snapshotAfterE1 = run("SEARCH.snapshot");
+
+  // E2. постановка в очередь: одно задание, состояния «в очереди» → «готово»,
+  // затем явный «Повторить поиск» (без автоматического запуска).
+  $("#seQueue").click();
+  await settle(6);
+  assert.strictEqual(st.embedEnqueues.length, 1, "E2: ровно одно задание создано");
+  assert.deepStrictEqual(st.embedEnqueues[0], { image_ids: ["img-sample"] },
+    "E2: задание содержит образец");
+  assert.ok($("#semantic-status").textContent.includes("в очереди"),
+    "E2: состояние «в очереди» показано");
+  assert.ok($("#sampleEmbedAction").innerHTML.includes("В очереди"),
+    "E2: кнопка очереди заменена состоянием (блокировка повторного нажатия)");
+  // Дожидаемся завершения задания и перехода в состояние «готово».
+  st.jobsList[0].status = "completed";
+  for (let i = 0; i < 30 && !$("#semantic-status").textContent.includes("Embedding готов"); i++)
+    await sleep(150);
+  assert.ok($("#semantic-status").textContent.includes("Embedding готов. Теперь можно повторить поиск"),
+    "E2: готовое сообщение показано");
+  assert.ok($("#sampleEmbedAction").innerHTML.includes("Повторить поиск"),
+    "E2: предложен явный повтор поиска");
+  assert.strictEqual(run("SEARCH.snapshot"), snapshotAfterE1,
+    "E2: поиск не запустился автоматически");
+  // Явный повтор: образец теперь проиндексирован.
+  st.similarCatalog["img-sample"] = {
+    items: [{ image_id: "img-1", filename: "1.jpg", relative_path: "fotos/1.jpg" }],
+  };
+  $("#seRetry").click();
+  await settle(8);
+  assert.ok($("#semantic-status").textContent.includes("Результатов: 1"),
+    "E2: повторный поиск выполнен вручную и дал результат");
+  assert.strictEqual(run("SEARCH.snapshot.items.length"), 1);
+
+  // E3. образец уже в очереди: повторный поиск показывает состояние задания,
+  // а не кнопку постановки (защита от дублей на стороне UI).
+  st.jobsList = [{ id: "job-active", kind: "embedding_images", status: "pending",
+                   payload_json: JSON.stringify({ image_ids: ["img-sample"] }) }];
+  st.similarCatalog["img-sample"] = { __error: "embedding_not_ready" };
+  const pE3 = run("runSearch()");
+  await settle(6);
+  assert.ok($("#semantic-status").textContent.includes("в очереди"),
+    "E3: показано состояние активного задания");
+  assert.ok(!$("#sampleEmbedAction").innerHTML.includes("Поставить образец в очередь"),
+    "E3: дубль-кнопка не предлагается");
+  st.jobsList[0].status = "completed";
+  await pE3;
+  assert.ok($("#semantic-status").textContent.includes("Embedding готов"),
+    "E3: завершение активного задания отображено");
+
+  // E4. сервер эмбеддингов недоступен: понятное сообщение, без кнопки
+  // постановки в очередь (она не решила бы проблему).
+  st.jobsList = [];
+  st.similarCatalog["img-sample"] = { __error: "unavailable", __status: 503,
+                                      __message: "embedding server is down" };
+  const gridBeforeE4 = $("#grid").innerHTML;
+  await run("runSearch()");
+  assert.ok($("#semantic-status").textContent.includes("Embedding-сервер недоступен"),
+    "E4: сообщение о недоступном сервере");
+  assert.strictEqual($("#sampleEmbedAction").hidden, true,
+    "E4: кнопка очереди не показана при недоступном сервере");
+  assert.strictEqual($("#grid").innerHTML, gridBeforeE4,
+    "E4: сетка не заменена полноэкранной ошибкой");
+
+  // E5. комбинированный поиск (текст + образец): основной результат
+  // показывается, состояние образца — как частичное предупреждение.
+  run(`SEARCH.mode = "text"; SEARCH.withSample = true;`);
+  $("#qInput").value = "закат";
+  st.images = { items: [], total: 0 };
+  st.ocr = { items: [] };
+  st.similarCatalog["img-sample"] = { __error: "embedding_not_ready" };
+  await run("runSearch()");
+  assert.ok($("#semantic-status").textContent.includes("Частичный результат"),
+    "E5: частичный результат помечен");
+  assert.ok(run("SEARCH.partialWarning").includes("не проиндексирован"),
+    "E5: предупреждение объясняет состояние образца");
+  assert.ok($("#sampleEmbedAction").innerHTML.includes("Поставить образец в очередь"),
+    "E5: действие для образца доступно");
+  // Восстановление состояния для последующих проверок.
+  run(`SEARCH.sample = null; SEARCH.withSample = false; SEARCH.mode = "text";
+       SEARCH.partialWarning = "";`);
+  st.similarCatalog = {};
+  st.jobsList = [];
   quietSaving();
 
   console.log("ALL WEB APP CHECKS PASSED");

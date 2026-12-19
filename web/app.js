@@ -46,8 +46,17 @@ async function api(path, opts = {}) {
   }
   if (!r.ok) {
     let msg = r.statusText;
-    try { msg = (await r.json()).message || msg; } catch {}
-    throw new Error(msg);
+    let code = "";
+    try {
+      const payload = await r.json();
+      msg = payload.message || msg;
+      code = payload.error || "";
+    } catch {}
+    // Минимальное расширение контракта: код бизнес-ошибки добавляется к
+    // исключению, message остаётся прежним для всех существующих обработчиков.
+    const err = new Error(msg);
+    err.code = code;
+    throw err;
   }
   return r.json();
 }
@@ -1949,6 +1958,147 @@ async function fetchSimilar(cond, limit) {
   return (data.items || []).filter(x => x.image_id).map(x => normalizeHit(x, "similar"));
 }
 
+// ===== Состояние embedding образца: поиск во время индексирования =====
+// «У образца нет embedding» — состояние незавершённой индексации, а не
+// фатальная ошибка поиска: галерея остаётся на месте, действия предлагаются
+// внутри строки статуса. Коды приходят из контракта ошибок API (err.code).
+
+let sampleEmbedWatcher = 0;
+
+const isSampleEmbedStateCode = (code) =>
+  code === "embedding_not_ready" || code === "unavailable";
+
+function jobCoversImage(job, imageId) {
+  if (job.kind !== "embedding_images") return false;
+  try {
+    return (JSON.parse(job.payload_json || "{}").image_ids || []).includes(imageId);
+  } catch { return false; }
+}
+
+// Единственный источник истины о том, что образец уже в очереди или
+// обрабатывается: активные задания embedding_images из /api/jobs.
+async function findActiveEmbeddingJob(imageId) {
+  const data = await api("/api/jobs?limit=500");
+  return (data.items || []).find(
+    (j) => ["pending", "running"].includes(j.status) && jobCoversImage(j, imageId)
+  ) || null;
+}
+
+function clearSampleEmbedAction() {
+  sampleEmbedWatcher++;
+  const box = $("#sampleEmbedAction");
+  box.innerHTML = "";
+  box.hidden = true;
+}
+
+function showEmbedServerDown() {
+  clearSampleEmbedAction();
+  $("#searchBar").hidden = false;
+  $("#semantic-status").textContent =
+    "Embedding-сервер недоступен. Проверьте его состояние и повторите позже.";
+}
+
+function renderQueueButton(imageId, token) {
+  const box = $("#sampleEmbedAction");
+  box.hidden = false;
+  box.innerHTML =
+    '<button class="btn sm" id="seQueue" type="button">Поставить образец в очередь</button>';
+  $("#seQueue").onclick = () => {
+    if (token === sampleEmbedWatcher) enqueueSampleEmbedding(imageId, token);
+  };
+}
+
+async function watchSampleEmbedJob(jobId, imageId, token) {
+  const box = $("#sampleEmbedAction");
+  const alive = () => token === sampleEmbedWatcher;
+  const setStatus = (text) => { if (alive()) $("#semantic-status").textContent = text; };
+  for (;;) {
+    let job;
+    try { job = await api("/api/jobs/" + jobId); }
+    catch (e) {
+      if (!alive()) return;
+      setStatus("Задание embedding образца: " + e.message);
+      renderQueueButton(imageId, token);
+      return;
+    }
+    if (!alive()) return;
+    if (job.status === "pending") {
+      setStatus("Образец в очереди на создание embedding.");
+      box.hidden = false;
+      box.innerHTML = '<span class="hint">В очереди…</span>';
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      continue;
+    }
+    if (job.status === "running") {
+      setStatus("Создаётся embedding образца…");
+      box.hidden = false;
+      box.innerHTML = '<span class="hint">Обрабатывается…</span>';
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      continue;
+    }
+    if (job.status === "completed") {
+      // Поиск автоматически не запускается: действие остаётся под контролем пользователя.
+      setStatus("Embedding готов. Теперь можно повторить поиск.");
+      box.hidden = false;
+      box.innerHTML =
+        '<button class="btn sm pri" id="seRetry" type="button">Повторить поиск</button>';
+      $("#seRetry").onclick = () => { if (alive()) runSearch(); };
+      return;
+    }
+    setStatus(
+      "Задание embedding образца не выполнено" +
+      (job.error ? ": " + job.error : ".") +
+      " Можно поставить образец в очередь снова."
+    );
+    renderQueueButton(imageId, token);
+    return;
+  }
+}
+
+async function enqueueSampleEmbedding(imageId, token) {
+  const box = $("#sampleEmbedAction");
+  const alive = () => token === sampleEmbedWatcher;
+  box.hidden = false;
+  box.innerHTML = '<span class="hint">Ставлю в очередь…</span>';
+  // Повторная проверка: если задание уже активно, наблюдаем за ним, не создавая нового.
+  let jobId = null;
+  try {
+    const job = await findActiveEmbeddingJob(imageId);
+    if (job) jobId = job.id;
+  } catch {}
+  if (!alive()) return;
+  if (!jobId) {
+    try {
+      const result = await api("/api/embeddings/images", {
+        method: "POST",
+        json: { image_ids: [imageId] },
+      });
+      jobId = result.job_id;
+    } catch (e) {
+      $("#semantic-status").textContent =
+        "Не удалось поставить образец в очередь: " + e.message;
+      renderQueueButton(imageId, token);
+      return;
+    }
+  }
+  if (!alive()) return;
+  await watchSampleEmbedJob(jobId, imageId, token);
+}
+
+async function showSampleNotReady(imageId, statusText) {
+  const token = ++sampleEmbedWatcher;
+  const box = $("#sampleEmbedAction");
+  $("#searchBar").hidden = false;
+  if (statusText) $("#semantic-status").textContent = statusText;
+  box.hidden = false;
+  box.innerHTML = '<span class="hint">Проверяю очередь…</span>';
+  let job = null;
+  try { job = await findActiveEmbeddingJob(imageId); } catch {}
+  if (token !== sampleEmbedWatcher) return;
+  if (job) { await watchSampleEmbedJob(job.id, imageId, token); return; }
+  renderQueueButton(imageId, token);
+}
+
 // Комбинация «текст/смысл + образец»: два упорядоченных списка сливаются
 // рекурсивным ранговым объединением (RRF, K=60). Изменений бэкенда нет:
 // объединение клиентское, честная метка «сходство» показывается только там,
@@ -2134,14 +2284,41 @@ async function runSearch() {
   }
   const seq = ++SEARCH.seq;
   SEARCH.partialWarning = "";
+  clearSampleEmbedAction();
   const button = $("#qGo");
   button.disabled = true;
   $("#search-export").disabled = true;
   $("#semantic-status").textContent = "Идёт поиск…";
   try {
     let items, label;
+    let sampleEmbedErr = null;
+    // Локальный образец из каталога: для него возможно состояние
+    // «embedding ещё не создан» и его можно поставить в очередь.
+    const localSample = !!cond.sampleId && !cond.sampleGlobal &&
+      (cond.mode === "sample" || cond.withSample);
     if (cond.mode === "sample") {
-      items = await fetchSimilar(cond, limit);
+      try {
+        items = await fetchSimilar(cond, limit);
+      } catch (e) {
+        if (seq !== SEARCH.seq) return;
+        if (localSample && e.code === "embedding_not_ready") {
+          // Галерея остаётся на месте; состояние объясняется в строке статуса.
+          label = "Похожие на образец «" + cond.sampleName + "»";
+          $("#searchLabel").textContent = label;
+          $("#searchBar").hidden = false;
+          await showSampleNotReady(
+            cond.sampleId,
+            "У образца «" + (cond.sampleName || "") + "» ещё нет embedding: он не участвует " +
+            "в поиске, пока не будет проиндексирован. Поиск по готовым векторам работает."
+          );
+          return;
+        }
+        if (e.code === "unavailable") {
+          showEmbedServerDown();
+          return;
+        }
+        throw e;
+      }
       label = "Похожие на образец «" + cond.sampleName + "»";
     } else {
       // Основной запрос и (при участии образца) поиск похожих стартуют
@@ -2149,11 +2326,18 @@ async function runSearch() {
       const primaryPromise = cond.mode === "semantic"
         ? fetchSemantic(cond.q, limit)
         : fetchTextAndOcr(cond.q, limit);
-      const simPromise = cond.withSample ? fetchSimilar(cond, limit) : null;
+      // Отказ части образца из-за состояния embedding не топит весь поиск:
+      // основные результаты показываются, состояние сообщается отдельно.
+      const simPromise = cond.withSample
+        ? fetchSimilar(cond, limit).catch((err) =>
+            isSampleEmbedStateCode(err.code) ? { __embedErr: err } : Promise.reject(err))
+        : null;
       const [primary, sim] = await Promise.all([primaryPromise, simPromise]);
       items = primary;
       label = (cond.mode === "semantic" ? "По смыслу: " : "Текст: ") + "«" + cond.q + "»";
-      if (sim) {
+      if (sim && sim.__embedErr) {
+        sampleEmbedErr = sim.__embedErr;
+      } else if (sim) {
         items = rrfMerge(primary, sim, limit * 2);
         label += " + образец «" + cond.sampleName + "»";
       }
@@ -2171,8 +2355,16 @@ async function runSearch() {
     setSearchExport(SEARCH.snapshot);
     renderSearchResults();
     updateStaleTag();
+    if (sampleEmbedErr) {
+      SEARCH.partialWarning = sampleEmbedErr.code === "embedding_not_ready"
+        ? "образец «" + (cond.sampleName || "") + "» ещё не проиндексирован и в поиске не участвует"
+        : "embedding-сервер недоступен; поиск по образцу не выполнялся";
+    }
     $("#semantic-status").textContent = "Результатов: " + items.length +
       (SEARCH.partialWarning ? ". Частичный результат: " + SEARCH.partialWarning : "");
+    if (sampleEmbedErr && sampleEmbedErr.code === "embedding_not_ready" && localSample) {
+      await showSampleNotReady(cond.sampleId, null);
+    }
   } catch (e) {
     if (seq !== SEARCH.seq) return;
     $("#semantic-status").textContent = "Ошибка поиска";
