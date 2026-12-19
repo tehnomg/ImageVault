@@ -2672,6 +2672,13 @@ function setInspector(it) {
   inspItem = it || null;
   inspMeta = null;
   renderInspector();
+  // №58: в узкой полосе (640–899) панель следует за содержимым: открытие
+  // элемента разворачивает её, закрытие — схлопывает. Действует только без
+  // ручного переопределения (userInspOpen === null); полосы ≥900 и <640 не
+  // затрагиваются.
+  if (userInspOpen === null && MQ_NARROW.matches && !MQ_TINY.matches) {
+    applyPanelState();
+  }
 }
 
 function renderInspector() {
@@ -3113,7 +3120,8 @@ async function initAfterAuth() {
 
 // Задача №4: адаптивное состояние панелей + пересчёт при пересечении
 // breakpoint в обе стороны. Полосы: ≥900 — обе колонками; 640–899 — навигатор
-// рельс+оверлей, инспектор колонкой; <640 — инспектор рельс+оверлей.
+// рельс+оверлей, инспектор развёрнут ⇔ inspItem != null (№58: пустая панель
+// схлопывается в рельс, зеркаля навигатору); <640 — инспектор рельс+оверлей.
 // Пользовательский выбор (userNavOpen/userInspOpen) переживает пересечение
 // полосы там, где это логично; внутри полосы resize ничего не меняет.
 const MQ_NARROW = window.matchMedia("(max-width: 899px)");
@@ -3137,7 +3145,11 @@ function applyPanelState() {
   const narrowNav = MQ_NARROW.matches;
   const tiny = MQ_TINY.matches;
   const navExp = userNavOpen !== null ? userNavOpen : !narrowNav;
-  const inspExp = userInspOpen !== null ? userInspOpen : !tiny;
+  // №58: в узкой полосе (640–899) инспектор по умолчанию следует за
+  // содержимым: развёрнут ⇔ inspItem != null. Полосы ≥900 и <640 сохраняют
+  // прежнее адаптивное поведение; ручной выбор приоритетнее правила.
+  const inspExp = userInspOpen !== null ? userInspOpen
+    : (narrowNav && !tiny ? inspItem !== null : !tiny);
   panelExpanded($("#nav"), navExp, narrowNav);
   panelExpanded($("#insp"), inspExp, tiny);
   $("#navToggle").classList.toggle("on", !navExp);
