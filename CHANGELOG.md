@@ -13,6 +13,16 @@
   checks), stops the owned worker, performs a fail-closed DB lock check and opens the
   folder in Windows Explorer. The user deletes the folder through the Recycle Bin and
   unregisters the entry separately. Windows only; POSIX returns a clear error.
+- Fast library database size metric (size metrics, stage 1): synchronous stat of
+  `imagevault.db`/`-wal`/`-shm` at the library root (exact name match, `lstat`
+  without following symlinks/reparse points; a symlinked or junctioned library
+  root is refused before descending; missing sidecars count as zero; a
+  missing main database is a clear diagnostic, never a zero size) with an
+  in-memory cache, per-library request generations, stale-preserving failure
+  semantics, and a unified size contract (`GET /libraries/size`,
+  `POST /libraries/size/db`) that later stages extend with thumbnails and
+  full-size background metrics. The manager never opens the database; the
+  registry is unchanged.
 - Loopback-only library process manager with persistent library registry, last-used library restoration, worker start/stop/switch lifecycle, and a recovery page when no worker is active.
 - Browser library selector and new-library workflow; each library has an independent data directory and SQLite database. The existing worker-owned `DatabaseProcessLock` remains the sole database ownership lock.
 - Restored transactional SQLite migrations and added migration 0003 for OCR, semantic embeddings, classifications and duplicate confirmations. Existing version-2 databases upgrade forward; verified databases from the former canonical-schema build are adopted without rewriting catalog data. `database/schema.sql` remains frozen as a legacy fingerprint reference.

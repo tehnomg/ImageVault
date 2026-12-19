@@ -15,12 +15,14 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from config import load_config
 from core.process_lock import classify_lock_owner, lock_owner_pid, pid_alive_fail_closed
 from launcher.delete import delete_refusal
 from launcher.home import default_library_home, ensure_home, validate_library_location
 from launcher.registry import LibraryRegistry
+from launcher.sizes import LibrarySizeService, SizeLockedError
 
 log = logging.getLogger("imagevault.manager")
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -245,6 +247,9 @@ class WorkerManager:
         self.port: int | None = None
         self._token: str | None = None
         self._operation_lock = threading.RLock()
+        # PR A (size metrics stage 1): in-memory size cache; the library
+        # lock hooks arrive in stage 2 (PR B).
+        self.size_service = LibrarySizeService()
 
     @staticmethod
     def _validate_library_directory(data_dir: Path) -> None:
@@ -737,6 +742,19 @@ class _ManagerHandler(BaseHTTPRequestHandler):
                 "libraries": self.manager.registry.list_libraries(),
                 "home_dir": str(default_library_home()),
             })
+        elif urlparse(self.path).path == "/libraries/size":
+            # PR A (size metrics stage 1): memory-only snapshot of the size
+            # metrics for one library. Safe for the regular UI poll: it
+            # never touches the filesystem.
+            query = parse_qs(urlparse(self.path).query)
+            library_id = (query.get("library_id") or [""])[0].strip()
+            if not library_id:
+                self._send(409, {"error": "library_id is required"})
+                return
+            if self.manager.registry.get(library_id) is None:
+                self._send(409, {"error": f"Unknown library id: {library_id}"})
+                return
+            self._send(200, self.manager.size_service.snapshot(library_id))
         elif self.path == "/status":
             self._send(200, self.manager.status())
         elif self.path == "/pick-folder":
@@ -779,7 +797,8 @@ class _ManagerHandler(BaseHTTPRequestHandler):
             return
         if self.path not in ("/start", "/switch", "/stop", "/libraries",
                              "/libraries/import", "/libraries/detach",
-                             "/libraries/unregister", "/libraries/open-folder"):
+                             "/libraries/unregister", "/libraries/open-folder",
+                             "/libraries/size/db"):
             self._send(404, {"error": "not_found"})
             return
         try:
@@ -811,6 +830,19 @@ class _ManagerHandler(BaseHTTPRequestHandler):
                         "confirm_name is required: type the exact library name"
                     )
                 result = self.manager.open_folder(library_id.strip(), confirm_name)
+            elif self.path == "/libraries/size/db":
+                # PR A (size metrics stage 1): synchronous stat of the three
+                # SQLite files; the manager never opens the database.
+                library_id = payload.get("library_id")
+                if not isinstance(library_id, str) or not library_id.strip():
+                    raise ManagerError("library_id is required")
+                library = self.manager.registry.get(library_id.strip())
+                if library is None:
+                    raise ManagerError(f"Unknown library id: {library_id.strip()}")
+                block = self.manager.size_service.measure_db(
+                    library_id.strip(), Path(library["data_dir"])
+                )
+                result = {"db": block}
             elif self.path in ("/libraries", "/libraries/import"):
                 name, data_dir = payload.get("name"), payload.get("data_dir")
                 if not isinstance(name, str) or not name.strip():
@@ -858,6 +890,17 @@ class _ManagerHandler(BaseHTTPRequestHandler):
         # PR #60: safety refusals are reported with a distinct status/kind.
         except LibrarySafetyError as exc:
             self._send(422, {"error": str(exc), "kind": "safety"})
+        # PR A: a library locked by open_folder/unregister refuses size work
+        # with a distinct kind (single library-state semantics during the
+        # operation, owner decision 19.12.2026).
+        except SizeLockedError as exc:
+            self._send(409, {
+                "error": (
+                    "Библиотека обрабатывается операцией open_folder/unregister; "
+                    f"расчёт размера недоступен (id {exc.library_id})."
+                ),
+                "kind": "size_locked",
+            })
         except (ManagerError, ValueError, OSError) as exc:
             self._send(409, {"error": str(exc)})
 
