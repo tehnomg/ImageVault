@@ -113,7 +113,10 @@ library can be selected.
   symlinks/reparse points: the size of an external target never enters the
   metric, and a link entry — or a directory named like a db file — counts
   as "not a database file" (for the main file it triggers the missing-db
-  diagnostic). Missing `-wal`/`-shm` count as zero
+  diagnostic). The library root itself is checked with `lstat` + reparse
+  check before descending: a symlinked or junctioned `data_dir` is refused
+  (failed attempt with a diagnostic) so the walk never counts files
+  outside the library through the root link. Missing `-wal`/`-shm` count as zero
   (the normal case when SQLite did not create them); a missing
   `imagevault.db` is reported as a failed attempt with a diagnostic that
   says the database has not been created yet or the directory is

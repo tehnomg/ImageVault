@@ -26,6 +26,10 @@ Agreed decisions (owner, 19.12.2026):
   size of an external target never enters the metric; a link entry, or a
   directory named like a db file, counts as "not a database file"
   (excluded; for the main file it triggers the missing-db diagnostic);
+- the root ``data_dir`` itself is checked with ``lstat`` + reparse check
+  BEFORE descending: a symlinked or junctioned library root is refused
+  (failed attempt with a diagnostic) so the walk never counts files
+  outside the library through the root link;
 - the lock check and the generation assignment in ``measure_db`` share
   one critical section under ``self._lock`` (the lock ``lock()``/
   ``unlock()`` use), so a measurement can never register for a library
@@ -108,16 +112,40 @@ class SizeLockedError(RuntimeError):
 def _stat_db_files(library_id: str, data_dir: Path):
     """Stat the three SQLite files; return ``(result_or_None, attempt)``.
 
-    Sidecar files (``-wal``/``-shm``) may be absent — that is a zero
-    contribution, not an error. The main database file may not exist yet
-    (a registered library that was never opened) — that is a failed
+    The root ``data_dir`` is checked first with ``lstat`` + reparse check:
+    a symlinked or junctioned root is refused without descending (the
+    walk must never count files outside the library through the root
+    link). Sidecar files (``-wal``/``-shm``) may be absent — that is a
+    zero contribution, not an error. The main database file may not exist
+    yet (a registered library that was never opened) — that is a failed
     attempt with a diagnostic, never a silent zero. Any access error
     fails the attempt too. On success the result carries the exact total
     and a per-file size map (absent files are ``None``).
     """
     started = _utcnow()
     t0 = time.monotonic()
-    if not data_dir.is_dir():
+    # The root itself must be a REAL directory. Path.is_dir() follows
+    # symlinks, so a symlinked or junctioned data_dir would let the walk
+    # count files outside the library; refuse via lstat + reparse check
+    # BEFORE descending into children.
+    try:
+        root_st = os.lstat(data_dir)
+    except OSError as exc:
+        return None, {
+            "status": "failed",
+            "finished_at": _utcnow(),
+            "error": f"каталог библиотеки недоступен: {data_dir}: {exc}",
+        }
+    if stat.S_ISLNK(root_st.st_mode) or _is_reparse_point(root_st):
+        return None, {
+            "status": "failed",
+            "finished_at": _utcnow(),
+            "error": (
+                f"каталог библиотеки является ссылкой или reparse point, "
+                f"обход не выполняется: {data_dir}"
+            ),
+        }
+    if not stat.S_ISDIR(root_st.st_mode):
         return None, {
             "status": "failed",
             "finished_at": _utcnow(),

@@ -15,7 +15,8 @@
   unregisters the entry separately. Windows only; POSIX returns a clear error.
 - Fast library database size metric (size metrics, stage 1): synchronous stat of
   `imagevault.db`/`-wal`/`-shm` at the library root (exact name match, `lstat`
-  without following symlinks/reparse points; missing sidecars count as zero; a
+  without following symlinks/reparse points; a symlinked or junctioned library
+  root is refused before descending; missing sidecars count as zero; a
   missing main database is a clear diagnostic, never a zero size) with an
   in-memory cache, per-library request generations, stale-preserving failure
   semantics, and a unified size contract (`GET /libraries/size`,

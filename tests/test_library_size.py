@@ -585,6 +585,57 @@ def test_junction_named_like_db_file_not_followed(tmp_path):
     assert block["cached"]["files"]["imagevault.db-wal"] is None
 
 
+def test_symlink_data_dir_root_refused_without_descending(tmp_path):
+    """The library root itself may be a symlink: Path.is_dir() would
+    follow it and count files outside the library. The root is checked
+    with lstat + reparse check BEFORE descending, and the measurement is
+    refused."""
+    service = LibrarySizeService()
+    if not _can_create_symlink(tmp_path):
+        pytest.skip("symlink creation unavailable on this system")
+    real = tmp_path / "real_lib"
+    real.mkdir()
+    (real / "imagevault.db").write_bytes(b"\0" * 123)
+    link = tmp_path / "lib_link"
+    os.symlink(str(real), str(link), target_is_directory=True)
+
+    block = service.measure_db("lib1", link)
+
+    assert block["state"] == "error"
+    assert block["cached"] is None
+    attempt = block["last_attempt"]
+    assert attempt["status"] == "failed"
+    assert "ссылкой" in attempt["error"]
+    assert "обход не выполняется" in attempt["error"]
+    # The external database's size never entered the metric: no cached
+    # result exists at all (asserted above).
+
+
+def test_junction_data_dir_root_refused_without_descending(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("junctions are Windows-only")
+    real = tmp_path / "real_lib"
+    real.mkdir()
+    (real / "imagevault.db").write_bytes(b"\0" * 77)
+    link = tmp_path / "lib_junction"
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(real)],
+        capture_output=True, timeout=30,
+    )
+    if result.returncode != 0:
+        pytest.skip(f"mklink /J failed: {result.stderr!r}")
+
+    service = LibrarySizeService()
+    block = service.measure_db("lib1", link)
+
+    assert block["state"] == "error"
+    assert block["cached"] is None
+    attempt = block["last_attempt"]
+    assert attempt["status"] == "failed"
+    assert "reparse point" in attempt["error"]
+    assert "обход не выполняется" in attempt["error"]
+
+
 # ------------------------------------------------------------- HTTP layer
 
 
