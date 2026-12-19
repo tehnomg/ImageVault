@@ -994,27 +994,29 @@ class CatalogService:
                 raise ServiceError("offline", f"image volume is offline: {iid}")
             if row["scan_status"] != "ok":
                 raise ServiceError("bad_request", f"image is not readable in catalog: {iid}")
-        # Dedup guard: while an image is already pending/running inside an
-        # embedding_images job, a repeated request must not create a second
-        # identical job. If every requested image is already queued, the
-        # existing job id is returned instead (idempotent re-enqueue).
-        # BEGIN IMMEDIATE serializes the check with concurrent inserts.
+        # Dedup guard для одиночных запросов (путь UI «поставить образец в
+        # очередь»): пока изображение уже pending/running внутри
+        # embedding_images-задания, повторный запрос возвращает id этого
+        # задания вместо дубля (идемпотентная повторная постановка).
+        # Пакетные запросы сохраняют прежнюю семантику: одно новое задание
+        # содержит весь переданный список, поэтому один запрос всегда
+        # соответствует одному заданию со всеми запрошенными изображениями.
+        # BEGIN IMMEDIATE сериализует проверку с конкурентными вставками.
         with self.db.tx() as conn:
-            queued: dict[str, str] = {}
-            rows = conn.execute(
-                "SELECT id, payload_json FROM jobs WHERE kind='embedding_images' "
-                "AND status IN ('pending','running') ORDER BY created_at"
-            ).fetchall()
-            for row in rows:
-                try:
-                    for qid in json.loads(row["payload_json"]).get("image_ids", []):
-                        queued.setdefault(str(qid), row["id"])
-                except (TypeError, ValueError):
-                    continue
-            fresh = [i for i in ids if i not in queued]
-            if not fresh:
-                return queued[ids[0]]
-            return repo.create_job(conn, "embedding_images", {"image_ids": fresh}, priority=5)
+            if len(ids) == 1:
+                rows = conn.execute(
+                    "SELECT id, payload_json FROM jobs WHERE kind='embedding_images' "
+                    "AND status IN ('pending','running') ORDER BY created_at"
+                ).fetchall()
+                for row in rows:
+                    try:
+                        qids = [str(q) for q in
+                                json.loads(row["payload_json"]).get("image_ids", [])]
+                    except (TypeError, ValueError):
+                        continue
+                    if ids[0] in qids:
+                        return row["id"]
+            return repo.create_job(conn, "embedding_images", {"image_ids": ids}, priority=5)
 
     def request_embedding_root(self, root_id: str) -> str:
         conn = self.db.conn()

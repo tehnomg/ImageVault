@@ -5,7 +5,8 @@
   (а не generic-conflict);
 - поиск по частично проиндексированной библиотеке работает по готовым
   векторам и не включает необработанные изображения;
-- повторная постановка изображения в очередь не создаёт дублей заданий;
+- одиночная повторная постановка изображения в очередь не создаёт дублей
+  заданий, а пакетный запрос всегда даёт одно задание со всем списком;
 - недоступный embedding-сервер отдаёт 503 с кодом unavailable.
 """
 import json
@@ -103,33 +104,58 @@ def test_repeated_enqueue_does_not_duplicate_job(client, sample):
     catalog = client.app.state.catalog
     image = find_image(client, "solid.png")
     other = find_image(client, "gradient.png")
+    extra = find_image(client, "noise.png")
 
+    def active_count():
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM jobs WHERE kind='embedding_images' "
+            "AND status IN ('pending','running')"
+        ).fetchone()["n"]
+
+    def payload_ids(job_id):
+        row = conn.execute(
+            "SELECT payload_json FROM jobs WHERE id=?", (job_id,)
+        ).fetchone()
+        return json.loads(row["payload_json"])["image_ids"]
+
+    # Одиночный запрос идемпотентен: повторная постановка того же изображения
+    # возвращает id уже активного задания, дубль не создаётся.
     first = catalog.request_embedding_images([image["id"]])
     second = catalog.request_embedding_images([image["id"]])
-
     assert first == second
     # Активных заданий ровно одно (завершённые автоматические задания скана
     # дедупликацию не интересует).
-    active = conn.execute(
-        "SELECT COUNT(*) AS n FROM jobs WHERE kind='embedding_images' "
-        "AND status IN ('pending','running')"
-    ).fetchone()["n"]
-    assert active == 1
+    assert active_count() == 1
 
-    # Частичный дедуп: уже queued изображение отсеивается, новое — ставится.
-    third = catalog.request_embedding_images([image["id"], other["id"]])
-    assert third != first
-    payload = json.loads(
-        conn.execute("SELECT payload_json FROM jobs WHERE id=?", (third,)).fetchone()[
-            "payload_json"]
-    )
-    assert payload["image_ids"] == [other["id"]]
+    # Пакет, где изображения находятся в РАЗНЫХ активных заданиях, создаёт
+    # одно новое задание со всем переданным списком (один запрос — одно
+    # задание, покрывающее все изображения).
+    other_job = catalog.request_embedding_images([other["id"]])
+    assert other_job != first
+    batch = catalog.request_embedding_images([image["id"], other["id"]])
+    assert batch != first
+    assert batch != other_job
+    assert payload_ids(batch) == [image["id"], other["id"]]
 
-    # После завершения задания изображение снова может быть поставлено в очередь.
-    conn.execute("UPDATE jobs SET status='completed' WHERE id IN (?,?)", (first, third))
+    # Пакет «уже queued + новое изображение» тоже создаёт одно задание со
+    # всем списком — частичного отсеивания внутри пакета больше нет.
+    mixed = catalog.request_embedding_images([image["id"], extra["id"]])
+    assert mixed != first
+    assert mixed != other_job
+    assert mixed != batch
+    assert payload_ids(mixed) == [image["id"], extra["id"]]
+    assert active_count() == 4
+
+    # После завершения заданий изображение снова может быть поставлено
+    # в очередь — создаётся новое задание.
+    conn.execute(
+        "UPDATE jobs SET status='completed' WHERE kind='embedding_images'")
     fourth = catalog.request_embedding_images([image["id"]])
     assert fourth != first
-    assert fourth != third
+    assert fourth != other_job
+    assert fourth != batch
+    assert fourth != mixed
+    assert payload_ids(fourth) == [image["id"]]
 
 
 def test_semantic_search_server_down_returns_unavailable_code(client):
