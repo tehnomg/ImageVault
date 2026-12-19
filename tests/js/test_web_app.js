@@ -91,19 +91,22 @@ function makeEl(name) {
       // (класс/dataset из атрибутов), чтобы querySelectorAll после рендера
       // возвращал реальные для теста элементы (мастер носителей и т.п.).
       // Как в браузере: присваивание innerHTML ЗАМЕНЯЕТ детей — старые
-      // очищаются перед парсингом новых.
-      if (p === "innerHTML" && typeof v === "string" && v) {
+      // очищаются при ЛЮБОМ строковом значении (включая пустую строку),
+      // парсинг новых выполняется только если строка непустая.
+      if (p === "innerHTML" && typeof v === "string") {
         o.children.length = 0;
-        const re = /<([a-zA-Z]\w*)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*\/?>/g;
-        let m;
-        while ((m = re.exec(v))) {
-          const el = makeEl(m[1]);
-          const cm = /class="([^"]*)"/.exec(m[2]);
-          if (cm) el.className = cm[1];
-          const dm = /data-([\w-]+)="([^"]*)"/g;
-          let d;
-          while ((d = dm.exec(m[2]))) el.dataset[d[1]] = d[2];
-          o.children.push(el);
+        if (v) {
+          const re = /<([a-zA-Z]\w*)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*\/?>/g;
+          let m;
+          while ((m = re.exec(v))) {
+            const el = makeEl(m[1]);
+            const cm = /class="([^"]*)"/.exec(m[2]);
+            if (cm) el.className = cm[1];
+            const dm = /data-([\w-]+)="([^"]*)"/g;
+            let d;
+            while ((d = dm.exec(m[2]))) el.dataset[d[1]] = d[2];
+            o.children.push(el);
+          }
         }
       }
       o[p] = v;
@@ -457,6 +460,16 @@ async function main() {
   assert.strictEqual(run("managerState.activeId"), "lib-1");
   assert.strictEqual($("#qInput").placeholder, run("SEARCH_PLACEHOLDERS.text"));
   quietSaving();
+
+  // ---------------------------------------------------------------
+  // Самопроверка стаба: присваивание innerHTML = "" очищает children,
+  // как в браузере (раньше очистка случалась только для непустых строк).
+  // ---------------------------------------------------------------
+  const stubHost = makeEl("stubHost");
+  stubHost.innerHTML = '<div class="card" data-id="1"></div><span class="chk"></span>';
+  assert.strictEqual(stubHost.children.length, 2, "стаб: непустой innerHTML создал детей");
+  stubHost.innerHTML = "";
+  assert.strictEqual(stubHost.children.length, 0, "стаб: innerHTML = \"\" очистил детей");
 
   // ---------------------------------------------------------------
   // A0. normalizeViewerMetadata — чистая функция нормализации меты.
@@ -1343,9 +1356,10 @@ async function main() {
     ],
     total: 2,
   };
-  const gridBefore = $("#grid").children.length;
   await run("loadImages()");
-  const cards = $("#grid").children.slice(gridBefore);
+  // Рендер галереи очищает #grid (innerHTML = ""), поэтому в детях только
+  // свежие карточки — срез по накопленному gridBefore больше не нужен.
+  const cards = $("#grid").children.slice();
   assert.strictEqual(cards.length, 2, "две карточки отрисованы");
   assert.strictEqual(typeof cards[0].onclick, "function", "карточки имеют onclick");
   assert.strictEqual(typeof cards[0].ondblclick, "function", "карточки имеют ondblclick");
@@ -1448,9 +1462,8 @@ async function main() {
     ],
     total: 2,
   };
-  let gridBefore12 = $("#grid").children.length;
   await run("loadImages()");
-  const cards12a = $("#grid").children.slice(gridBefore12);
+  const cards12a = $("#grid").children.slice();
   assert.strictEqual(cards12a.length, 2, "карточки первой галереи отрисованы");
   // Одинарный клик по первой карточке: таймер ещё не истёк.
   fire(cards12a[0], "click", { detail: 1 });
@@ -1464,9 +1477,8 @@ async function main() {
     ],
     total: 1,
   };
-  gridBefore12 = $("#grid").children.length;
   await run("loadImages()");
-  const cards12b = $("#grid").children.slice(gridBefore12);
+  const cards12b = $("#grid").children.slice();
   assert.strictEqual(cards12b.length, 1, "карточки новой галереи отрисованы");
   gridCards = cards12b;
   // Ждём задержку: старый таймер отменён, Inspector не открылся.
@@ -1495,9 +1507,8 @@ async function main() {
     ],
     total: 2,
   };
-  let gridBefore13 = $("#grid").children.length;
   await run("loadImages()");
-  const cards13 = $("#grid").children.slice(gridBefore13);
+  const cards13 = $("#grid").children.slice();
   assert.strictEqual(cards13.length, 2, "карточки отрисованы");
   gridCards = cards13;
   // Двойной клик: отложенный таймер отменён и удалён из реестра.
@@ -1546,12 +1557,11 @@ async function main() {
   const btnFolders = modeSegButtons.find(b => b.dataset.m === "folders");
   assert.ok(btnFolders && typeof btnFolders.onclick === "function",
     "кнопка режима «Папки» имеет обработчик");
-  const gridBefore14 = $("#grid").children.length;
   await btnFolders.onclick();
   await settle(6);
   assert.strictEqual(run("G.viewMode"), "folders", "режим «Папки» включён");
   // Единое содержимое: обе плитки папок и изображение — в одной сетке.
-  const grid14 = $("#grid").children.slice(gridBefore14);
+  const grid14 = $("#grid").children.slice();
   const tiles14 = grid14.filter(c => c.className === "ftile");
   const cards14 = grid14.filter(c => String(c.className).indexOf("card") === 0);
   assert.strictEqual(tiles14.length, 2,
@@ -1578,7 +1588,6 @@ async function main() {
     ],
     total: 1,
   };
-  const gridBefore14b = $("#grid").children.length;
   // Событие с target, у которого closest находит саму плитку (как в DOM:
   // клик по содержимому плитки всплывает до обработчика сетки).
   tiles14[0].onclick = null; // на случай прямого обработчика плитки
@@ -1587,7 +1596,7 @@ async function main() {
   await settle(6);
   assert.strictEqual(run("G.prefix"), "fotos/podpal",
     "клик по плитке перешёл в папку");
-  const gridAfter14 = $("#grid").children.slice(gridBefore14b)
+  const gridAfter14 = $("#grid").children.slice()
     .filter(c => String(c.className).indexOf("card") === 0);
   assert.strictEqual(gridAfter14.length, 1,
     "содержимое выбранной папки показано в галерее");
