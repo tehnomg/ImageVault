@@ -194,9 +194,11 @@ select.mini{background:#1c1c22;border:1px solid var(--line2);border-radius:6px;c
 .tag.hit{color:var(--acc);border-color:var(--pri)}
 .tag.score{color:var(--ok);border-color:#2a5a3a}
 .tag.is-sample{color:var(--acc);border-color:var(--pri)}
-.cardacts{position:absolute;top:30px;right:6px;display:none;gap:4px;z-index:3}
+/* Кнопки действий на одной линии с ярлыком выделения (.chk, top:6px) —
+   не перекрывают середину миниатюры при листании. */
+.cardacts{position:absolute;top:6px;right:6px;display:none;gap:4px;z-index:3}
 .card:hover .cardacts{display:flex}
-.cardacts button{padding:2px 8px;font-size:11px;background:rgba(26,26,34,.9);border:1px solid var(--line2);border-radius:4px;color:var(--txt)}
+.cardacts button{padding:1px 6px;font-size:10px;background:rgba(26,26,34,.9);border:1px solid var(--line2);border-radius:4px;color:var(--txt)}
 .cardacts button:hover{border-color:var(--acc);color:var(--acc)}
 .smpmark{position:absolute;bottom:44px;left:6px;font-size:9.5px;padding:2px 6px;border-radius:4px;background:rgba(122,34,34,.92);color:#ffdada}
 .cap{padding:6px 8px;border-top:1px solid #22222a}
