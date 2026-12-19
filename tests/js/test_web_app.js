@@ -60,8 +60,23 @@ function makeEl(name) {
       return t.__qs.get(sel);
     },
     // Управляемый набор вложенных элементов: тест выставляет __qsa(sel)
-    // до рендера, чтобы обработчики повесились на известные стабы.
-    querySelectorAll(sel) { return t.__qsa ? t.__qsa(sel) : []; },
+    // до рендера, чтобы обработчики повесились на известные стабы. Без
+    // __qsa — фильтрация распарсенных innerHTML-детей по ".class" и
+    // ".class[атрибут]" (достаточно для мастера носителей).
+    querySelectorAll(sel) {
+      if (t.__qsa) return t.__qsa(sel);
+      const cm = /^\.([\w-]+)(?:\[([\w-]+)\])?$/.exec(sel);
+      if (!cm) return [];
+      return t.children.filter(c => {
+        const cn = String(c.className || "");
+        if (cn.split(/\s+/).indexOf(cm[1]) < 0) return false;
+        if (cm[2]) {
+          const dk = cm[2].replace(/^data-/, "");
+          return c.dataset && c.dataset[dk] !== undefined && c.dataset[dk] !== "";
+        }
+        return true;
+      });
+    },
     closest() { return null; },
     replaceWith() {},
   };
@@ -71,7 +86,32 @@ function makeEl(name) {
       if (!(p in o)) o[p] = makeEl(name + "?");
       return o[p];
     },
-    set(o, p, v) { o[p] = v; return true; },
+    set(o, p, v) {
+      // Минимальный парсер: при установке innerHTML добавляет стабы-детей
+      // (класс/dataset из атрибутов), чтобы querySelectorAll после рендера
+      // возвращал реальные для теста элементы (мастер носителей и т.п.).
+      // Как в браузере: присваивание innerHTML ЗАМЕНЯЕТ детей — старые
+      // очищаются при ЛЮБОМ строковом значении (включая пустую строку),
+      // парсинг новых выполняется только если строка непустая.
+      if (p === "innerHTML" && typeof v === "string") {
+        o.children.length = 0;
+        if (v) {
+          const re = /<([a-zA-Z]\w*)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*\/?>/g;
+          let m;
+          while ((m = re.exec(v))) {
+            const el = makeEl(m[1]);
+            const cm = /class="([^"]*)"/.exec(m[2]);
+            if (cm) el.className = cm[1];
+            const dm = /data-([\w-]+)="([^"]*)"/g;
+            let d;
+            while ((d = dm.exec(m[2]))) el.dataset[d[1]] = d[2];
+            o.children.push(el);
+          }
+        }
+      }
+      o[p] = v;
+      return true;
+    },
   });
 }
 
@@ -129,6 +169,36 @@ const windowStub = {
   open(url) { this.openedUrls.push(String(url)); },
   addEventListener: (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); },
 };
+
+// matchMedia-заглушка: matches вычисляется из текущего innerWidth. Как в
+// настоящем браузере, change-слушатели хранятся на самом MQL, а resizeTo(w)
+// рассылает change ТОЛЬКО тем MQL, у которых его собственный matches
+// переключился (пересечение breakpoint), — не всем сразу.
+const mqList = [];
+windowStub.matchMedia = q => {
+  const m = /max-width:\s*(\d+)px/.exec(q);
+  const limit = m ? Number(m[1]) : Infinity;
+  const mql = {
+    media: q,
+    __last: windowStub.innerWidth <= limit,
+    __listeners: [],
+    get matches() { return windowStub.innerWidth <= limit; },
+    addEventListener: (ev, fn) => { if (ev === "change") mql.__listeners.push(fn); },
+    removeEventListener: () => {},
+  };
+  mqList.push(mql);
+  return mql;
+};
+function resizeTo(w) {
+  windowStub.innerWidth = w;
+  for (const mql of mqList) {
+    const cur = mql.matches;
+    if (cur !== mql.__last) {
+      mql.__last = cur;
+      for (const fn of mql.__listeners) fn({ matches: cur });
+    }
+  }
+}
 
 // ===== Маршрутизатор fetch =====
 
@@ -390,6 +460,16 @@ async function main() {
   assert.strictEqual(run("managerState.activeId"), "lib-1");
   assert.strictEqual($("#qInput").placeholder, run("SEARCH_PLACEHOLDERS.text"));
   quietSaving();
+
+  // ---------------------------------------------------------------
+  // Самопроверка стаба: присваивание innerHTML = "" очищает children,
+  // как в браузере (раньше очистка случалась только для непустых строк).
+  // ---------------------------------------------------------------
+  const stubHost = makeEl("stubHost");
+  stubHost.innerHTML = '<div class="card" data-id="1"></div><span class="chk"></span>';
+  assert.strictEqual(stubHost.children.length, 2, "стаб: непустой innerHTML создал детей");
+  stubHost.innerHTML = "";
+  assert.strictEqual(stubHost.children.length, 0, "стаб: innerHTML = \"\" очистил детей");
 
   // ---------------------------------------------------------------
   // A0. normalizeViewerMetadata — чистая функция нормализации меты.
@@ -1276,9 +1356,10 @@ async function main() {
     ],
     total: 2,
   };
-  const gridBefore = $("#grid").children.length;
   await run("loadImages()");
-  const cards = $("#grid").children.slice(gridBefore);
+  // Рендер галереи очищает #grid (innerHTML = ""), поэтому в детях только
+  // свежие карточки — срез по накопленному gridBefore больше не нужен.
+  const cards = $("#grid").children.slice();
   assert.strictEqual(cards.length, 2, "две карточки отрисованы");
   assert.strictEqual(typeof cards[0].onclick, "function", "карточки имеют onclick");
   assert.strictEqual(typeof cards[0].ondblclick, "function", "карточки имеют ondblclick");
@@ -1381,9 +1462,8 @@ async function main() {
     ],
     total: 2,
   };
-  let gridBefore12 = $("#grid").children.length;
   await run("loadImages()");
-  const cards12a = $("#grid").children.slice(gridBefore12);
+  const cards12a = $("#grid").children.slice();
   assert.strictEqual(cards12a.length, 2, "карточки первой галереи отрисованы");
   // Одинарный клик по первой карточке: таймер ещё не истёк.
   fire(cards12a[0], "click", { detail: 1 });
@@ -1397,9 +1477,8 @@ async function main() {
     ],
     total: 1,
   };
-  gridBefore12 = $("#grid").children.length;
   await run("loadImages()");
-  const cards12b = $("#grid").children.slice(gridBefore12);
+  const cards12b = $("#grid").children.slice();
   assert.strictEqual(cards12b.length, 1, "карточки новой галереи отрисованы");
   gridCards = cards12b;
   // Ждём задержку: старый таймер отменён, Inspector не открылся.
@@ -1428,9 +1507,8 @@ async function main() {
     ],
     total: 2,
   };
-  let gridBefore13 = $("#grid").children.length;
   await run("loadImages()");
-  const cards13 = $("#grid").children.slice(gridBefore13);
+  const cards13 = $("#grid").children.slice();
   assert.strictEqual(cards13.length, 2, "карточки отрисованы");
   gridCards = cards13;
   // Двойной клик: отложенный таймер отменён и удалён из реестра.
@@ -1479,12 +1557,11 @@ async function main() {
   const btnFolders = modeSegButtons.find(b => b.dataset.m === "folders");
   assert.ok(btnFolders && typeof btnFolders.onclick === "function",
     "кнопка режима «Папки» имеет обработчик");
-  const gridBefore14 = $("#grid").children.length;
   await btnFolders.onclick();
   await settle(6);
   assert.strictEqual(run("G.viewMode"), "folders", "режим «Папки» включён");
   // Единое содержимое: обе плитки папок и изображение — в одной сетке.
-  const grid14 = $("#grid").children.slice(gridBefore14);
+  const grid14 = $("#grid").children.slice();
   const tiles14 = grid14.filter(c => c.className === "ftile");
   const cards14 = grid14.filter(c => String(c.className).indexOf("card") === 0);
   assert.strictEqual(tiles14.length, 2,
@@ -1511,7 +1588,6 @@ async function main() {
     ],
     total: 1,
   };
-  const gridBefore14b = $("#grid").children.length;
   // Событие с target, у которого closest находит саму плитку (как в DOM:
   // клик по содержимому плитки всплывает до обработчика сетки).
   tiles14[0].onclick = null; // на случай прямого обработчика плитки
@@ -1520,7 +1596,7 @@ async function main() {
   await settle(6);
   assert.strictEqual(run("G.prefix"), "fotos/podpal",
     "клик по плитке перешёл в папку");
-  const gridAfter14 = $("#grid").children.slice(gridBefore14b)
+  const gridAfter14 = $("#grid").children.slice()
     .filter(c => String(c.className).indexOf("card") === 0);
   assert.strictEqual(gridAfter14.length, 1,
     "содержимое выбранной папки показано в галерее");
@@ -1539,9 +1615,10 @@ async function main() {
   // глобального образца без миниатюры.
   run(`inspItem = null; renderInspector();`);
   st.images = { items: [], total: 0 };
-  const gridBefore15 = $("#grid").children.length;
   await run("loadImages()");
-  assert.strictEqual($("#grid").children.slice(gridBefore15)
+  // После рендера в #grid только свежие дети: проверяем всех текущих,
+  // срез по gridBefore15 мог бы скрыть внезапно появившуюся карточку.
+  assert.strictEqual($("#grid").children
     .filter(c => String(c.className).indexOf("card") === 0).length, 0,
     "галерея пуста для проверки S15");
   // Клик по имени образца (метка внутри чипа, не изображение).
@@ -1598,15 +1675,18 @@ async function main() {
     { image_id: "s1", filename: "s1.jpg", relative_path: "fotos/s1.jpg", score: 0.9 },
     { image_id: "s2", filename: "s2.jpg", relative_path: "fotos/s2.jpg", score: 0.8 },
   ] };
+  // D1 оставил стейт gates включённым: каждый semantic-запрос висел бы в
+  // нерезолвнутом промисе. Выключаем gates для честной выдачи S16.
+  st.semanticGates = null;
   searchModeButtons[1].click(); // режим «По смыслу»
   $("#qInput").value = "похожие";
   await run("runSearch()");
   await settle(4);
   assert.strictEqual(run("SEARCH.snapshot.items.length"), 2,
     "выдача поиска содержит два результата");
-  const gridBefore16 = $("#grid").children.length;
-  const cells16 = $("#grid").children.slice(gridBefore16)
-    .filter(c => String(c.className).indexOf("card") === 0);
+  // Стаб innerHTML теперь очищает детей как в браузере: после рендера в #grid
+  // остаются ровно новые карточки.
+  const cells16 = $("#grid").children.filter(c => String(c.className).indexOf("card") === 0);
   assert.strictEqual(cells16.length, 2, "карточки выдачи отрисованы");
   gridCards = cells16;
   // Счётчик открытий просмотрщика: обёртка вокруг openViewer.
@@ -1681,15 +1761,18 @@ async function main() {
   await run("loadVolumes()");
   await run("openWizard()");
   assert.strictEqual(run("wizState.step"), 0);
-  // Шаг носителя: выбираем подключённый носитель и идём дальше.
-  const volItems = $("#wizBody").querySelectorAll(".pitem[data-vol]");
+  // Шаг носителя: выбираем подключённый носитель и идём дальше. Фильтруем
+  // по data-vol, а не по позиции: порядок детей после рендера не гарантирован.
+  const volItems = $("#wizBody").querySelectorAll(".pitem[data-vol]")
+    .filter(p => p.dataset.vol === "vol-w3");
   assert.ok(volItems.length >= 1, "список носителей отрисован");
   volItems[0].onclick();
   await run(`$("#wizNext").onclick()`);
   assert.strictEqual(run("wizState.step"), 1, "переход на шаг «Источники»");
-  // Шаг «Источники»: два прямых действия.
-  const pickBtn = $("#wizBody").querySelector("#wizPick");
-  const fullBtn = $("#wizBody").querySelector("#wizFull");
+  // Шаг «Источники»: два прямых действия. Обработчики app.js вешает на
+  // глобальные $("#wizPick")/$("#wizFull") (тот же elCache, что и в тесте).
+  const pickBtn = $("#wizPick");
+  const fullBtn = $("#wizFull");
   assert.ok(pickBtn && typeof pickBtn.onclick === "function",
     "кнопка «Выбрать папки» имеет обработчик");
   assert.ok(fullBtn && typeof fullBtn.onclick === "function",
@@ -1711,7 +1794,8 @@ async function main() {
     "скан запущен для выбранного корня");
   // (г) «Добавить весь носитель»: прямой вызов roots {relative_path:""}.
   await run("openWizard()");
-  const volItems2 = $("#wizBody").querySelectorAll(".pitem[data-vol]");
+  const volItems2 = $("#wizBody").querySelectorAll(".pitem[data-vol]")
+    .filter(p => p.dataset.vol === "vol-w3");
   volItems2[0].onclick();
   await run(`$("#wizNext").onclick()`);
   assert.strictEqual(run("wizState.step"), 1);
@@ -1754,10 +1838,14 @@ async function main() {
   assert.ok(wizHtml.includes("BACKUP (H:)"), "мастер показывает «METKA (H:)»");
   assert.ok(wizHtml.includes("Локальный диск") && wizHtml.includes("Съёмный диск"),
     "мастер показывает тип носителя отдельно");
+  // Берём пitem нужного носителя по data-vol, а не по позиции: порядок
+  // детей после рендера не гарантирован.
   const pitems = $("#wizBody").querySelectorAll(".pitem[data-vol]");
-  pitems[0].onclick();
+  const pitemA = pitems.filter(p => p.dataset.vol === "vol-a")[0];
+  assert.ok(pitemA, "мастер показывает носитель vol-a");
+  pitemA.onclick();
   assert.strictEqual(run("wizState.volumeLabel"), "BACKUP (H:)",
-    "выбранный носитель получает имя «METKA (H:)»");
+    "выбранный носитель получает имя «BACKUP (H:)»");
   run(`closeOv("ovWizard")`);
   // (д) Внутренняя идентификация не тронута: id/якорь остаются как в API.
   const cached = run("volumeCache.current");
@@ -1802,8 +1890,9 @@ async function main() {
   // (в) Узкая ширина (640–899): навигатор по умолчанию ВИДИМЫЙ рельс; клик ◧
   // снимает rail и открывает оверлей (.open); повторный клик снимает .open и
   // возвращает в рельс. Кнопка #navToggle достижима (не offscreen).
-  windowStub.innerWidth = 800;
-  run("initPanelState()");
+  resizeTo(800);
+  run("userNavOpen = null; userInspOpen = null;");
+  run("applyPanelState()");
   assert.strictEqual($("#nav").classList.contains("rail"), true,
     "при 640–899 навигатор по умолчанию в рельсе (кнопка видна)");
   $("#navToggle").click();
@@ -1818,8 +1907,9 @@ async function main() {
     "возврат в рельс после закрытия оверлея");
   // (г) Узкая ширина <640: инспектор по умолчанию ВИДИМЫЙ рельс; клик ◨
   // открывает right-оверлей (.open); повторный — возвращает в рельс.
-  windowStub.innerWidth = 466;
-  run("initPanelState()");
+  resizeTo(466);
+  run("userNavOpen = null; userInspOpen = null;");
+  run("applyPanelState()");
   assert.strictEqual($("#insp").classList.contains("rail"), true,
     "при <640 инспектор по умолчанию в рельсе (кнопка видна)");
   $("#inspToggle").click();
@@ -1832,7 +1922,7 @@ async function main() {
     "повторный клик прячет оверлей инспектора");
   assert.strictEqual($("#insp").classList.contains("rail"), true,
     "возврат инспектора в рельс после закрытия оверлея");
-  windowStub.innerWidth = 1200;
+  resizeTo(1200);
   // (д) Заголовок инспектора — «Инспектор» и кнопка ◨ в шапке.
   run("renderEmptyInspector()");
   const inspHtml = $("#insp").innerHTML;
@@ -1842,6 +1932,63 @@ async function main() {
   assert.ok(inspHtml.includes("phead"), "шапка инспектора использует общую геометрию .phead");
   quietSaving();
 
+  // ---------------------------------------------------------------
+  // R. Задача №4: пересчёт breakpoint в обе стороны + сохранение
+  // пользовательского состояния при resize и пересечениях.
+  // ---------------------------------------------------------------
+  resizeTo(1200);
+  run("userNavOpen = null; userInspOpen = null;");
+  run("applyPanelState()");
+  assert.strictEqual($("#nav").classList.contains("rail"), false, "1200: навигатор колонкой");
+  assert.strictEqual($("#insp").classList.contains("rail"), false, "1200: инспектор колонкой");
+  // 1280 → 820: навигатор в рельс, инспектор колонкой.
+  resizeTo(820);
+  assert.strictEqual($("#nav").classList.contains("rail"), true, "820: навигатор в рельсе");
+  assert.strictEqual($("#insp").classList.contains("rail"), false, "820: инспектор колонкой");
+  // 820 → 1280: возврат навигатора.
+  resizeTo(1280);
+  assert.strictEqual($("#nav").classList.contains("rail"), false, "1280: навигатор снова колонкой");
+  // 1280 → 466: обе панели в рельсах.
+  resizeTo(466);
+  assert.strictEqual($("#nav").classList.contains("rail"), true, "466: навигатор в рельсе");
+  assert.strictEqual($("#insp").classList.contains("rail"), true, "466: инспектор в рельсе");
+  // 466 → 820: инспектор колонкой, навигатор рельс.
+  resizeTo(820);
+  assert.strictEqual($("#insp").classList.contains("rail"), false, "820: инспектор колонкой");
+  // 466 → 820 → 1280: полное восстановление широкого режима.
+  resizeTo(1280);
+  assert.strictEqual($("#nav").classList.contains("rail"), false);
+  assert.strictEqual($("#insp").classList.contains("rail"), false);
+  // Ручное закрытие + resize внутри той же полосы: выбор не сбрасывается.
+  $("#navToggle").click();
+  assert.strictEqual($("#nav").classList.contains("rail"), true, "ручное закрытие навигатора");
+  resizeTo(1100);
+  assert.strictEqual($("#nav").classList.contains("rail"), true,
+    "resize внутри полосы не сбрасывает ручной выбор");
+  // Переход через breakpoint после ручного закрытия: выбор сохранён.
+  resizeTo(820);
+  assert.strictEqual($("#nav").classList.contains("rail"), true, "ручной выбор переживает breakpoint");
+  // Ручное открытие на узкой + переход на широкую: колонка развёрнута.
+  $("#navToggle").click();
+  assert.strictEqual($("#nav").classList.contains("open"), true, "оверлей на узкой ширине");
+  resizeTo(1280);
+  assert.strictEqual($("#nav").classList.contains("open"), false, "на широкой оверлей снят");
+  assert.strictEqual($("#nav").classList.contains("rail"), false, "ручное открытие переживает breakpoint");
+  // Инспектор: ручное закрытие → 466 (остаётся рельс) → ручное открытие → 1280.
+  $("#inspToggle").click();
+  assert.strictEqual($("#insp").classList.contains("rail"), true, "ручное закрытие инспектора");
+  resizeTo(466);
+  assert.strictEqual($("#insp").classList.contains("rail"), true, "инспектор остаётся в рельсе");
+  $("#inspToggle").click();
+  assert.strictEqual($("#insp").classList.contains("open"), true, "оверлей инспектора на 466");
+  resizeTo(1280);
+  assert.strictEqual($("#insp").classList.contains("open"), false);
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "ручное открытие инспектора переживает breakpoint");
+  // .on синхронны с фактическим состоянием (обе развёрнуты).
+  assert.strictEqual($("#navToggle").classList.contains("on"), false);
+  assert.strictEqual($("#inspToggle").classList.contains("on"), false);
+
   console.log("ALL WEB APP CHECKS PASSED");
   process.exit(0);
 }
@@ -1850,4 +1997,11 @@ main().catch(err => {
   console.error((err && err.stack) || err);
   process.exit(1);
 });
+
+// Watchdog: если main зависнет (нерезолвнутый gate и т.п.), процесс раньше
+// молча выходил с кодом 0. Теперь через 120 с — честная ошибка.
+setTimeout(() => {
+  console.error("HARNESS TIMEOUT: main не завершился за 120 с");
+  process.exit(1);
+}, 120000);
 
