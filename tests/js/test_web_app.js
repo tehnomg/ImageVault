@@ -1615,9 +1615,10 @@ async function main() {
   // глобального образца без миниатюры.
   run(`inspItem = null; renderInspector();`);
   st.images = { items: [], total: 0 };
-  const gridBefore15 = $("#grid").children.length;
   await run("loadImages()");
-  assert.strictEqual($("#grid").children.slice(gridBefore15)
+  // После рендера в #grid только свежие дети: проверяем всех текущих,
+  // срез по gridBefore15 мог бы скрыть внезапно появившуюся карточку.
+  assert.strictEqual($("#grid").children
     .filter(c => String(c.className).indexOf("card") === 0).length, 0,
     "галерея пуста для проверки S15");
   // Клик по имени образца (метка внутри чипа, не изображение).
@@ -1760,8 +1761,8 @@ async function main() {
   await run("loadVolumes()");
   await run("openWizard()");
   assert.strictEqual(run("wizState.step"), 0);
-  // Шаг носителя: выбираем подключённый носитель и идём дальше. Позиция в
-  // списке ненадёжна (стабы накапливаются): фильтруем по data-vol.
+  // Шаг носителя: выбираем подключённый носитель и идём дальше. Фильтруем
+  // по data-vol, а не по позиции: порядок детей после рендера не гарантирован.
   const volItems = $("#wizBody").querySelectorAll(".pitem[data-vol]")
     .filter(p => p.dataset.vol === "vol-w3");
   assert.ok(volItems.length >= 1, "список носителей отрисован");
@@ -1837,8 +1838,8 @@ async function main() {
   assert.ok(wizHtml.includes("BACKUP (H:)"), "мастер показывает «METKA (H:)»");
   assert.ok(wizHtml.includes("Локальный диск") && wizHtml.includes("Съёмный диск"),
     "мастер показывает тип носителя отдельно");
-  // Стабы innerHTML накапливаются между рендерами: берём пitem нужного
-  // носителя по data-vol, а не по позиции.
+  // Берём пitem нужного носителя по data-vol, а не по позиции: порядок
+  // детей после рендера не гарантирован.
   const pitems = $("#wizBody").querySelectorAll(".pitem[data-vol]");
   const pitemA = pitems.filter(p => p.dataset.vol === "vol-a")[0];
   assert.ok(pitemA, "мастер показывает носитель vol-a");
