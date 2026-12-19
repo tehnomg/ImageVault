@@ -1941,6 +1941,11 @@ async function main() {
   run("applyPanelState()");
   assert.strictEqual($("#nav").classList.contains("rail"), false, "1200: навигатор колонкой");
   assert.strictEqual($("#insp").classList.contains("rail"), false, "1200: инспектор колонкой");
+  // №58: в узкой полосе инспектор привязан к inspItem; детерминированный
+  // элемент снимает зависимость утверждений R («820: инспектор колонкой»)
+  // от состояния, оставшегося после прошлых сценариев.
+  run(`setInspector({ id: "r-item", filename: "r.jpg", relative_path: "fotos/r.jpg",
+        volume_status: "online", scan_status: "ok" })`);
   // 1280 → 820: навигатор в рельс, инспектор колонкой.
   resizeTo(820);
   assert.strictEqual($("#nav").classList.contains("rail"), true, "820: навигатор в рельсе");
@@ -1988,6 +1993,79 @@ async function main() {
   // .on синхронны с фактическим состоянием (обе развёрнуты).
   assert.strictEqual($("#navToggle").classList.contains("on"), false);
   assert.strictEqual($("#inspToggle").classList.contains("on"), false);
+
+  // ---------------------------------------------------------------
+  // N. Задача №58: авто-схлопывание инспектора в узкой полосе
+  // (640–899): по умолчанию развёрнут ⇔ inspItem != null. Ручной выбор
+  // приоритетнее правила; полосы ≥900 и <640 — без изменений.
+  // ---------------------------------------------------------------
+  resizeTo(1200);
+  run("userNavOpen = null; userInspOpen = null;");
+  run("setInspector(null);");
+  run("applyPanelState()");
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "1200: пустой инспектор колонкой (полоса ≥900 без изменений)");
+  // 1200 → 820 без элемента: инспектор схлопывается в рельс.
+  resizeTo(820);
+  assert.strictEqual($("#nav").classList.contains("rail"), true, "820: навигатор в рельсе");
+  assert.strictEqual($("#insp").classList.contains("rail"), true,
+    "820: пустой инспектор авто-схлопнут в рельс");
+  assert.strictEqual($("#inspToggle").classList.contains("on"), true,
+    ".on = инспектор свёрнут");
+  // Пустое открытие в узкой полосе — no-op: повторный setInspector(null)
+  // ничего не меняет.
+  run("setInspector(null);");
+  assert.strictEqual($("#insp").classList.contains("rail"), true,
+    "пустое открытие в узкой полосе — no-op");
+  // Открытие элемента разворачивает панель (ручного перекрытия нет).
+  run(`setInspector({ id: "n1", filename: "n1.jpg", relative_path: "fotos/n1.jpg",
+        volume_status: "online", scan_status: "ok" })`);
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "820: элемент открыт — инспектор развёрнут");
+  assert.strictEqual($("#inspToggle").classList.contains("on"), false,
+    ".on снят при разворачивании");
+  // Повторные resize: внутри полосы состояние стабильно, через breakpoint —
+  // следует правилу, без дрейфа.
+  resizeTo(700);
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "700: внутри полосы состояние не меняется");
+  resizeTo(1200);
+  assert.strictEqual($("#insp").classList.contains("rail"), false, "1200: колонкой");
+  resizeTo(820);
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "820: снова развёрнут (элемент открыт)");
+  // Закрытие элемента в узкой полосе схлопывает панель.
+  run("setInspector(null);");
+  assert.strictEqual($("#insp").classList.contains("rail"), true,
+    "820: элемент закрыт — инспектор схлопнут");
+  // Ручной выбор приоритетнее правила: ручное открытие пустой панели не
+  // схлопывается ни открытием, ни закрытием элемента.
+  $("#inspToggle").click();
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "ручное открытие пустого инспектора в узкой полосе");
+  assert.strictEqual($("#inspToggle").classList.contains("on"), false);
+  run(`setInspector({ id: "n2", filename: "n2.jpg", relative_path: "fotos/n2.jpg",
+        volume_status: "online", scan_status: "ok" })`);
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "ручной выбор не переопределён открытием элемента");
+  run("setInspector(null);");
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "ручной выбор не переопределён закрытием элемента");
+  // Ручной выбор переживает обратное расширение и повторное сужение.
+  resizeTo(1200);
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "ручное открытие переживает расширение");
+  resizeTo(820);
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "ручное открытие переживает повторное сужение");
+  // Полоса <640 без изменений: правило №58 не применяется.
+  run("userNavOpen = null; userInspOpen = null;");
+  run(`setInspector({ id: "n3", filename: "n3.jpg", relative_path: "fotos/n3.jpg",
+        volume_status: "online", scan_status: "ok" })`);
+  resizeTo(466);
+  assert.strictEqual($("#insp").classList.contains("rail"), true,
+    "466: правило №58 не применяется, инспектор в рельсе");
+  quietSaving();
 
   console.log("ALL WEB APP CHECKS PASSED");
   process.exit(0);
