@@ -109,7 +109,11 @@ library can be selected.
   never opens `imagevault.db`; it stats exactly the three SQLite files at
   the library root: `imagevault.db`, `imagevault.db-wal` and
   `imagevault.db-shm` (exact name match — `imagevault.db.backup` and other
-  lookalikes are not database files). Missing `-wal`/`-shm` count as zero
+  lookalikes are not database files). Stats use `lstat` and never follow
+  symlinks/reparse points: the size of an external target never enters the
+  metric, and a link entry — or a directory named like a db file — counts
+  as "not a database file" (for the main file it triggers the missing-db
+  diagnostic). Missing `-wal`/`-shm` count as zero
   (the normal case when SQLite did not create them); a missing
   `imagevault.db` is reported as a failed attempt with a diagnostic that
   says the database has not been created yet or the directory is
@@ -121,7 +125,10 @@ library can be selected.
   newest request always wins and a stale one never overwrites a newer
   result; measurements of different libraries never compete. While the
   library is locked by `open_folder`/`unregister` (stage 2), measurement
-  returns 409 with `kind: "size_locked"`.
+  returns 409 with `kind: "size_locked"`; the lock check and the
+  generation assignment happen in one critical section under the service
+  lock, so a measurement can never register for a library locked between
+  the two steps.
 - `POST /start` with `{"library_id":"..."}` — start a worker if none is active.
 - `POST /switch` with `{"library_id":"..."}` — stop the current worker, wait for
   its process to exit, then start the selected library.

@@ -10,6 +10,9 @@ the tests below pin the agreed contract so later stages cannot drift.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -154,14 +157,14 @@ def test_failed_stat_keeps_previous_cache_and_marks_stale(tmp_path, monkeypatch)
     assert first["state"] == "ok"
     computed_before = first["cached"]["computed_at"]
 
-    real_stat = sizes_module.os.stat
+    real_lstat = sizes_module.os.lstat
 
-    def failing_stat(path, **kwargs):
+    def failing_lstat(path, **kwargs):
         if Path(path).name == "imagevault.db":
             raise PermissionError(13, "access denied")
-        return real_stat(path, **kwargs)
+        return real_lstat(path, **kwargs)
 
-    monkeypatch.setattr(sizes_module.os, "stat", failing_stat)
+    monkeypatch.setattr(sizes_module.os, "lstat", failing_lstat)
     second = service.measure_db("lib1", data_dir)
 
     assert second["state"] == "stale"
@@ -318,6 +321,191 @@ def test_locked_library_refuses_measurement_but_snapshot_works(tmp_path):
     service.unlock("lib1")
     assert not service.is_locked("lib1")
     assert service.measure_db("lib1", data_dir)["state"] == "ok"
+
+
+# ------------------------------------------- lock/measure race (review fix)
+
+
+def test_measurement_cannot_register_after_lock(tmp_path):
+    """Deterministic proof that a measurement never registers for a library
+    locked before its critical section: the lock check and the generation
+    assignment share one critical section under the service lock, the same
+    lock ``lock()``/``unlock()`` use."""
+    service = LibrarySizeService()
+    data_dir = tmp_path / "lib"
+    data_dir.mkdir()
+    (data_dir / "imagevault.db").write_bytes(b"\0" * 5)
+
+    outcome: dict = {}
+
+    def run():
+        try:
+            outcome["block"] = service.measure_db("lib1", data_dir)
+        except SizeLockedError:
+            outcome["locked"] = True
+
+    # Park the measurement at its first critical section, lock the library
+    # underneath it (white-box: exactly what lock() does under the same
+    # lock), then let the measurement through.
+    service._lock.acquire()
+    thread = threading.Thread(target=run)
+    thread.start()
+    service._locked.add("lib1")
+    service._lock.release()
+    thread.join(timeout=10)
+
+    assert not thread.is_alive()
+    assert outcome.get("locked") is True
+    assert service._db_seq.get("lib1", 0) == 0  # nothing registered
+
+
+def test_two_step_lock_check_would_lose_the_race(tmp_path, monkeypatch):
+    """Regression guard for the fixed race: if an implementation ever
+    splits the lock check from the generation assignment again, parking a
+    measurement in the gap and locking underneath it must still reject the
+    measurement (no generation registered)."""
+    service = LibrarySizeService()
+    data_dir = tmp_path / "lib"
+    data_dir.mkdir()
+    (data_dir / "imagevault.db").write_bytes(b"\0" * 5)
+
+    gate_checked = threading.Event()
+    gate_release = threading.Event()
+    real_is_locked = service.is_locked
+
+    def gated_is_locked(library_id):
+        result = real_is_locked(library_id)
+        gate_checked.set()
+        gate_release.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(service, "is_locked", gated_is_locked)
+
+    outcome: dict = {}
+
+    def run():
+        try:
+            outcome["block"] = service.measure_db("lib1", data_dir)
+        except SizeLockedError:
+            outcome["locked"] = True
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    if gate_checked.wait(timeout=5):
+        # The two-step gap exists: lock the library underneath it.
+        service.lock("lib1")
+        gate_release.set()
+        thread.join(timeout=10)
+        assert outcome.get("locked") is True
+        assert service._db_seq.get("lib1", 0) == 0
+    else:
+        # Merged critical section: is_locked is not a separate step, the
+        # measurement completed normally (library was not locked yet).
+        gate_release.set()
+        thread.join(timeout=10)
+        assert "block" in outcome
+        assert service._db_seq.get("lib1", 0) == 1
+
+
+# ------------------------------------- symlinks/reparse points (review fix)
+
+
+def _can_create_symlink(tmp_path: Path) -> bool:
+    target = tmp_path / "_symlink_probe_target"
+    target.write_bytes(b"\0")
+    link = tmp_path / "_symlink_probe_link"
+    try:
+        os.symlink(str(target), str(link))
+        return True
+    except OSError:
+        return False
+
+
+def test_symlink_sidecar_outside_data_dir_not_followed(tmp_path):
+    service = LibrarySizeService()
+    if not _can_create_symlink(tmp_path):
+        pytest.skip("symlink creation unavailable on this system")
+    data_dir = tmp_path / "lib"
+    data_dir.mkdir()
+    (data_dir / "imagevault.db").write_bytes(b"\0" * 100)
+    external = tmp_path / "external_wal"
+    external.write_bytes(b"\0" * 500)
+    os.symlink(str(external), str(data_dir / "imagevault.db-wal"))
+
+    block = service.measure_db("lib1", data_dir)
+
+    assert block["state"] == "ok"
+    assert block["cached"]["bytes_total"] == 100  # external 500 not counted
+    assert block["cached"]["files"]["imagevault.db-wal"] is None
+
+
+def test_symlink_main_db_outside_data_dir_not_followed(tmp_path):
+    service = LibrarySizeService()
+    if not _can_create_symlink(tmp_path):
+        pytest.skip("symlink creation unavailable on this system")
+    data_dir = tmp_path / "lib"
+    data_dir.mkdir()
+    external = tmp_path / "external_db"
+    external.write_bytes(b"\0" * 900)
+    os.symlink(str(external), str(data_dir / "imagevault.db"))
+
+    block = service.measure_db("lib1", data_dir)
+
+    # The main database is effectively absent: a failed diagnostic, and
+    # the external file's size never enters the metric.
+    assert block["state"] == "error"
+    assert block["cached"] is None
+    assert "не найдена" in block["last_attempt"]["error"]
+
+
+def test_directory_named_like_db_files_not_counted(tmp_path):
+    service = LibrarySizeService()
+    data_dir = tmp_path / "lib"
+    data_dir.mkdir()
+    (data_dir / "imagevault.db").mkdir()               # directory, not a file
+    (data_dir / "imagevault.db-shm").mkdir()           # directory sidecar
+    (data_dir / "imagevault.db-wal").write_bytes(b"\0" * 7)  # real sidecar
+
+    block = service.measure_db("lib1", data_dir)
+
+    # The main entry is a directory -> not a db file -> missing-db diagnostic.
+    assert block["state"] == "error"
+    assert block["cached"] is None
+    assert "не найдена" in block["last_attempt"]["error"]
+
+    # With a regular main db and a directory sidecar: sidecar excluded,
+    # no error, only the real files counted (42 main + 7 wal).
+    (data_dir / "imagevault.db").rmdir()
+    (data_dir / "imagevault.db").write_bytes(b"\0" * 42)
+    block2 = service.measure_db("lib1", data_dir)
+    assert block2["state"] == "ok"
+    assert block2["cached"]["bytes_total"] == 49
+    assert block2["cached"]["files"]["imagevault.db-shm"] is None
+
+
+def test_junction_named_like_db_file_not_followed(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("junctions are Windows-only")
+    data_dir = tmp_path / "lib"
+    data_dir.mkdir()
+    (data_dir / "imagevault.db").write_bytes(b"\0" * 60)
+    external_dir = tmp_path / "external_dir"
+    external_dir.mkdir()
+    (external_dir / "payload").write_bytes(b"\0" * 300)
+    junction = data_dir / "imagevault.db-wal"
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junction), str(external_dir)],
+        capture_output=True, timeout=30,
+    )
+    if result.returncode != 0:
+        pytest.skip(f"mklink /J failed: {result.stderr!r}")
+
+    service = LibrarySizeService()
+    block = service.measure_db("lib1", data_dir)
+
+    assert block["state"] == "ok"
+    assert block["cached"]["bytes_total"] == 60  # junction payload excluded
+    assert block["cached"]["files"]["imagevault.db-wal"] is None
 
 
 # ------------------------------------------------------------- HTTP layer

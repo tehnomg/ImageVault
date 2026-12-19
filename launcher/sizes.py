@@ -21,12 +21,21 @@ Agreed decisions (owner, 19.12.2026):
   result is kept and marked stale;
 - ``computed_at`` is the time of the last SUCCESSFUL measurement, not of
   the last attempt;
-- ``state`` priority: running > not_computed > ok > stale > error.
+- ``state`` priority: running > not_computed > ok > stale > error;
+- DB-stat uses ``lstat`` and never follows symlinks/reparse points: the
+  size of an external target never enters the metric; a link entry, or a
+  directory named like a db file, counts as "not a database file"
+  (excluded; for the main file it triggers the missing-db diagnostic);
+- the lock check and the generation assignment in ``measure_db`` share
+  one critical section under ``self._lock`` (the lock ``lock()``/
+  ``unlock()`` use), so a measurement can never register for a library
+  locked in between the two steps.
 """
 
 from __future__ import annotations
 
 import os
+import stat
 import threading
 import time
 from datetime import datetime, timezone
@@ -45,6 +54,18 @@ _MAIN_DB_MISSING_ERROR = (
     "Основная база imagevault.db не найдена: библиотека ещё не открывалась "
     "(база создаётся при первом запуске worker) или каталог недоступен."
 )
+
+
+def _is_reparse_point(st: os.stat_result) -> bool:
+    """Windows reparse-point detection (junctions and other reparse tags).
+
+    Symlinks already report ``S_IFLNK``; the reparse attribute additionally
+    covers junctions and other reparse points on Windows. On POSIX the
+    attribute is absent, so this is simply ``False``.
+    """
+    attributes = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(attributes & reparse_flag)
 
 
 def _utcnow() -> str:
@@ -106,15 +127,35 @@ def _stat_db_files(library_id: str, data_dir: Path):
     errors: list[str] = []
     main_absent = False
     for name in _DB_FILE_NAMES:
+        path = data_dir / name
         try:
-            sizes[name] = os.stat(data_dir / name).st_size
+            # lstat: never follow symlinks/reparse points. The size of an
+            # external target must never enter the metric; a link entry
+            # counts as "not a database file" (excluded, None).
+            st = os.lstat(path)
         except FileNotFoundError:
             sizes[name] = None
             if name == _MAIN_DB_NAME:
                 main_absent = True
+            continue
         except OSError as exc:
             sizes[name] = None
             errors.append(f"ошибка доступа к {name}: {exc}")
+            continue
+        if stat.S_ISLNK(st.st_mode) or _is_reparse_point(st):
+            # Symlink or Windows reparse point: excluded without following.
+            sizes[name] = None
+            if name == _MAIN_DB_NAME:
+                main_absent = True
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            # A directory (or other non-regular entry) named like a db
+            # file is not a database file; never counted.
+            sizes[name] = None
+            if name == _MAIN_DB_NAME:
+                main_absent = True
+            continue
+        sizes[name] = st.st_size
     if main_absent:
         errors.append(_MAIN_DB_MISSING_ERROR)
     if errors:
@@ -154,8 +195,11 @@ class LibrarySizeService:
       generation: a stale request (lower seq) never overwrites a newer
       result, and requests of DIFFERENT libraries never compete.
     - The library lock (``self._locked``) is populated in stage 2 (PR B)
-      by open_folder/unregister; the measurement path already honours it
-      (409 ``size_locked``).
+      by open_folder/unregister; the measurement path honours it with a
+      409 ``size_locked``, and the lock check plus generation assignment
+      happen in ONE critical section under ``self._lock`` (the same lock
+      ``lock()``/``unlock()`` use), so no measurement can register for a
+      library locked between the two steps.
     """
 
     def __init__(self):
@@ -187,13 +231,17 @@ class LibrarySizeService:
         """Synchronous DB measurement; returns the ``db`` metric block.
 
         Raises :class:`SizeLockedError` while the library is locked by
-        open_folder/unregister. The cache write is guarded by the
-        per-library generation: a request that started earlier but
-        finishes later never overwrites a newer result.
+        open_folder/unregister. The lock check and the generation
+        assignment share ONE critical section under ``self._lock`` (the
+        same lock ``lock()``/``unlock()`` use), so a measurement can
+        never register for a library that was locked in between the two
+        steps. The cache write is guarded by the per-library generation:
+        a request that started earlier but finishes later never
+        overwrites a newer result.
         """
-        if self.is_locked(library_id):
-            raise SizeLockedError(library_id)
         with self._lock:
+            if library_id in self._locked:
+                raise SizeLockedError(library_id)
             seq = self._db_seq.get(library_id, 0) + 1
             self._db_seq[library_id] = seq
         result, attempt = _stat_db_files(library_id, Path(data_dir))
