@@ -1,0 +1,255 @@
+"""Library size metrics for the manager (plan v3.2.1, stage 1 / PR A).
+
+Only the database metric exists in this stage: a synchronous stat of the
+three SQLite files at the library root, an in-memory cache with
+stale-preserving failure semantics, and per-library request generations
+so a stale concurrent measurement can never overwrite a newer result.
+
+Background walks (thumbnails, full size), the single task slot, the
+library lock hooks in open_folder/unregister and the manager shutdown
+wait arrive in stage 2 (PR B). The result format and the
+``GET /libraries/size`` contract are already unified for all three
+metrics, so later stages do not change the API shape.
+
+Agreed decisions (owner, 19.12.2026):
+- the manager never opens ``imagevault.db`` — file stats only;
+- missing ``-wal``/``-shm`` count as zero, never as an error;
+- a missing ``imagevault.db`` is a failed attempt with a diagnostic that
+  says the database has not been created yet or the directory is
+  inaccessible — never a zero size;
+- access errors fail the attempt without zeroing; the previous successful
+  result is kept and marked stale;
+- ``computed_at`` is the time of the last SUCCESSFUL measurement, not of
+  the last attempt;
+- ``state`` priority: running > not_computed > ok > stale > error.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+# Exact SQLite file names at the library root. Comparison is by exact
+# name (case-insensitive on Windows via the paths themselves): a file
+# like "imagevault.db.backup" is NOT a database file and never lands in
+# the db component.
+_DB_FILE_NAMES = ("imagevault.db", "imagevault.db-wal", "imagevault.db-shm")
+_MAIN_DB_NAME = "imagevault.db"
+
+_METRICS = ("db", "thumbnails", "full")
+
+_MAIN_DB_MISSING_ERROR = (
+    "Основная база imagevault.db не найдена: библиотека ещё не открывалась "
+    "(база создаётся при первом запуске worker) или каталог недоступен."
+)
+
+
+def _utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _new_entry() -> dict:
+    return {"result": None, "computed_at": None, "stale": False, "last_attempt": None}
+
+
+def _derive_state(result: dict | None, running: dict | None,
+                  last_attempt: dict | None, stale: bool) -> str:
+    """State priority agreed in plan v3.1/v3.2 (owner, 19.12.2026).
+
+    1. ``running != null``            -> "running"
+    2. no cache and no failed attempt -> "not_computed"
+    3. cache, not stale               -> "ok"
+    4. cache, stale                   -> "stale"
+    5. otherwise                      -> "error"
+    """
+    if running is not None:
+        return "running"
+    if result is None and last_attempt is None:
+        return "not_computed"
+    if result is not None and not stale:
+        return "ok"
+    if result is not None and stale:
+        return "stale"
+    return "error"
+
+
+class SizeLockedError(RuntimeError):
+    """The library is locked by open_folder/unregister; no size work."""
+
+    def __init__(self, library_id: str):
+        self.library_id = library_id
+        super().__init__(library_id)
+
+
+def _stat_db_files(library_id: str, data_dir: Path):
+    """Stat the three SQLite files; return ``(result_or_None, attempt)``.
+
+    Sidecar files (``-wal``/``-shm``) may be absent — that is a zero
+    contribution, not an error. The main database file may not exist yet
+    (a registered library that was never opened) — that is a failed
+    attempt with a diagnostic, never a silent zero. Any access error
+    fails the attempt too. On success the result carries the exact total
+    and a per-file size map (absent files are ``None``).
+    """
+    started = _utcnow()
+    t0 = time.monotonic()
+    if not data_dir.is_dir():
+        return None, {
+            "status": "failed",
+            "finished_at": _utcnow(),
+            "error": f"каталог библиотеки недоступен: {data_dir}",
+        }
+    sizes: dict[str, int | None] = {}
+    errors: list[str] = []
+    main_absent = False
+    for name in _DB_FILE_NAMES:
+        try:
+            sizes[name] = os.stat(data_dir / name).st_size
+        except FileNotFoundError:
+            sizes[name] = None
+            if name == _MAIN_DB_NAME:
+                main_absent = True
+        except OSError as exc:
+            sizes[name] = None
+            errors.append(f"ошибка доступа к {name}: {exc}")
+    if main_absent:
+        errors.append(_MAIN_DB_MISSING_ERROR)
+    if errors:
+        return None, {
+            "status": "failed",
+            "finished_at": _utcnow(),
+            "error": "; ".join(errors),
+        }
+    total = sum(value for value in sizes.values() if value is not None)
+    count = sum(1 for value in sizes.values() if value is not None)
+    finished = _utcnow()
+    result = {
+        "library_id": library_id,
+        "metric": "db",
+        "status": "complete",
+        "started_at": started,
+        "finished_at": finished,
+        "duration_seconds": round(time.monotonic() - t0, 3),
+        "bytes_total": total,
+        "files_count": count,
+        "files": sizes,
+        # The components partition is filled by the full-size walk in
+        # stage 2 (PR B); kept in the contract from the start.
+        "components": None,
+    }
+    attempt = {"status": "complete", "finished_at": finished, "error": None}
+    return result, attempt
+
+
+class LibrarySizeService:
+    """In-memory size-metric cache for the manager (stage 1 / PR A).
+
+    Thread-safety contract (plan v3.2.1):
+    - ``self._lock`` guards short critical sections only; no filesystem
+      work happens under it (``GET /libraries/size`` is memory-only).
+    - DB-stat requests are ordered per library by a monotonic request
+      generation: a stale request (lower seq) never overwrites a newer
+      result, and requests of DIFFERENT libraries never compete.
+    - The library lock (``self._locked``) is populated in stage 2 (PR B)
+      by open_folder/unregister; the measurement path already honours it
+      (409 ``size_locked``).
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._locked: set[str] = set()
+        # cache[library_id][metric] = entry(_new_entry())
+        self._cache: dict[str, dict[str, dict]] = {}
+        # Per-library DB-stat request generations (plan v3.2.1, point 1).
+        self._db_seq: dict[str, int] = {}
+        self._db_last_written: dict[str, int] = {}
+
+    # ------------------------------------------------------------------ lock
+
+    def lock(self, library_id: str) -> None:
+        with self._lock:
+            self._locked.add(library_id)
+
+    def unlock(self, library_id: str) -> None:
+        with self._lock:
+            self._locked.discard(library_id)
+
+    def is_locked(self, library_id: str) -> bool:
+        with self._lock:
+            return library_id in self._locked
+
+    # -------------------------------------------------------------------- db
+
+    def measure_db(self, library_id: str, data_dir: Path) -> dict:
+        """Synchronous DB measurement; returns the ``db`` metric block.
+
+        Raises :class:`SizeLockedError` while the library is locked by
+        open_folder/unregister. The cache write is guarded by the
+        per-library generation: a request that started earlier but
+        finishes later never overwrites a newer result.
+        """
+        if self.is_locked(library_id):
+            raise SizeLockedError(library_id)
+        with self._lock:
+            seq = self._db_seq.get(library_id, 0) + 1
+            self._db_seq[library_id] = seq
+        result, attempt = _stat_db_files(library_id, Path(data_dir))
+        with self._lock:
+            if seq < self._db_last_written.get(library_id, 0):
+                # A newer request already wrote; do not overwrite.
+                return self._block(self._cache.get(library_id, {}).get("db"))
+            self._db_last_written[library_id] = seq
+            entry = self._cache.setdefault(library_id, {}).setdefault("db", _new_entry())
+            if result is not None:
+                entry["result"] = result
+                # computed_at is the time of the last SUCCESSFUL
+                # measurement (plan v3.2.1, point 2).
+                entry["computed_at"] = result["finished_at"]
+                entry["stale"] = False
+            else:
+                # A failed attempt keeps the previous successful result
+                # and marks it stale; it never zeros it.
+                entry["stale"] = True
+            entry["last_attempt"] = attempt
+            return self._block(entry)
+
+    # -------------------------------------------------------------- reading
+
+    def snapshot(self, library_id: str) -> dict:
+        """Memory-only snapshot for ``GET /libraries/size``.
+
+        Touches no filesystem: safe for the regular UI poll. All three
+        metrics share one block shape (``state``/``cached``/``running``/
+        ``last_attempt``); in stage 1 only ``db`` can hold data.
+        """
+        with self._lock:
+            lib = self._cache.get(library_id, {})
+            return {metric: self._block(lib.get(metric)) for metric in _METRICS}
+
+    # -------------------------------------------------------------- helpers
+
+    @staticmethod
+    def _block(entry: dict | None) -> dict:
+        if entry is None:
+            return {
+                "state": "not_computed",
+                "cached": None,
+                "running": None,
+                "last_attempt": None,
+            }
+        cached = None
+        if entry["result"] is not None:
+            cached = dict(entry["result"])
+            cached["stale"] = entry["stale"]
+            cached["computed_at"] = entry["computed_at"]
+        running = None  # background tasks arrive in stage 2 (PR B)
+        state = _derive_state(entry["result"], running, entry["last_attempt"], entry["stale"])
+        return {
+            "state": state,
+            "cached": cached,
+            "running": running,
+            "last_attempt": entry["last_attempt"],
+        }

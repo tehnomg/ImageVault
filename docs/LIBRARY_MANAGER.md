@@ -49,6 +49,18 @@ library can be selected.
   local HTTP service on the port.
 - `GET /libraries` — registered libraries; the response also carries `home_dir`,
   the standard library home container (see «Library home directory» below).
+- `GET /libraries/size?library_id=...` — size-metric snapshot for one library
+  (size metrics, stage 1). The response is memory-only — it never touches the
+  filesystem — and is safe for the regular UI poll. All three metrics share
+  one block shape: `{"db": …, "thumbnails": …, "full": …}`, each block
+  `{"state", "cached", "running", "last_attempt"}`. In stage 1 only the `db`
+  metric can hold data; `thumbnails` and `full` report `not_computed` until
+  the background-task stage lands. `state` is one of
+  `not_computed | ok | stale | error | running`, with a fixed priority: an
+  active background task (`running`) wins over cached data. `cached` carries
+  the last successful result with its `computed_at` (the time of that
+  measurement, not of the last attempt) and a `stale` flag; `last_attempt`
+  describes the most recent attempt.
 - `GET /status` — active worker, library, PID, port, and URL.
 - `GET /pick-folder` — native folder picker for the create/import forms;
   falls back to manual path entry when no dialog is available.
@@ -92,13 +104,32 @@ library can be selected.
   launching any file manager. After the user removes the folder through the
   Recycle Bin, the registry entry is removed separately with
   `/libraries/unregister`.
+- `POST /libraries/size/db` with `{"library_id":"..."}` — synchronous
+  measurement of the library database (size metrics, stage 1). The manager
+  never opens `imagevault.db`; it stats exactly the three SQLite files at
+  the library root: `imagevault.db`, `imagevault.db-wal` and
+  `imagevault.db-shm` (exact name match — `imagevault.db.backup` and other
+  lookalikes are not database files). Missing `-wal`/`-shm` count as zero
+  (the normal case when SQLite did not create them); a missing
+  `imagevault.db` is reported as a failed attempt with a diagnostic that
+  says the database has not been created yet or the directory is
+  inaccessible — never as a zero size. Access errors and an unavailable
+  directory also fail the attempt without zeroing. A failed attempt keeps
+  the previous successful result and marks it `stale`; `computed_at` always
+  refers to the last successful measurement. Concurrent measurements of the
+  same library are ordered by a per-library request generation, so the
+  newest request always wins and a stale one never overwrites a newer
+  result; measurements of different libraries never compete. While the
+  library is locked by `open_folder`/`unregister` (stage 2), measurement
+  returns 409 with `kind: "size_locked"`.
 - `POST /start` with `{"library_id":"..."}` — start a worker if none is active.
 - `POST /switch` with `{"library_id":"..."}` — stop the current worker, wait for
   its process to exit, then start the selected library.
 - `POST /stop` — stop the current worker.
 
 Error mapping: safety refusals are 422 (`kind: "safety"`); `ManagerError`,
-`ValueError` and `OSError` are 409 with the message.
+`ValueError` and `OSError` are 409 with the message; a library locked for
+size measurement returns 409 with `kind: "size_locked"`.
 
 ## Library home directory
 

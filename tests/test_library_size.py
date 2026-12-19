@@ -1,0 +1,382 @@
+"""PR A (size metrics stage 1): the library DB size metric.
+
+Plan v3.2.1 (owner, 19.12.2026): synchronous stat of the three SQLite
+files with exact-name matching, per-library request generations, memory-
+only snapshots, stale-preserving failure semantics and the unified size
+contract. Background tasks, the thumbnails walk and the UI arrive later;
+the tests below pin the agreed contract so later stages cannot drift.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+import launcher.sizes as sizes_module
+from launcher.manager import WorkerManager, _ManagerHandler
+from launcher.registry import LibraryRegistry
+from launcher.sizes import LibrarySizeService, SizeLockedError
+
+METRICS = ("db", "thumbnails", "full")
+
+
+# ----------------------------------------------------------------- fixtures
+
+
+def _make_registry(tmp_path: Path) -> LibraryRegistry:
+    return LibraryRegistry(tmp_path / "registry")
+
+
+def _register_library(registry: LibraryRegistry, tmp_path: Path, name: str,
+                      db_size: int = 1000) -> tuple[dict, Path]:
+    data_dir = tmp_path / name
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "imagevault.db").write_bytes(b"\0" * db_size)
+    item = registry.register(name, data_dir)
+    return item, data_dir
+
+
+def _start_manager_server(manager: WorkerManager):
+    handler = type("SizeHandler", (_ManagerHandler,), {"manager": manager})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def _http(base: str, path: str, body: dict | None = None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    request = urllib.request.Request(
+        base + path,
+        data=data,
+        headers={"Content-Type": "application/json"} if data else {},
+        method="POST" if data is not None else "GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+# ------------------------------------------------------- DB stat contract
+
+
+def test_db_stat_exact_sum_of_three_files(tmp_path):
+    service = LibrarySizeService()
+    data_dir = tmp_path / "lib"
+    data_dir.mkdir()
+    (data_dir / "imagevault.db").write_bytes(b"\0" * 100)
+    (data_dir / "imagevault.db-wal").write_bytes(b"\0" * 10)
+    (data_dir / "imagevault.db-shm").write_bytes(b"\0" * 5)
+    # Exact-name matching: a lookalike file is NOT a database file.
+    (data_dir / "imagevault.db.backup").write_bytes(b"\0" * 777)
+
+    block = service.measure_db("lib1", data_dir)
+
+    assert block["state"] == "ok"
+    cached = block["cached"]
+    assert cached["status"] == "complete"
+    assert cached["metric"] == "db"
+    assert cached["bytes_total"] == 115  # 100 + 10 + 5, backup excluded
+    assert cached["files"] == {
+        "imagevault.db": 100,
+        "imagevault.db-wal": 10,
+        "imagevault.db-shm": 5,
+    }
+    assert cached["files_count"] == 3
+    assert cached["components"] is None  # filled by the full walk in PR B
+    assert cached["computed_at"]  # time of the successful measurement
+    assert block["last_attempt"]["status"] == "complete"
+
+
+def test_missing_sidecars_are_zero_not_error(tmp_path):
+    """Absent -wal/-shm is the normal "SQLite did not create them" case."""
+    service = LibrarySizeService()
+    data_dir = tmp_path / "lib"
+    data_dir.mkdir()
+    (data_dir / "imagevault.db").write_bytes(b"\0" * 42)
+
+    block = service.measure_db("lib1", data_dir)
+
+    assert block["state"] == "ok"
+    assert block["cached"]["bytes_total"] == 42
+    assert block["cached"]["files"]["imagevault.db-wal"] is None
+    assert block["cached"]["files"]["imagevault.db-shm"] is None
+    assert block["last_attempt"]["status"] == "complete"
+
+
+def test_missing_main_db_is_failed_with_clear_diagnostic(tmp_path):
+    """A registered library that was never opened: failed + diagnostic,
+    worded so it does not read as library corruption."""
+    service = LibrarySizeService()
+    data_dir = tmp_path / "lib"
+    data_dir.mkdir()
+    (data_dir / "imagevault.db-wal").write_bytes(b"\0" * 3)
+
+    block = service.measure_db("lib1", data_dir)
+
+    assert block["state"] == "error"
+    assert block["cached"] is None
+    attempt = block["last_attempt"]
+    assert attempt["status"] == "failed"
+    assert "не найдена" in attempt["error"]
+    assert "не открывалась" in attempt["error"]
+    assert "поврежд" not in attempt["error"]  # no corruption impression
+
+
+def test_unavailable_directory_is_failed_not_zero(tmp_path):
+    service = LibrarySizeService()
+
+    block = service.measure_db("lib1", tmp_path / "nowhere")
+
+    assert block["state"] == "error"
+    assert block["cached"] is None
+    assert block["last_attempt"]["status"] == "failed"
+    assert "недоступен" in block["last_attempt"]["error"]
+
+
+def test_failed_stat_keeps_previous_cache_and_marks_stale(tmp_path, monkeypatch):
+    """A failed attempt never destroys or zeros the previous successful
+    result; computed_at stays the time of the last SUCCESSFUL measurement."""
+    service = LibrarySizeService()
+    data_dir = tmp_path / "lib"
+    data_dir.mkdir()
+    (data_dir / "imagevault.db").write_bytes(b"\0" * 100)
+
+    first = service.measure_db("lib1", data_dir)
+    assert first["state"] == "ok"
+    computed_before = first["cached"]["computed_at"]
+
+    real_stat = sizes_module.os.stat
+
+    def failing_stat(path, **kwargs):
+        if Path(path).name == "imagevault.db":
+            raise PermissionError(13, "access denied")
+        return real_stat(path, **kwargs)
+
+    monkeypatch.setattr(sizes_module.os, "stat", failing_stat)
+    second = service.measure_db("lib1", data_dir)
+
+    assert second["state"] == "stale"
+    assert second["cached"]["bytes_total"] == 100  # previous result kept
+    assert second["cached"]["stale"] is True
+    assert second["cached"]["computed_at"] == computed_before  # unchanged
+    assert second["last_attempt"]["status"] == "failed"
+    assert "ошибка доступа" in second["last_attempt"]["error"]
+
+
+# ----------------------------------------------------- unified API shape
+
+
+def test_snapshot_is_memory_only_and_unified(tmp_path, monkeypatch):
+    service = LibrarySizeService()
+    data_dir = tmp_path / "lib"
+    data_dir.mkdir()
+    (data_dir / "imagevault.db").write_bytes(b"\0" * 7)
+    service.measure_db("lib1", data_dir)
+
+    def explode(*args, **kwargs):
+        raise AssertionError("filesystem touched during snapshot")
+
+    monkeypatch.setattr(sizes_module.os, "stat", explode)
+    monkeypatch.setattr(sizes_module.os, "scandir", explode)
+
+    snapshot = service.snapshot("lib1")
+    assert set(snapshot) == set(METRICS)
+    db_block = snapshot["db"]
+    assert db_block["state"] == "ok"
+    for metric in ("thumbnails", "full"):
+        assert snapshot[metric] == {
+            "state": "not_computed",
+            "cached": None,
+            "running": None,
+            "last_attempt": None,
+        }
+    # An unknown library reports the same unified shape, all empty.
+    empty = service.snapshot("lib-unknown")
+    assert set(empty) == set(METRICS)
+    assert all(block["state"] == "not_computed" for block in empty.values())
+
+
+# ------------------------------------------------- per-library generation
+
+
+def test_same_library_stale_request_never_overwrites_newer(tmp_path, monkeypatch):
+    """Owner test case 1: two requests of ONE library finish in reverse
+    order — the newer request (by start moment) wins; the stale one is
+    discarded even though it finishes last."""
+    service = LibrarySizeService()
+    data_dir = tmp_path / "lib"
+    data_dir.mkdir()
+    (data_dir / "imagevault.db").write_bytes(b"\0" * 100)
+
+    real_stat = sizes_module._stat_db_files
+    b_done = threading.Event()
+    a_started = threading.Event()
+    calls: list[str] = []
+
+    def gated(library_id, dd):
+        calls.append(library_id)
+        result, attempt = real_stat(library_id, dd)
+        result = dict(result)
+        result["bytes_total"] = 1 if len(calls) == 1 else 2  # distinguishable
+        if len(calls) == 1:
+            a_started.set()
+            assert b_done.wait(timeout=10)  # let the newer request finish
+        else:
+            b_done.set()
+        return result, attempt
+
+    monkeypatch.setattr(sizes_module, "_stat_db_files", gated)
+
+    results: list[dict] = []
+    thread_a = threading.Thread(
+        target=lambda: results.append(service.measure_db("lib1", data_dir))
+    )
+    thread_a.start()
+    assert a_started.wait(timeout=10)
+    thread_b = threading.Thread(
+        target=lambda: results.append(service.measure_db("lib1", data_dir))
+    )
+    thread_b.start()
+    thread_a.join(timeout=15)
+    thread_b.join(timeout=15)
+    assert not thread_a.is_alive() and not thread_b.is_alive()
+
+    assert calls == ["lib1", "lib1"]  # first request started first
+    final = service.snapshot("lib1")["db"]
+    assert final["state"] == "ok"
+    assert final["cached"]["bytes_total"] == 2  # newer result kept
+    assert final["cached"]["stale"] is False
+
+
+def test_different_libraries_do_not_compete(tmp_path, monkeypatch):
+    """Owner test case 2: requests of DIFFERENT libraries finish in
+    reverse order — both results survive in their own caches; a library's
+    generation never discards another library's result."""
+    service = LibrarySizeService()
+    lib1_dir = tmp_path / "lib1"
+    lib1_dir.mkdir()
+    (lib1_dir / "imagevault.db").write_bytes(b"\0" * 111)
+    lib2_dir = tmp_path / "lib2"
+    lib2_dir.mkdir()
+    (lib2_dir / "imagevault.db").write_bytes(b"\0" * 222)
+
+    real_stat = sizes_module._stat_db_files
+    lib2_done = threading.Event()
+    lib1_started = threading.Event()
+
+    def gated(library_id, dd):
+        result, attempt = real_stat(library_id, dd)
+        if library_id == "lib1":
+            lib1_started.set()
+            assert lib2_done.wait(timeout=10)  # lib2 finishes and writes first
+        else:
+            lib2_done.set()
+        return result, attempt
+
+    monkeypatch.setattr(sizes_module, "_stat_db_files", gated)
+
+    thread1 = threading.Thread(target=lambda: service.measure_db("lib1", lib1_dir))
+    thread1.start()
+    assert lib1_started.wait(timeout=10)
+    thread2 = threading.Thread(target=lambda: service.measure_db("lib2", lib2_dir))
+    thread2.start()
+    thread1.join(timeout=15)
+    thread2.join(timeout=15)
+    assert not thread1.is_alive() and not thread2.is_alive()
+
+    snap1 = service.snapshot("lib1")["db"]
+    snap2 = service.snapshot("lib2")["db"]
+    assert snap1["state"] == "ok" and snap1["cached"]["bytes_total"] == 111
+    assert snap2["state"] == "ok" and snap2["cached"]["bytes_total"] == 222
+
+
+# ------------------------------------------------------- library lock (PR A)
+
+
+def test_locked_library_refuses_measurement_but_snapshot_works(tmp_path):
+    service = LibrarySizeService()
+    data_dir = tmp_path / "lib"
+    data_dir.mkdir()
+    (data_dir / "imagevault.db").write_bytes(b"\0" * 7)
+
+    service.lock("lib1")
+    assert service.is_locked("lib1")
+    with pytest.raises(SizeLockedError):
+        service.measure_db("lib1", data_dir)
+    # Reads stay available while the library is locked.
+    assert service.snapshot("lib1")["db"]["state"] == "not_computed"
+
+    service.unlock("lib1")
+    assert not service.is_locked("lib1")
+    assert service.measure_db("lib1", data_dir)["state"] == "ok"
+
+
+# ------------------------------------------------------------- HTTP layer
+
+
+def test_http_size_endpoints_contract(tmp_path):
+    registry = _make_registry(tmp_path)
+    item, data_dir = _register_library(registry, tmp_path, "Archiv", db_size=1000)
+    manager = WorkerManager(registry)
+    server, thread, base = _start_manager_server(manager)
+    try:
+        # GET before any measurement: unified shape, everything not_computed.
+        status, payload = _http(base, f"/libraries/size?library_id={item['id']}")
+        assert status == 200
+        assert set(payload) == set(METRICS)
+        assert payload["db"] == {
+            "state": "not_computed", "cached": None,
+            "running": None, "last_attempt": None,
+        }
+        assert payload["thumbnails"]["state"] == "not_computed"
+        assert payload["full"]["state"] == "not_computed"
+
+        # POST db: synchronous measurement, exact size, unified block.
+        status, payload = _http(base, "/libraries/size/db", {"library_id": item["id"]})
+        assert status == 200
+        assert payload["db"]["state"] == "ok"
+        assert payload["db"]["cached"]["bytes_total"] == 1000
+
+        # GET now serves the cached result from memory.
+        status, payload = _http(base, f"/libraries/size?library_id={item['id']}")
+        assert status == 200
+        assert payload["db"]["state"] == "ok"
+        assert payload["db"]["cached"]["bytes_total"] == 1000
+
+        # Unknown library → 409 on both endpoints.
+        status, payload = _http(base, "/libraries/size?library_id=nope")
+        assert status == 409
+        status, payload = _http(base, "/libraries/size/db", {"library_id": "nope"})
+        assert status == 409
+
+        # Missing library_id → 409.
+        status, payload = _http(base, "/libraries/size")
+        assert status == 409
+        status, payload = _http(base, "/libraries/size/db", {})
+        assert status == 409
+
+        # Locked library → 409 size_locked on measurement; snapshot stays 200.
+        manager.size_service.lock(item["id"])
+        status, payload = _http(base, "/libraries/size/db", {"library_id": item["id"]})
+        assert status == 409
+        assert payload["kind"] == "size_locked"
+        status, payload = _http(base, f"/libraries/size?library_id={item['id']}")
+        assert status == 200
+        manager.size_service.unlock(item["id"])
+
+        # After unlock the measurement works again.
+        status, payload = _http(base, "/libraries/size/db", {"library_id": item["id"]})
+        assert status == 200 and payload["db"]["state"] == "ok"
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
