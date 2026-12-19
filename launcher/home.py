@@ -60,11 +60,14 @@ def validate_library_location(path: Path, home: Path) -> Path:
     - any location outside the container is allowed (the home directory is
       a default suggestion, not a mandatory place).
 
-    Returns the canonicalised path. Raises ValueError with a Russian
-    message suitable for the manager's 409 responses.
+    Returns the resolved path with the ORIGINAL case preserved (the
+    normcase'd strings are used for comparisons only). Raises ValueError
+    with a Russian message suitable for the manager's 409 responses.
     """
-    canonical_home = os.path.normcase(str(Path(home).expanduser().resolve()))
-    canonical_path = os.path.normcase(str(Path(path).expanduser().resolve()))
+    resolved_home = Path(home).expanduser().resolve()
+    resolved_path = Path(path).expanduser().resolve()
+    canonical_home = os.path.normcase(str(resolved_home))
+    canonical_path = os.path.normcase(str(resolved_path))
     home_pure = Path(canonical_home)
     path_pure = Path(canonical_path)
     if canonical_path == canonical_home:
@@ -77,4 +80,4 @@ def validate_library_location(path: Path, home: Path) -> Path:
             "библиотека внутри ImageVault.lib должна лежать непосредственно в нём "
             "(ровно один уровень вложенности)"
         )
-    return path_pure
+    return resolved_path

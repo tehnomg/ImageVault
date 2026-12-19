@@ -5,6 +5,8 @@
 изолируется monkeypatch (IMAGEVAULT_LIBRARY_HOME, USERPROFILE, HOME).
 """
 
+import os
+
 import pytest
 
 from launcher.home import (
@@ -100,4 +102,20 @@ def test_validate_normalises_case_and_traversal_on_windows(tmp_path):
     home = tmp_path / "ImageVault.lib"
     # Тот же каталог через «..» и в другом регистре буквы — тот же инвариант.
     sneaky = home / "sub" / ".." / "ARCHIVE"
-    assert validate_library_location(sneaky, home) == (home / "ARCHIVE").resolve()
+    result = validate_library_location(sneaky, home)
+    assert result == (home / "ARCHIVE").resolve()
+    # Сравнение Path на Windows игнорирует регистр; проверяем саму строку.
+    assert result.name == "ARCHIVE"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="normcase — no-op на POSIX")
+def test_validate_preserves_original_case_in_returned_path(tmp_path):
+    # Замечание ревьюера к PR #59: normcase (приводит к нижнему регистру
+    # на Windows) используется только для сравнений; возвращаемый путь
+    # сохраняет исходный регистр.
+    home = tmp_path / "ImageVault.lib"
+    library = tmp_path / "MyArchive"
+    library.mkdir()
+    result = validate_library_location(library, home)
+    assert result.name == "MyArchive"
+    assert str(result) == str(library.resolve())
