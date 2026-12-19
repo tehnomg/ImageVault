@@ -10,7 +10,6 @@
 
 <!-- ================= ВЕРХНЯЯ ПАНЕЛЬ ================= -->
 <header class="top">
-  <button class="ptoggle" id="navToggle" title="Свернуть навигатор" aria-label="Свернуть или развернуть навигатор">◧</button>
   <div class="brand">ImageVault <span class="vtag">V2</span></div>
 
   <div class="libchip" id="libChip" title="Сменить библиотеку" role="button" tabindex="0">
@@ -51,7 +50,6 @@
       </div>
     </div>
     <button class="btn icon" id="btnCmd" type="button" title="Команды (Ctrl+K)">⌘K</button>
-    <button class="ptoggle" id="inspToggle" type="button" title="Показать панель выбранного изображения" aria-label="Показать или скрыть правую панель">◨</button>
     <button class="btn ghost sm" id="btnAbout" type="button" title="О программе">О программе</button>
     <button class="btn ghost sm" id="logout" type="button" hidden>Выйти</button>
   </div>
@@ -61,7 +59,8 @@
 
   <!-- ================= НАВИГАТОР ================= -->
   <aside class="nav" id="nav">
-    <div class="navhead">
+    <div class="phead navhead">
+      <button class="ptoggle" id="navToggle" title="Свернуть навигатор" aria-label="Свернуть или развернуть навигатор">◧</button>
       <span>Навигатор</span>
     </div>
     <div class="navbody">
@@ -182,7 +181,7 @@
   </main>
 
   <!-- ================= ПРАВАЯ ПАНЕЛЬ ================= -->
-  <aside class="insp hidden" id="insp"></aside>
+  <aside class="insp" id="insp"></aside>
 </div>
 
 <!-- ================= ПРОСМОТРЕЩИК ================= -->

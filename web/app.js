@@ -1760,11 +1760,8 @@ async function openSampleInInspector() {
   const key = samplePreviewKey();
   if (inspItem && inspItem.samplePreviewKey === key) {
     // Клик по чипу гарантированно показывает образец справа: если панель
-    // была скрыта кнопкой переключения, возвращаем её видимость.
-    if ($("#insp").classList.contains("hidden")) {
-      $("#insp").classList.remove("hidden");
-      $("#inspToggle").classList.add("on");
-    }
+    // свёрнута в рельс, возвращаем её в нормальное состояние.
+    showInspectorPanel();
     return;
   }
   if (s.image_id) {
@@ -2626,6 +2623,53 @@ async function watchScan(rootId, jobId) {
 let inspItem = null;   // карточка галереи, выбранная для панели
 let inspMeta = null;   // нормализованные метаданные, если уже загружены
 
+// Панель инспектора: свёрнута в рельс 44px (.rail) или развёрнута. На узких
+// экранах (<640px) свёрнутая панель — right-оверлей за краем (.open показывает).
+// Семантика кнопки #inspToggle: .on = панель СВЁРНУТА (едино для ◧/◨).
+function inspectorCollapsed() {
+  const box = $("#insp");
+  return box.classList.contains("rail") || box.classList.contains("hidden");
+}
+
+function showInspectorPanel() {
+  const box = $("#insp");
+  box.classList.remove("rail", "hidden");
+  $("#inspToggle").classList.remove("on");
+  if (!inspItem) renderEmptyInspector();
+}
+
+function collapseInspectorPanel() {
+  const box = $("#insp");
+  box.classList.add("rail");
+  box.classList.remove("open");
+  $("#inspToggle").classList.add("on");
+}
+
+function toggleInspectorPanel() {
+  if (window.innerWidth < 640) {
+    // Узкий экран: инспектор — оверлей; клик ◨ показывает/прячет его.
+    const box = $("#insp");
+    const open = box.classList.toggle("open");
+    box.classList.remove("rail");
+    $("#inspToggle").classList.toggle("on", !open);
+    if (open && !inspItem) renderEmptyInspector();
+    return;
+  }
+  if (inspectorCollapsed()) showInspectorPanel();
+  else collapseInspectorPanel();
+}
+
+// Пустое состояние панели: шапка с кнопкой ◨ и подсказка. Вызывается, когда
+// панель показывается без выбранного изображения.
+function renderEmptyInspector() {
+  const box = $("#insp");
+  box.innerHTML =
+    '<div class="ihead phead"><span class="ititle">Инспектор</span>' +
+    '<button class="ptoggle" id="inspToggle" type="button" title="Свернуть панель" aria-label="Свернуть или развернуть правую панель">◨</button></div>' +
+    '<div class="isec" style="color:var(--mut2);font-size:12px">Выберите изображение в галерее — здесь появятся его свойства и действия.</div>';
+  bindInspToggle();
+}
+
 function setInspector(it) {
   inspItem = it || null;
   inspMeta = null;
@@ -2634,7 +2678,7 @@ function setInspector(it) {
 
 function renderInspector() {
   const box = $("#insp");
-  if (!inspItem) { box.classList.add("hidden"); return; }
+  if (!inspItem) { renderEmptyInspector(); return; }
   box.classList.remove("hidden");
   const it = inspItem;
   const statusLabels = { corrupt: "повреждён", missing: "не найден", offline: "оффлайн" };
@@ -2673,8 +2717,8 @@ function renderInspector() {
     rows.push(["Дата файла", fmtDate(inspMeta.createdAtFs)]);
   }
   box.innerHTML =
-    '<div class="ihead"><span class="ititle">Изображение</span>' +
-    '<button class="btn ghost" id="inspClose" type="button" title="Закрыть панель">✕</button></div>' +
+    '<div class="ihead phead"><span class="ititle">Инспектор</span>' +
+    '<button class="ptoggle" id="inspToggle" type="button" title="Свернуть панель" aria-label="Свернуть или развернуть правую панель">◨</button></div>' +
     '<div class="iprev"><img id="inspImg" src="' + thumb + '" alt="" title="Открыть в просмотрщике"></div>' +
     '<div class="isec"><div class="it2">Сведения</div>' +
     rows.map(r => '<div class="row"><span class="l">' + esc(r[0]) + '</span>' +
@@ -2698,7 +2742,7 @@ function renderInspector() {
     if (i >= 0) openViewer(G.items[i], i, G.items);
     else openViewer(it, 0, [it]);
   };
-  $("#inspClose").onclick = () => { inspItem = null; inspMeta = null; renderInspector(); };
+  bindInspToggle();
   $("#inspImg").onclick = openInViewer;
   $("#iOpen").onclick = openInViewer;
   $("#iSmp").onclick = () => assignSample(it, "Образец: ");
@@ -2752,15 +2796,12 @@ function renderInspector() {
   };
 }
 
-$("#inspToggle").onclick = () => {
-  const box = $("#insp");
-  const hidden = box.classList.toggle("hidden");
-  $("#inspToggle").classList.toggle("on", !hidden);
-  if (!hidden && !inspItem) {
-    box.innerHTML = '<div class="ihead"><span class="ititle">Изображение</span></div>' +
-      '<div class="isec" style="color:var(--mut2);font-size:12px">Выберите изображение в галерее — здесь появятся его свойства и действия.</div>';
-  }
-};
+// Кнопка ◨ перерисовывается вместе с содержимым панели (renderInspector /
+// renderEmptyInspector), поэтому обработчик вешается на каждый рендер.
+function bindInspToggle() {
+  const btn = $("#inspToggle");
+  if (btn) btn.onclick = toggleInspectorPanel;
+}
 
 // ===== Мастер подключения папок =====
 
@@ -3028,13 +3069,18 @@ document.addEventListener("keydown", e => {
 
 // ===== Навигатор и общие клавиши =====
 
+// Кнопка ◧ в шапке навигатора. На широком экране (>899px) — рельс 44px
+// (.rail, .on = свёрнута). На узком (640–899px) — по умолчанию рельс; клик
+// открывает fixed-оверлей (.open), повторный клик возвращает в рельс.
 $("#navToggle").onclick = () => {
   const nav = $("#nav");
-  if (window.innerWidth > 860) {
-    const collapsed = nav.classList.toggle("collapsed");
+  if (window.innerWidth > 899) {
+    const collapsed = nav.classList.toggle("rail");
     $("#navToggle").classList.toggle("on", collapsed);
   } else {
-    nav.classList.toggle("open");
+    const open = nav.classList.toggle("open");
+    nav.classList.remove("rail");
+    $("#navToggle").classList.toggle("on", !open);
   }
 };
 
@@ -3079,6 +3125,7 @@ async function initAfterAuth() {
     renderLibs();
     renderNavTree();
     updateSearchUi();
+    renderEmptyInspector();
     const s = await (await fetch("/api/auth/status")).json();
     $("#logout").hidden = !s.auth_required;
     AUTHED = s.authenticated;
