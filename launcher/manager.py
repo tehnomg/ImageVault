@@ -18,6 +18,7 @@ from typing import Any
 
 from config import load_config
 from core.process_lock import lock_owner_pid
+from launcher.delete import delete_refusal, safe_rmtree
 from launcher.home import default_library_home, ensure_home, validate_library_location
 from launcher.registry import LibraryRegistry
 
@@ -39,6 +40,22 @@ MANAGER_JOIN_POLL_SECONDS = 0.5
 
 class ManagerError(RuntimeError):
     pass
+
+
+class LibrarySafetyError(ManagerError):
+    """The requested deletion is refused by the server-side safety rules.
+
+    Mapped to HTTP 422 with kind="safety": the operation is well-formed
+    but the location/content is not deletable.
+    """
+
+
+class LibraryFileError(ManagerError):
+    """A file-system failure during physical deletion (PR #60).
+
+    Mapped to HTTP 500 with kind="file"; a partial state is possible and
+    must be reported, never hidden.
+    """
 
 
 class ManagerLock:
@@ -475,6 +492,114 @@ class WorkerManager:
             log.info("Detached library from the registry: %s (id=%s)", item.get("name"), library_id)
             return {"detached": True, "library": item}
 
+    def unregister(self, library_id: str) -> dict:
+        """Remove the registry entry, keeping every file on disk (PR #60).
+
+        An active library's worker owned by this manager is stopped first;
+        a failed stop aborts the operation with the registry untouched.
+        Foreign processes are never terminated. Reconnecting the library
+        afterwards stays possible through the existing import flow.
+        """
+        with self._operation_lock:
+            if self.registry.get(library_id) is None:
+                raise ManagerError(f"Unknown library id: {library_id}")
+            if (
+                self.process is not None
+                and self.process.poll() is None
+                and self.library
+                and self.library["id"] == library_id
+            ):
+                # Stops the worker; raises ManagerError (registry untouched)
+                # when the worker survives terminate/kill.
+                self._stop_unlocked()
+            try:
+                item = self.registry.forget(library_id)
+            except KeyError:
+                raise ManagerError(f"Unknown library id: {library_id}") from None
+            log.info(
+                "Unregistered library from the registry: %s (id=%s), files kept",
+                item.get("name"), library_id,
+            )
+            return {"unregistered": True, "files_kept": True, "library": item}
+
+    def delete(self, library_id: str, confirm_name: str) -> dict:
+        """Physical delete with a fixed order (PR #60, section 3):
+
+        validate -> stop owned worker -> foreign DB lock check ->
+        guarded rmtree -> registry.forget().
+
+        The deletion path comes exclusively from the trusted registry
+        record; the client never supplies it. The registry entry is
+        removed only after the physical deletion succeeded; a failure
+        of the final forget() is reported as a partial result with an
+        explicit warning, never as a clean success.
+        """
+        with self._operation_lock:
+            library = self.registry.get(library_id)
+            if library is None:
+                raise ManagerError(f"Unknown library id: {library_id}")
+            if not isinstance(confirm_name, str) or confirm_name.strip() != library["name"]:
+                raise ManagerError(
+                    f"confirm_name must be exactly the library name: {library['name']!r}"
+                )
+            data_dir = Path(library["data_dir"])  # trusted registry path only
+            other_dirs = [
+                Path(item["data_dir"])
+                for item in self.registry.list_libraries()
+                if item["id"] != library_id
+            ]
+            # 3.2/3.3: safety and eligibility are verified BEFORE anything
+            # is stopped or removed; a refusal leaves everything untouched.
+            refusal = delete_refusal(data_dir, other_dirs)
+            if refusal is not None:
+                raise LibrarySafetyError(refusal)
+            # Stop the worker this manager owns; a failed stop aborts everything.
+            if (
+                self.process is not None
+                and self.process.poll() is None
+                and self.library
+                and self.library["id"] == library_id
+            ):
+                self._stop_unlocked()
+            # 3.4: a foreign LIVE DB lock owner means the database is open
+            # elsewhere; refuse and surface the pid, never kill it.
+            owner = lock_owner_pid(data_dir / "imagevault.db.lock")
+            if owner is not None and owner != os.getpid() and pid_alive(owner):
+                raise ManagerError(
+                    f"Каталог библиотеки занят другим процессом ImageVault (pid {owner}). "
+                    "Остановите его и повторите удаление."
+                )
+            # 3.3: guarded traversal — links/junctions are removed as leaves.
+            try:
+                safe_rmtree(data_dir)
+            except OSError as exc:
+                raise LibraryFileError(
+                    f"Не удалось удалить каталог: {exc}. "
+                    "Запись в реестре сохранена; удаление могло быть частичным."
+                ) from exc
+            # 3.6: forget() ONLY after the physical deletion succeeded.
+            try:
+                item = self.registry.forget(library_id)
+            except (KeyError, OSError, RuntimeError) as exc:
+                log.error(
+                    "Deleted library files at %s but the registry entry remains (id=%s): %s",
+                    data_dir, library_id, exc,
+                )
+                return {
+                    "deleted": True,
+                    "unregistered": False,
+                    "library": library,
+                    "warning": (
+                        "Каталог уже удалён с диска, но запись осталась в реестре: "
+                        f"{exc}. Очистите устаревшую запись действием «Убрать из реестра»."
+                    ),
+                }
+            log.info(
+                "Physically deleted library %s at %s (id=%s)",
+                library.get("name"), data_dir, library_id,
+            )
+            return {"deleted": True, "unregistered": True, "library": item}
+
     def status(self) -> dict:
         with self._operation_lock:
             return self._status_unlocked()
@@ -631,7 +756,8 @@ class _ManagerHandler(BaseHTTPRequestHandler):
             self._send(403, {"error": "loopback_only"})
             return
         if self.path not in ("/start", "/switch", "/stop", "/libraries",
-                             "/libraries/import", "/libraries/detach"):
+                             "/libraries/import", "/libraries/detach",
+                             "/libraries/unregister", "/libraries/delete"):
             self._send(404, {"error": "not_found"})
             return
         try:
@@ -648,6 +774,21 @@ class _ManagerHandler(BaseHTTPRequestHandler):
                 if not isinstance(library_id, str) or not library_id.strip():
                     raise ManagerError("library_id is required")
                 result = self.manager.detach(library_id.strip())
+            elif self.path == "/libraries/unregister":
+                library_id = payload.get("library_id")
+                if not isinstance(library_id, str) or not library_id.strip():
+                    raise ManagerError("library_id is required")
+                result = self.manager.unregister(library_id.strip())
+            elif self.path == "/libraries/delete":
+                library_id = payload.get("library_id")
+                if not isinstance(library_id, str) or not library_id.strip():
+                    raise ManagerError("library_id is required")
+                confirm_name = payload.get("confirm_name")
+                if not isinstance(confirm_name, str) or not confirm_name.strip():
+                    raise ManagerError(
+                        "confirm_name is required: type the exact library name"
+                    )
+                result = self.manager.delete(library_id.strip(), confirm_name)
             elif self.path in ("/libraries", "/libraries/import"):
                 name, data_dir = payload.get("name"), payload.get("data_dir")
                 if not isinstance(name, str) or not name.strip():
@@ -692,6 +833,12 @@ class _ManagerHandler(BaseHTTPRequestHandler):
                     else self.manager.switch(library_id)
                 )
             self._send(200, result)
+        # PR #60: safety refusals and file-operation failures are reported
+        # with distinct statuses/kinds; subclasses must be caught first.
+        except LibrarySafetyError as exc:
+            self._send(422, {"error": str(exc), "kind": "safety"})
+        except LibraryFileError as exc:
+            self._send(500, {"error": str(exc), "kind": "file"})
         except (ManagerError, ValueError, OSError) as exc:
             self._send(409, {"error": str(exc)})
 

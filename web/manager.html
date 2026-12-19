@@ -40,6 +40,11 @@ hr{border:0;border-top:1px solid #34343e;margin:22px 0}
   <button class="danger" id="detachBtn" type="button">Отключить от ImageVault</button>
 </div>
 <p class="muted">«Отключить» помечает библиотеку как отключённую: запись остаётся в списке, фотографии, база и индексы не удаляются. Отключённую библиотеку можно открыть снова — она вернётся в активный список без потери данных.</p>
+<div class="row">
+  <button class="danger" id="unregisterBtn" type="button">Убрать из реестра</button>
+  <button class="danger" id="deleteBtn" type="button">Удалить с диска</button>
+</div>
+<p class="muted">«Убрать из реестра» удаляет только запись — все файлы остаются на диске, библиотеку можно подключить снова. «Удалить с диска» стирает всё содержимое каталога библиотеки: базу данных, миниатюры, журналы и резервные копии; оригиналы изображений вне каталога не затрагиваются. Для удаления нужно ввести точное имя библиотеки.</p>
 <button id="stopBtn" type="button" hidden>Остановить worker активной библиотеки</button>
 <div id="message" role="status" aria-live="polite"></div>
 <hr>
@@ -102,6 +107,8 @@ function render(){
   $("#openBtn").disabled=!SELECTED||STATE.running&&SELECTED===active;
   $("#galleryBtn").style.display=STATE.running?"block":"none";
   $("#detachBtn").disabled=!SELECTED;
+  $("#unregisterBtn").disabled=!SELECTED;
+  $("#deleteBtn").disabled=!SELECTED;
   $("#stopBtn").hidden=!(STATE.running&&SELECTED===active);
 }
 async function load(){
@@ -154,6 +161,52 @@ function pickInto(inputId){
     }catch(error){message("Не удалось открыть диалог: "+error.message)}
   };
 }
+// №60: общее исполнение действия с блокировкой кнопок на время операции.
+// После завершения список и состояние выбранной библиотеки перерисовываются;
+// точное сообщение сервера показывается без маскировки, в том числе частичный результат.
+async function runAction(fn){
+  ["#openBtn","#detachBtn","#unregisterBtn","#deleteBtn","#stopBtn"].forEach(s=>{const b=$(s);if(b)b.disabled=true});
+  try{await fn()}
+  catch(error){message(error.message)}
+  finally{await load()}
+}
+$("#unregisterBtn").onclick=async()=>{
+  if(!SELECTED)return;
+  const lib=STATE.libraries.find(l=>l.id===SELECTED);
+  if(!lib)return;
+  const active=STATE.running&&STATE.library&&STATE.library.id===SELECTED;
+  const extra=active?"\nБиблиотека активна: её worker будет остановлен.":"";
+  if(!confirm("Убрать библиотеку «"+lib.name+"» из реестра?"+extra+"\n\nВсе файлы останутся на диске без изменений: каталог, база данных, миниатюры и журналы сохраняются.\nБиблиотеку можно подключить снова через форму «Подключить существующую библиотеку»."))return;
+  await runAction(async()=>{
+    await call("/libraries/unregister",{library_id:SELECTED});
+    SELECTED="";
+    message("Библиотека «"+lib.name+"» убрана из реестра. Файлы сохранены на диске.");
+  });
+};
+$("#deleteBtn").onclick=async()=>{
+  if(!SELECTED)return;
+  const lib=STATE.libraries.find(l=>l.id===SELECTED);
+  if(!lib)return;
+  const text=[
+    "Удалить библиотеку «"+lib.name+"» С ДИСКА?",
+    "",
+    "Путь: "+(lib.data_dir||"(путь неизвестен)"),
+    "",
+    "Будут удалены: база данных, миниатюры, журналы, резервные копии и всё содержимое каталога.",
+    "Оригиналы изображений вне этого каталога НЕ удаляются.",
+    "",
+    "Введите точное имя библиотеки для подтверждения:"
+  ].join("\n");
+  const typed=prompt(text);
+  if(typed===null)return;
+  if(typed.trim()!==lib.name){message("Имя не совпало с точным — удаление отменено.");return}
+  await runAction(async()=>{
+    const result=await call("/libraries/delete",{library_id:SELECTED,confirm_name:lib.name});
+    SELECTED="";
+    if(result&&result.warning){message("Частичный результат. "+result.warning)}
+    else message("Библиотека «"+lib.name+"» удалена с диска и убрана из реестра.");
+  });
+};
 $("#pickCreate").onclick=pickInto("#library-dir");
 $("#pickImport").onclick=pickInto("#existing-library-dir");
 // №59: автоподстановка домашнего каталога при вводе названия новой библиотеки.
