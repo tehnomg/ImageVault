@@ -192,8 +192,11 @@ class LibrarySizeService:
     - ``self._lock`` guards short critical sections only; no filesystem
       work happens under it (``GET /libraries/size`` is memory-only).
     - DB-stat requests are ordered per library by a monotonic request
-      generation: a stale request (lower seq) never overwrites a newer
-      result, and requests of DIFFERENT libraries never compete.
+      generation: before writing, a request verifies that its seq still
+      equals the CURRENT generation for its library, so a stale request
+      never changes the cache or the last attempt — even while a newer
+      request is still in flight — and requests of DIFFERENT libraries
+      never compete.
     - The library lock (``self._locked``) is populated in stage 2 (PR B)
       by open_folder/unregister; the measurement path honours it with a
       409 ``size_locked``, and the lock check plus generation assignment
@@ -236,8 +239,11 @@ class LibrarySizeService:
         same lock ``lock()``/``unlock()`` use), so a measurement can
         never register for a library that was locked in between the two
         steps. The cache write is guarded by the per-library generation:
-        a request that started earlier but finishes later never
-        overwrites a newer result.
+        before touching ``cached`` or ``last_attempt`` the request
+        verifies that its ``seq`` still equals the CURRENT generation
+        for this ``library_id`` — a stale request changes neither the
+        cache nor the last attempt, regardless of completion order
+        (the comparison stays within the concrete library).
         """
         with self._lock:
             if library_id in self._locked:
@@ -246,8 +252,11 @@ class LibrarySizeService:
             self._db_seq[library_id] = seq
         result, attempt = _stat_db_files(library_id, Path(data_dir))
         with self._lock:
-            if seq < self._db_last_written.get(library_id, 0):
-                # A newer request already wrote; do not overwrite.
+            if seq != self._db_seq.get(library_id, 0):
+                # A newer request has been registered for this library;
+                # this stale request must not change the cache or the
+                # last attempt, even while the newer request is still
+                # in flight.
                 return self._block(self._cache.get(library_id, {}).get("db"))
             self._db_last_written[library_id] = seq
             entry = self._cache.setdefault(library_id, {}).setdefault("db", _new_entry())

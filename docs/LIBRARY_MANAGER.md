@@ -121,9 +121,11 @@ library can be selected.
   directory also fail the attempt without zeroing. A failed attempt keeps
   the previous successful result and marks it `stale`; `computed_at` always
   refers to the last successful measurement. Concurrent measurements of the
-  same library are ordered by a per-library request generation, so the
-  newest request always wins and a stale one never overwrites a newer
-  result; measurements of different libraries never compete. While the
+  same library are ordered by a per-library request generation: before
+  writing, a request checks that its generation is still the current one
+  for its library, so a stale request never changes the cache or the last
+  attempt — even while a newer request is still in flight; measurements of
+  different libraries never compete. While the
   library is locked by `open_folder`/`unregister` (stage 2), measurement
   returns 409 with `kind: "size_locked"`; the lock check and the
   generation assignment happen in one critical section under the service

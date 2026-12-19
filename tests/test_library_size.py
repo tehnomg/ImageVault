@@ -302,6 +302,83 @@ def test_different_libraries_do_not_compete(tmp_path, monkeypatch):
     assert snap2["state"] == "ok" and snap2["cached"]["bytes_total"] == 222
 
 
+def test_stale_request_writes_nothing_while_newer_in_flight(tmp_path, monkeypatch):
+    """Owner procedure (review of 4f7fbf4): A starts; B starts after A;
+    B is blocked until the measurement completes; A completes — and must
+    have written NEITHER the cache NOR the last_attempt (a newer request
+    is already registered, even though B has not finished yet); then B
+    completes and writes its result."""
+    service = LibrarySizeService()
+    data_dir = tmp_path / "lib"
+    data_dir.mkdir()
+    (data_dir / "imagevault.db").write_bytes(b"\0" * 100)
+
+    real_stat = sizes_module._stat_db_files
+    a_in_stat = threading.Event()
+    b_in_stat = threading.Event()
+    a_returned = threading.Event()
+    calls: list[str] = []
+
+    def gated(library_id, dd):
+        calls.append(library_id)
+        if len(calls) == 1:
+            # A: signal that it is inside the measurement (its generation
+            # is already registered), then wait for B to register a newer
+            # one before finishing.
+            a_in_stat.set()
+            assert b_in_stat.wait(timeout=10)
+            result, attempt = real_stat(library_id, dd)
+            result = dict(result)
+            result["bytes_total"] = 111  # A's marker
+            return result, attempt
+        # B: newer generation registered; enter the measurement and wait
+        # for A's measure_db to return completely before finishing.
+        b_in_stat.set()
+        assert a_returned.wait(timeout=10)
+        result, attempt = real_stat(library_id, dd)
+        result = dict(result)
+        result["bytes_total"] = 222  # B's marker
+        return result, attempt
+
+    monkeypatch.setattr(sizes_module, "_stat_db_files", gated)
+
+    outcome: dict = {}
+
+    def run_a():
+        outcome["a"] = service.measure_db("lib1", data_dir)
+        # Capture the state right when A's measure_db returns: A must
+        # have written neither the cache nor the last_attempt.
+        outcome["snapshot_after_a"] = service.snapshot("lib1")["db"]
+        a_returned.set()
+
+    def run_b():
+        outcome["b"] = service.measure_db("lib1", data_dir)
+
+    thread_a = threading.Thread(target=run_a)
+    thread_a.start()
+    assert a_in_stat.wait(timeout=10)  # A registered seq=1
+    thread_b = threading.Thread(target=run_b)
+    thread_b.start()  # B registers seq=2 AFTER A
+    thread_a.join(timeout=15)
+    thread_b.join(timeout=15)
+    assert not thread_a.is_alive() and not thread_b.is_alive()
+
+    # Step 5: A wrote nothing — the metric was still untouched when A
+    # returned (the old seq < last_written guard would have written here).
+    assert outcome["snapshot_after_a"] == {
+        "state": "not_computed",
+        "cached": None,
+        "running": None,
+        "last_attempt": None,
+    }
+    # Step 6: B completed and wrote its result.
+    final = service.snapshot("lib1")["db"]
+    assert final["state"] == "ok"
+    assert final["cached"]["bytes_total"] == 222  # B's marker, not A's 111
+    assert final["last_attempt"]["status"] == "complete"
+    assert calls == ["lib1", "lib1"]
+
+
 # ------------------------------------------------------- library lock (PR A)
 
 
