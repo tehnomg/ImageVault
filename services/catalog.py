@@ -1,5 +1,5 @@
 from __future__ import annotations
-import logging, math, uuid
+import json, logging, math, uuid
 from pathlib import Path
 
 from PIL import Image
@@ -994,9 +994,27 @@ class CatalogService:
                 raise ServiceError("offline", f"image volume is offline: {iid}")
             if row["scan_status"] != "ok":
                 raise ServiceError("bad_request", f"image is not readable in catalog: {iid}")
-        return repo.create_job(
-            self.db.conn(), "embedding_images", {"image_ids": ids}, priority=5,
-        )
+        # Dedup guard: while an image is already pending/running inside an
+        # embedding_images job, a repeated request must not create a second
+        # identical job. If every requested image is already queued, the
+        # existing job id is returned instead (idempotent re-enqueue).
+        # BEGIN IMMEDIATE serializes the check with concurrent inserts.
+        with self.db.tx() as conn:
+            queued: dict[str, str] = {}
+            rows = conn.execute(
+                "SELECT id, payload_json FROM jobs WHERE kind='embedding_images' "
+                "AND status IN ('pending','running') ORDER BY created_at"
+            ).fetchall()
+            for row in rows:
+                try:
+                    for qid in json.loads(row["payload_json"]).get("image_ids", []):
+                        queued.setdefault(str(qid), row["id"])
+                except (TypeError, ValueError):
+                    continue
+            fresh = [i for i in ids if i not in queued]
+            if not fresh:
+                return queued[ids[0]]
+            return repo.create_job(conn, "embedding_images", {"image_ids": fresh}, priority=5)
 
     def request_embedding_root(self, root_id: str) -> str:
         conn = self.db.conn()
@@ -1306,7 +1324,7 @@ class CatalogService:
                 with self.db.tx() as tx:
                     repo.mark_analyses_stale(tx, image_id)
             raise ServiceError(
-                "conflict",
+                "embedding_not_ready",
                 "This image has no current embedding. Run its embedding job, then retry."
             )
         dtype = "<f4" if cached["vector_dtype"] == "float32" else "<f2"
