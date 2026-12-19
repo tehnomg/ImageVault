@@ -90,8 +90,10 @@ function makeEl(name) {
       // Минимальный парсер: при установке innerHTML добавляет стабы-детей
       // (класс/dataset из атрибутов), чтобы querySelectorAll после рендера
       // возвращал реальные для теста элементы (мастер носителей и т.п.).
-      // Children не очищаются: S16 опирается на «старые + новые».
+      // Как в браузере: присваивание innerHTML ЗАМЕНЯЕТ детей — старые
+      // очищаются перед парсингом новых.
       if (p === "innerHTML" && typeof v === "string" && v) {
+        o.children.length = 0;
         const re = /<([a-zA-Z]\w*)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*\/?>/g;
         let m;
         while ((m = re.exec(v))) {
@@ -165,23 +167,34 @@ const windowStub = {
   addEventListener: (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); },
 };
 
-// matchMedia-заглушка: matches вычисляется из текущего innerWidth, change-
-// слушатели копятся, resizeTo(w) меняет ширину и рассылает change (как
-// настоящий браузер при пересечении breakpoint).
-const mqListeners = [];
+// matchMedia-заглушка: matches вычисляется из текущего innerWidth. Как в
+// настоящем браузере, change-слушатели хранятся на самом MQL, а resizeTo(w)
+// рассылает change ТОЛЬКО тем MQL, у которых его собственный matches
+// переключился (пересечение breakpoint), — не всем сразу.
+const mqList = [];
 windowStub.matchMedia = q => {
   const m = /max-width:\s*(\d+)px/.exec(q);
   const limit = m ? Number(m[1]) : Infinity;
-  return {
+  const mql = {
     media: q,
+    __last: windowStub.innerWidth <= limit,
+    __listeners: [],
     get matches() { return windowStub.innerWidth <= limit; },
-    addEventListener: (ev, fn) => { if (ev === "change") mqListeners.push(fn); },
+    addEventListener: (ev, fn) => { if (ev === "change") mql.__listeners.push(fn); },
     removeEventListener: () => {},
   };
+  mqList.push(mql);
+  return mql;
 };
 function resizeTo(w) {
   windowStub.innerWidth = w;
-  for (const fn of mqListeners) fn({ matches: true });
+  for (const mql of mqList) {
+    const cur = mql.matches;
+    if (cur !== mql.__last) {
+      mql.__last = cur;
+      for (const fn of mql.__listeners) fn({ matches: cur });
+    }
+  }
 }
 
 // ===== Маршрутизатор fetch =====
@@ -1657,15 +1670,13 @@ async function main() {
   st.semanticGates = null;
   searchModeButtons[1].click(); // режим «По смыслу»
   $("#qInput").value = "похожие";
-  // Счёт детей grid фиксируем ДО рендера: стаб innerHTML не очищает children,
-  // поэтому новые карточки — это slice от прежнего размера.
-  const gridBefore16 = $("#grid").children.length;
   await run("runSearch()");
   await settle(4);
   assert.strictEqual(run("SEARCH.snapshot.items.length"), 2,
     "выдача поиска содержит два результата");
-  const cells16 = $("#grid").children.slice(gridBefore16)
-    .filter(c => String(c.className).indexOf("card") === 0);
+  // Стаб innerHTML теперь очищает детей как в браузере: после рендера в #grid
+  // остаются ровно новые карточки.
+  const cells16 = $("#grid").children.filter(c => String(c.className).indexOf("card") === 0);
   assert.strictEqual(cells16.length, 2, "карточки выдачи отрисованы");
   gridCards = cells16;
   // Счётчик открытий просмотрщика: обёртка вокруг openViewer.
