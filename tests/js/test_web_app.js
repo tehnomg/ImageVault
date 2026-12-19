@@ -1234,28 +1234,30 @@ async function main() {
   assert.strictEqual(run("SEARCH.sample && SEARCH.sample.image_id"), "a1");
   quietSaving();
 
-  // S10. Повторное открытие после скрытия панели: образец открыт в
-  // инспекторе, панель скрыта кнопкой переключения — клик по чипу обязан
-  // снова показать панель (не ранний выход по совпадению ключа).
+  // S10. Повторное открытие после сворачивания панели: образец открыт в
+  // инспекторе, панель свёрнута в рельс кнопкой переключения — клик по чипу
+  // обязан снова показать панель (не ранний выход по совпадению ключа).
+  // Новая семантика: .on у кнопки = панель СВЁРНУТА (.rail), не hidden.
   run(`SEARCH.sample = { image_id: "a1", name: "a1.jpg" };
        SEARCH.withSample = false; SEARCH.mode = "text"; updateSearchUi();
-       $("#insp").classList.remove("hidden");
-       $("#inspToggle").classList.add("on");`);
+       $("#insp").classList.remove("rail");
+       $("#inspToggle").classList.remove("on");`);
   $("#smpChip").click();
-  assert.strictEqual($("#insp").classList.contains("hidden"), false,
-    "образец открыт в панели");
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "образец открыт в панели (не рельс)");
   assert.strictEqual(run("inspItem && inspItem.samplePreviewKey"), "local:a1",
     "инспектор помечен ключом образца");
   const inspS10 = run("inspItem");
   $("#inspToggle").click();
-  assert.strictEqual($("#insp").classList.contains("hidden"), true,
-    "кнопка переключения скрывает панель");
-  assert.strictEqual($("#inspToggle").classList.contains("on"), false);
-  $("#smpChip").click();
-  assert.strictEqual($("#insp").classList.contains("hidden"), false,
-    "клик по чипу снова показывает скрытую панель");
+  assert.strictEqual($("#insp").classList.contains("rail"), true,
+    "кнопка переключения сворачивает панель в рельс");
   assert.strictEqual($("#inspToggle").classList.contains("on"), true,
-    "кнопка панели синхронизирована с видимостью");
+    ".on = панель свёрнута");
+  $("#smpChip").click();
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "клик по чипу снова показывает свёрнутую панель");
+  assert.strictEqual($("#inspToggle").classList.contains("on"), false,
+    "кнопка панели синхронизирована: .on снят при разворачивании");
   assert.strictEqual(run("inspItem"), inspS10,
     "повторный клик не пересоздаёт открытый образец");
   assert.strictEqual(run("SEARCH.withSample"), false,
@@ -1762,6 +1764,82 @@ async function main() {
   const va = cached.find(v => v.id === "vol-a");
   assert.strictEqual(va.anchor, "H:\\", "якорь носителя не изменён отображением");
   assert.strictEqual(va.id, "vol-a", "id носителя не изменён");
+  quietSaving();
+
+  // ---------------------------------------------------------------
+  // P. Унификация панелей: одна кнопка на панель в шапке (.phead),
+  // свёрнутое состояние = рельс 44px (.rail), .on = панель СВЁРНУТА.
+  // На узкой ширине (640–899) клик ◧ открывает оверлей (.open).
+  // ---------------------------------------------------------------
+  // Сброс в исходное: обе панели развёрнуты, кнопки не .on.
+  run(`$("#nav").classList.remove("rail", "open");
+       $("#insp").classList.remove("rail", "open");
+       $("#navToggle").classList.remove("on");
+       $("#inspToggle").classList.remove("on");`);
+  // (а) Широкая ширина: клик ◧ сворачивает навигатор в рельс, повторный —
+  // разворачивает. Семантика .on = свёрнута.
+  assert.strictEqual(windowStub.innerWidth, 1200, "тестовая ширина широкая");
+  $("#navToggle").click();
+  assert.strictEqual($("#nav").classList.contains("rail"), true,
+    "клик ◧ сворачивает навигатор в рельс");
+  assert.strictEqual($("#navToggle").classList.contains("on"), true,
+    ".on = навигатор свёрнут");
+  $("#navToggle").click();
+  assert.strictEqual($("#nav").classList.contains("rail"), false,
+    "повторный клик ◧ разворачивает навигатор");
+  assert.strictEqual($("#navToggle").classList.contains("on"), false,
+    ".on снят при разворачивании");
+  // (б) Клик ◨ сворачивает инспектор в рельс и обратно.
+  $("#inspToggle").click();
+  assert.strictEqual($("#insp").classList.contains("rail"), true,
+    "клик ◨ сворачивает инспектор в рельс");
+  assert.strictEqual($("#inspToggle").classList.contains("on"), true,
+    ".on = инспектор свёрнут");
+  $("#inspToggle").click();
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "повторный клик ◨ разворачивает инспектор");
+  assert.strictEqual($("#inspToggle").classList.contains("on"), false);
+  // (в) Узкая ширина (640–899): навигатор по умолчанию ВИДИМЫЙ рельс; клик ◧
+  // снимает rail и открывает оверлей (.open); повторный клик снимает .open и
+  // возвращает в рельс. Кнопка #navToggle достижима (не offscreen).
+  windowStub.innerWidth = 800;
+  run("initPanelState()");
+  assert.strictEqual($("#nav").classList.contains("rail"), true,
+    "при 640–899 навигатор по умолчанию в рельсе (кнопка видна)");
+  $("#navToggle").click();
+  assert.strictEqual($("#nav").classList.contains("open"), true,
+    "клик ◧ из рельса открывает оверлей навигатора");
+  assert.strictEqual($("#nav").classList.contains("rail"), false,
+    "оверлей не рельс");
+  $("#navToggle").click();
+  assert.strictEqual($("#nav").classList.contains("open"), false,
+    "повторный клик прячет оверлей");
+  assert.strictEqual($("#nav").classList.contains("rail"), true,
+    "возврат в рельс после закрытия оверлея");
+  // (г) Узкая ширина <640: инспектор по умолчанию ВИДИМЫЙ рельс; клик ◨
+  // открывает right-оверлей (.open); повторный — возвращает в рельс.
+  windowStub.innerWidth = 466;
+  run("initPanelState()");
+  assert.strictEqual($("#insp").classList.contains("rail"), true,
+    "при <640 инспектор по умолчанию в рельсе (кнопка видна)");
+  $("#inspToggle").click();
+  assert.strictEqual($("#insp").classList.contains("open"), true,
+    "клик ◨ из рельса открывает оверлей инспектора");
+  assert.strictEqual($("#insp").classList.contains("rail"), false,
+    "оверлей инспектора не рельс");
+  $("#inspToggle").click();
+  assert.strictEqual($("#insp").classList.contains("open"), false,
+    "повторный клик прячет оверлей инспектора");
+  assert.strictEqual($("#insp").classList.contains("rail"), true,
+    "возврат инспектора в рельс после закрытия оверлея");
+  windowStub.innerWidth = 1200;
+  // (д) Заголовок инспектора — «Инспектор» и кнопка ◨ в шапке.
+  run("renderEmptyInspector()");
+  const inspHtml = $("#insp").innerHTML;
+  assert.ok(inspHtml.includes("Инспектор"), "заголовок инспектора — «Инспектор»");
+  assert.ok(inspHtml.includes("inspToggle") && inspHtml.includes("◨"),
+    "в пустом инспекторе есть кнопка ◨");
+  assert.ok(inspHtml.includes("phead"), "шапка инспектора использует общую геометрию .phead");
   quietSaving();
 
   console.log("ALL WEB APP CHECKS PASSED");
