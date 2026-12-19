@@ -1,13 +1,14 @@
-"""PR #60: unregister и безопасное физическое удаление библиотек.
+"""PR #60: unregister и раскрытие папки для ручного удаления библиотек.
 
-Сценарии из раздела 6 плана: сохранность файлов при unregister, останов
-собственного worker, отказ при ошибке остановки, удаление корректной и
-пустой библиотеки, отказ для каталога без БД, неизвестный id, подмена
-пути клиентом, foreign DB lock, корень диска, домашний каталог, сам
-ImageVault.lib, родительский каталог, symlink, junction/reparse,
-ошибка rmtree, ошибка forget() после rmtree, оригиналы вне data_dir,
-параллельные операции. Все каталоги — во временной области pytest;
-реальный профиль и реальные библиотеки не трогаются.
+Сценарии: сохранность файлов при unregister, останов собственного worker,
+отказ при ошибке остановки, открытие папки для исправной и пустой
+библиотеки, отказ для каталога без БД, неизвестный id, подмена пути
+клиентом, foreign DB lock (fail-closed), корень диска, домашний каталог,
+сам ImageVault.lib, родительский каталог, symlink, junction/reparse,
+ничего вне data_dir, параллельные операции. Физическое удаление
+выполняет пользователь в файловом менеджере (Корзина); ImageVault в этом
+потоке файлы не удаляет и запись в реестре не трогает. Все каталоги —
+во временной области pytest; реальный профиль не трогаётся.
 """
 
 import json
@@ -27,7 +28,6 @@ from launcher.delete import (
     ancestry_refusal,
     delete_refusal,
     eligibility_refusal,
-    safe_rmtree,
 )
 from core.process_lock import (
     classify_lock_owner,
@@ -36,7 +36,6 @@ from core.process_lock import (
 )
 from launcher.home import HOME_ENV_VAR
 from launcher.manager import (
-    LibraryFileError,
     LibrarySafetyError,
     ManagerError,
     WorkerManager,
@@ -137,6 +136,15 @@ def _foreign_lock(data_dir, pid):
     (data_dir / "imagevault.db.lock").write_bytes(b"\0pid=%d\n" % pid)
 
 
+def _record_opens(monkeypatch):
+    """Record file-manager opens instead of launching a real window."""
+    opens: list[Path] = []
+    monkeypatch.setattr(
+        "launcher.manager._open_in_file_manager", lambda path: opens.append(Path(path))
+    )
+    return opens
+
+
 # ---------------------------------------------------------------- pure safety
 
 def test_eligibility_rules(tmp_path):
@@ -173,31 +181,6 @@ def test_ancestor_of_registered_refusal(tmp_path):
     unrelated = tmp_path.parent / "unrelated-lib"
     assert "другие зарегистрированные" in ancestor_of_registered_refusal(outer, [inside])
     assert ancestor_of_registered_refusal(outer, [unrelated]) is None
-
-
-def test_safe_rmtree_removes_tree(tmp_path):
-    root = tmp_path / "tree"
-    (root / "sub").mkdir(parents=True)
-    (root / "a.txt").write_text("a", encoding="utf-8")
-    (root / "sub" / "b.txt").write_text("b", encoding="utf-8")
-    safe_rmtree(root)
-    assert not root.exists()
-
-
-def test_safe_rmtree_does_not_follow_links(tmp_path):
-    root = tmp_path / "tree"
-    outside = tmp_path / "outside"
-    outside.mkdir(parents=True)
-    (root).mkdir()
-    (root / "inside.txt").write_text("i", encoding="utf-8")
-    (outside / "keep.txt").write_text("k", encoding="utf-8")
-    kind = _make_link(root / "linked", outside)
-    if kind is None:
-        pytest.skip("links unavailable in this environment")
-    safe_rmtree(root)
-    assert not root.exists()
-    # Оригиналы вне data_dir целы: ссылка удалена как лист, не пройденная.
-    assert (outside / "keep.txt").read_text(encoding="utf-8") == "k"
 
 
 # ---------------------------------------------------------------- unregister
@@ -272,79 +255,119 @@ def test_unregister_unknown_id(tmp_path):
         manager.unregister("no-such-id")
 
 
-# ---------------------------------------------------------------- delete
+# ---------------------------------------------------------------- open-folder
 
-def test_delete_valid_library(tmp_path):
-    registry, item, data_dir = _register(tmp_path, "ToDelete", tmp_path / "todelete")
+def test_open_folder_opens_and_keeps_files(tmp_path, monkeypatch):
+    opens = _record_opens(monkeypatch)
+    registry, item, data_dir = _register(tmp_path, "ToReveal", tmp_path / "toreveal")
     manager = WorkerManager(registry)
-    result = manager.delete(item["id"], "ToDelete")
-    assert result["deleted"] is True and result["unregistered"] is True
-    assert not data_dir.exists()
-    assert registry.get(item["id"]) is None
+    result = manager.open_folder(item["id"], "ToReveal")
+    assert result["opened"] is True and result["files_kept"] is True
+    assert result["path"] == str(data_dir)
+    assert opens == [data_dir]
+    # Файлы и запись не тронуты: физическое удаление делает пользователь.
+    assert (data_dir / "imagevault.db").is_file()
+    assert registry.get(item["id"]) is not None
 
 
-def test_delete_empty_library(tmp_path):
+def test_open_folder_empty_library(tmp_path, monkeypatch):
+    opens = _record_opens(monkeypatch)
     registry, item, data_dir = _register(tmp_path, "Fresh", tmp_path / "fresh", with_db=False)
     manager = WorkerManager(registry)
-    result = manager.delete(item["id"], "Fresh")
-    assert result["deleted"] is True
-    assert not data_dir.exists()
+    result = manager.open_folder(item["id"], "Fresh")
+    assert result["opened"] is True
+    assert opens == [data_dir]
+    assert data_dir.is_dir()
 
 
-def test_delete_nonempty_without_db_refused(tmp_path):
+def test_open_folder_stops_owned_worker(tmp_path, monkeypatch):
+    opens = _record_opens(monkeypatch)
+    registry, item, data_dir = _register(tmp_path, "Running", tmp_path / "running")
+    manager = WorkerManager(registry)
+
+    events = []
+
+    class _FakeProcess:
+        pid = 4343
+
+        def poll(self):
+            return None
+
+    manager.process = _FakeProcess()
+    manager.library = item
+    manager.port = 8765
+
+    def fake_stop():
+        events.append("stopped")
+        manager.process = None
+        manager.library = None
+        return {"running": False}
+
+    manager._stop_unlocked = fake_stop
+    result = manager.open_folder(item["id"], "Running")
+    assert result["opened"] is True
+    assert events == ["stopped"]  # worker остановлен ДО открытия папки
+    assert opens == [data_dir]
+
+
+def test_open_folder_nonempty_without_db_refused(tmp_path, monkeypatch):
+    opens = _record_opens(monkeypatch)
     registry, item, data_dir = _register(tmp_path, "Loose", tmp_path / "loose", with_db=False)
     (data_dir / "keep.txt").write_text("x", encoding="utf-8")
     manager = WorkerManager(registry)
     with pytest.raises(LibrarySafetyError, match="не пуст"):
-        manager.delete(item["id"], "Loose")
+        manager.open_folder(item["id"], "Loose")
+    assert opens == []
     assert (data_dir / "keep.txt").read_text(encoding="utf-8") == "x"
     assert registry.get(item["id"]) is not None
 
 
-def test_delete_confirm_name_required_and_exact(tmp_path):
+def test_open_folder_confirm_name_required_and_exact(tmp_path, monkeypatch):
+    opens = _record_opens(monkeypatch)
     registry, item, data_dir = _register(tmp_path, "Exact", tmp_path / "exact")
     manager = WorkerManager(registry)
     with pytest.raises(ManagerError, match="confirm_name"):
-        manager.delete(item["id"], "wrong-name")
+        manager.open_folder(item["id"], "wrong-name")
     with pytest.raises(ManagerError, match="confirm_name"):
-        manager.delete(item["id"], None)
+        manager.open_folder(item["id"], None)
+    assert opens == []
     assert data_dir.is_dir()
     assert registry.get(item["id"]) is not None
 
 
-def test_delete_refuses_home_directory(tmp_path, monkeypatch):
+def test_open_folder_refuses_home_directory(tmp_path, monkeypatch):
     _set_home_env(monkeypatch, tmp_path)
     home = Path(os.environ["HOME"])
     registry, item, data_dir = _register(tmp_path, "HomeLib", home)
     manager = WorkerManager(registry)
     with pytest.raises(LibrarySafetyError, match="домашний каталог"):
-        manager.delete(item["id"], "HomeLib")
+        manager.open_folder(item["id"], "HomeLib")
     assert (data_dir / "imagevault.db").is_file()
 
 
-def test_delete_refuses_container_itself(tmp_path, monkeypatch):
+def test_open_folder_refuses_container_itself(tmp_path, monkeypatch):
     _set_home_env(monkeypatch, tmp_path)
     container = Path(os.environ[HOME_ENV_VAR])
     registry, item, data_dir = _register(tmp_path, "Container", container)
     manager = WorkerManager(registry)
     with pytest.raises(LibrarySafetyError, match="контейнер"):
-        manager.delete(item["id"], "Container")
+        manager.open_folder(item["id"], "Container")
     assert container.is_dir()
 
 
-def test_delete_refuses_parent_of_other_library(tmp_path, monkeypatch):
+def test_open_folder_refuses_parent_of_other_library(tmp_path, monkeypatch):
     _set_home_env(monkeypatch, tmp_path)
     outer_dir = tmp_path / "outer"
     registry, outer_item, _ = _register(tmp_path, "Outer", outer_dir)
     _register(tmp_path, "Inner", outer_dir / "inner")
     manager = WorkerManager(registry)
     with pytest.raises(LibrarySafetyError, match="другие зарегистрированные"):
-        manager.delete(outer_item["id"], "Outer")
+        manager.open_folder(outer_item["id"], "Outer")
     assert (outer_dir / "imagevault.db").is_file()
     assert (outer_dir / "inner" / "imagevault.db").is_file()
 
 
-def test_delete_symlinked_library_dir_refused(tmp_path, monkeypatch):
+def test_open_folder_symlinked_library_dir_refused(tmp_path, monkeypatch):
     _set_home_env(monkeypatch, tmp_path)
     real = tmp_path / "real"
     registry, item, _ = _register(tmp_path, "Linked", real)
@@ -355,12 +378,12 @@ def test_delete_symlinked_library_dir_refused(tmp_path, monkeypatch):
     _rewrite_data_dir(tmp_path, item["id"], link)
     manager = WorkerManager(registry)
     with pytest.raises(LibrarySafetyError, match="компонент пути"):
-        manager.delete(item["id"], "Linked")
+        manager.open_folder(item["id"], "Linked")
     assert (real / "imagevault.db").is_file()  # цель цела
     assert link.is_symlink() or link.exists()
 
 
-def test_delete_junction_library_dir_refused(tmp_path, monkeypatch):
+def test_open_folder_junction_library_dir_refused(tmp_path, monkeypatch):
     if os.name != "nt":
         pytest.skip("junctions are a Windows concept")
     _set_home_env(monkeypatch, tmp_path)
@@ -372,71 +395,68 @@ def test_delete_junction_library_dir_refused(tmp_path, monkeypatch):
     _rewrite_data_dir(tmp_path, item["id"], junction)
     manager = WorkerManager(registry)
     with pytest.raises(LibrarySafetyError, match="компонент пути"):
-        manager.delete(item["id"], "Junctioned")
+        manager.open_folder(item["id"], "Junctioned")
     assert (real / "imagevault.db").is_file()
 
 
-def test_delete_foreign_db_lock_refused_with_pid(tmp_path):
+def test_open_folder_foreign_db_lock_refused_with_pid(tmp_path, monkeypatch):
+    opens = _record_opens(monkeypatch)
     registry, item, data_dir = _register(tmp_path, "Locked", tmp_path / "locked")
     manager = WorkerManager(registry)
     foreign = _live_foreign_pid()
     try:
         _foreign_lock(data_dir, foreign.pid)
         with pytest.raises(ManagerError, match=f"pid {foreign.pid}"):
-            manager.delete(item["id"], "Locked")
+            manager.open_folder(item["id"], "Locked")
+        assert opens == []
         assert (data_dir / "imagevault.db").is_file()
         assert registry.get(item["id"]) is not None
     finally:
         foreign.terminate()
         foreign.wait(timeout=5)
-    # Устаревший lock (владелец уже мёртв) удалению не мешает.
+    # Устаревший lock (владелец уже мёртв) действию не мешает.
     _foreign_lock(data_dir, foreign.pid)
-    result = manager.delete(item["id"], "Locked")
-    assert result["deleted"] is True
+    result = manager.open_folder(item["id"], "Locked")
+    assert result["opened"] is True
+    assert opens == [data_dir]
 
 
-def test_delete_rmtree_failure_keeps_registry_entry(tmp_path, monkeypatch):
-    registry, item, data_dir = _register(tmp_path, "RmtreeFail", tmp_path / "rmfail")
+def test_open_folder_file_manager_failure_keeps_everything(tmp_path, monkeypatch):
+    registry, item, data_dir = _register(tmp_path, "NoExplorer", tmp_path / "noexplorer")
     manager = WorkerManager(registry)
 
-    def exploding_rmtree(root):
-        raise OSError("access denied on a child file")
+    def failing_open(path):
+        raise OSError("file manager unavailable")
 
-    monkeypatch.setattr("launcher.manager.safe_rmtree", exploding_rmtree)
-    with pytest.raises(LibraryFileError, match="Запись в реестре сохранена"):
-        manager.delete(item["id"], "RmtreeFail")
+    monkeypatch.setattr("launcher.manager._open_in_file_manager", failing_open)
+    with pytest.raises(ManagerError, match="файловом менеджере"):
+        manager.open_folder(item["id"], "NoExplorer")
+    assert (data_dir / "imagevault.db").is_file()
     assert registry.get(item["id"]) is not None
 
 
-def test_delete_forget_failure_reports_partial_result(tmp_path, monkeypatch):
-    registry, item, data_dir = _register(tmp_path, "Partial", tmp_path / "partial")
+def test_open_folder_does_not_delete_anything(tmp_path, monkeypatch):
+    # Повторное ревью PR #60: ImageVault сам файлы не удаляет. Даже если
+    # в дереве библиотеки есть junction во внешний мир, поток только
+    # открывает папку: всё вне data_dir остаётся нетронутым.
+    opens = _record_opens(monkeypatch)
+    root = tmp_path / "lib"
+    root.mkdir()
+    (root / "inside.txt").write_text("i", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("k", encoding="utf-8")
+    kind = _make_link(root / "linked", outside)
+    if kind is None:
+        pytest.skip("links unavailable in this environment")
+    registry, item, data_dir = _register(tmp_path, "Reveal", root)
     manager = WorkerManager(registry)
-
-    def failing_forget(library_id):
-        raise OSError("registry busy")
-
-    monkeypatch.setattr(manager.registry, "forget", failing_forget)
-    result = manager.delete(item["id"], "Partial")
-    assert result["deleted"] is True
-    assert result["unregistered"] is False
-    assert "Каталог уже удалён" in result["warning"]
-    assert not data_dir.exists()
-    # Устаревшая запись осталась и может быть очищена повторным unregister.
-    assert registry.get(item["id"]) is not None
-    monkeypatch.undo()
-    cleaned = manager.unregister(item["id"])
-    assert cleaned["unregistered"] is True
-
-
-def test_delete_does_not_touch_originals_outside_data_dir(tmp_path):
-    originals = tmp_path / "originals"
-    (originals / "fotos").mkdir(parents=True)
-    (originals / "fotos" / "one.jpg").write_bytes(b"jpeg-bytes")
-    registry, item, data_dir = _register(tmp_path, "WithOriginals", tmp_path / "withorig")
-    manager = WorkerManager(registry)
-    manager.delete(item["id"], "WithOriginals")
-    assert not data_dir.exists()
-    assert (originals / "fotos" / "one.jpg").read_bytes() == b"jpeg-bytes"
+    result = manager.open_folder(item["id"], "Reveal")
+    assert result["opened"] is True
+    assert opens == [root]
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "k"
+    assert (root / "inside.txt").exists()
+    assert registry.get(item["id"]) is not None  # запись ждёт ручного unregister
 
 
 # ---------------------------------------------------------------- HTTP API
@@ -456,7 +476,7 @@ def test_http_unregister_endpoint(tmp_path, monkeypatch):
         _stop(server, thread)
 
 
-def test_http_delete_safety_refusal_is_422(tmp_path, monkeypatch):
+def test_http_open_folder_safety_refusal_is_422(tmp_path, monkeypatch):
     _set_home_env(monkeypatch, tmp_path)
     registry, item, data_dir = _register(tmp_path, "HttpLoose", tmp_path / "httploose", with_db=False)
     (data_dir / "keep.txt").write_text("x", encoding="utf-8")
@@ -464,7 +484,7 @@ def test_http_delete_safety_refusal_is_422(tmp_path, monkeypatch):
     server, thread, base = _start_server(tmp_path, manager)
     try:
         status, payload = _post(
-            base, "/libraries/delete",
+            base, "/libraries/open-folder",
             {"library_id": item["id"], "confirm_name": "HttpLoose"},
         )
         assert status == 422
@@ -474,35 +494,35 @@ def test_http_delete_safety_refusal_is_422(tmp_path, monkeypatch):
         _stop(server, thread)
 
 
-def test_http_delete_file_error_is_500(tmp_path, monkeypatch):
+def test_http_open_folder_failure_is_409(tmp_path, monkeypatch):
     _set_home_env(monkeypatch, tmp_path)
     registry, item, data_dir = _register(tmp_path, "HttpFileErr", tmp_path / "httpfileerr")
     manager = WorkerManager(registry)
     server, thread, base = _start_server(tmp_path, manager)
 
-    def exploding_rmtree(root):
+    def failing_open(path):
         raise OSError("disk on fire")
 
-    monkeypatch.setattr("launcher.manager.safe_rmtree", exploding_rmtree)
+    monkeypatch.setattr("launcher.manager._open_in_file_manager", failing_open)
     try:
         status, payload = _post(
-            base, "/libraries/delete",
+            base, "/libraries/open-folder",
             {"library_id": item["id"], "confirm_name": "HttpFileErr"},
         )
-        assert status == 500
-        assert payload["kind"] == "file"
+        assert status == 409
+        assert (data_dir / "imagevault.db").is_file()
         assert registry.get(item["id"]) is not None
     finally:
         _stop(server, thread)
 
 
-def test_http_delete_requires_confirm_name(tmp_path, monkeypatch):
+def test_http_open_folder_requires_confirm_name(tmp_path, monkeypatch):
     _set_home_env(monkeypatch, tmp_path)
     registry, item, data_dir = _register(tmp_path, "NoConfirm", tmp_path / "noconfirm")
     manager = WorkerManager(registry)
     server, thread, base = _start_server(tmp_path, manager)
     try:
-        status, payload = _post(base, "/libraries/delete", {"library_id": item["id"]})
+        status, payload = _post(base, "/libraries/open-folder", {"library_id": item["id"]})
         assert status == 409
         assert "confirm_name" in payload["error"]
         assert data_dir.is_dir()
@@ -510,7 +530,8 @@ def test_http_delete_requires_confirm_name(tmp_path, monkeypatch):
         _stop(server, thread)
 
 
-def test_http_delete_ignores_client_supplied_path(tmp_path, monkeypatch):
+def test_http_open_folder_ignores_client_supplied_path(tmp_path, monkeypatch):
+    opens = _record_opens(monkeypatch)
     _set_home_env(monkeypatch, tmp_path)
     registry, item, data_dir = _register(tmp_path, "Trusted", tmp_path / "trusted")
     impostor = tmp_path / "impostor"
@@ -520,14 +541,16 @@ def test_http_delete_ignores_client_supplied_path(tmp_path, monkeypatch):
     server, thread, base = _start_server(tmp_path, manager)
     try:
         status, payload = _post(
-            base, "/libraries/delete",
+            base, "/libraries/open-folder",
             {"library_id": item["id"], "confirm_name": "Trusted",
              "data_dir": str(impostor)},
         )
         assert status == 200
-        assert payload["deleted"] is True
-        assert not data_dir.exists()          # удалён путь из реестра
+        assert payload["opened"] is True
+        assert payload["path"] == str(data_dir)  # путь только из реестра
+        assert opens == [data_dir]
         assert (impostor / "precious.txt").exists()  # подмена не сработала
+        assert registry.get(item["id"]) is not None  # запись не тронута
     finally:
         _stop(server, thread)
 
@@ -541,7 +564,7 @@ def test_http_foreign_lock_conflict_is_409_with_pid(tmp_path, monkeypatch):
     try:
         _foreign_lock(data_dir, foreign.pid)
         status, payload = _post(
-            base, "/libraries/delete",
+            base, "/libraries/open-folder",
             {"library_id": item["id"], "confirm_name": "HttpLocked"},
         )
         assert status == 409
@@ -553,7 +576,8 @@ def test_http_foreign_lock_conflict_is_409_with_pid(tmp_path, monkeypatch):
         _stop(server, thread)
 
 
-def test_http_concurrent_delete_has_single_winner(tmp_path, monkeypatch):
+def test_http_concurrent_open_folder_serialises(tmp_path, monkeypatch):
+    opens = _record_opens(monkeypatch)
     _set_home_env(monkeypatch, tmp_path)
     registry, item, data_dir = _register(tmp_path, "Race", tmp_path / "race")
     manager = WorkerManager(registry)
@@ -564,7 +588,7 @@ def test_http_concurrent_delete_has_single_winner(tmp_path, monkeypatch):
     def worker():
         barrier.wait(timeout=5)
         results.append(
-            _post(base, "/libraries/delete",
+            _post(base, "/libraries/open-folder",
                   {"library_id": item["id"], "confirm_name": "Race"})
         )
 
@@ -574,11 +598,13 @@ def test_http_concurrent_delete_has_single_winner(tmp_path, monkeypatch):
     for thread_ in threads:
         thread_.join(timeout=15)
     try:
+        # Оба запроса успешны и сериализованы: удаление делает пользователь,
+        # гонки «единственного победителя» больше нет.
         statuses = sorted(status for status, _ in results)
-        assert statuses == [200, 409], f"ожидался один победитель: {results}"
-        assert not data_dir.exists()
-        assert registry.get(item["id"]) is None
-        assert registry.list_libraries() == []
+        assert statuses == [200, 200], f"оба запроса должны пройти: {results}"
+        assert len(opens) == 2
+        assert (data_dir / "imagevault.db").is_file()
+        assert registry.get(item["id"]) is not None
     finally:
         _stop(server, thread)
 
@@ -642,7 +668,7 @@ def test_pid_alive_fail_closed_eperm_is_not_death(monkeypatch):
     assert pid_alive_fail_closed(123) == "unknown"
 
 
-def test_delete_unknown_lock_state_refuses(tmp_path, monkeypatch):
+def test_open_folder_unknown_lock_state_refuses(tmp_path, monkeypatch):
     _set_home_env(monkeypatch, tmp_path)
     registry, item, data_dir = _register(tmp_path, "Mystery", tmp_path / "mystery")
     manager = WorkerManager(registry)
@@ -650,132 +676,56 @@ def test_delete_unknown_lock_state_refuses(tmp_path, monkeypatch):
     # Пустой lock без pid-маркера: владелец мог быть в процессе захвата.
     lock.write_bytes(b"\0")
     with pytest.raises(ManagerError, match="не удалось достоверно определить"):
-        manager.delete(item["id"], "Mystery")
+        manager.open_folder(item["id"], "Mystery")
     # Нечитаемый pid.
     lock.write_bytes(b"\0pid=??\n")
     with pytest.raises(ManagerError, match="не удалось достоверно определить"):
-        manager.delete(item["id"], "Mystery")
+        manager.open_folder(item["id"], "Mystery")
     # Невозможно прочитать сам lock-файл (каталог на месте файла).
     lock.unlink()
     lock.mkdir()
     with pytest.raises(ManagerError, match="не удалось достоверно определить"):
-        manager.delete(item["id"], "Mystery")
+        manager.open_folder(item["id"], "Mystery")
     assert (data_dir / "imagevault.db").is_file()
     assert registry.get(item["id"]) is not None
 
 
-def test_delete_unknown_liveness_refuses(tmp_path, monkeypatch):
+def test_open_folder_unknown_liveness_refuses(tmp_path, monkeypatch):
     _set_home_env(monkeypatch, tmp_path)
     registry, item, data_dir = _register(tmp_path, "Ghost", tmp_path / "ghost")
     manager = WorkerManager(registry)
     (data_dir / "imagevault.db.lock").write_bytes(b"\0pid=4242\n")
     monkeypatch.setattr("launcher.manager.pid_alive_fail_closed", lambda pid: "unknown")
     with pytest.raises(ManagerError, match="не удалось достоверно определить"):
-        manager.delete(item["id"], "Ghost")
+        manager.open_folder(item["id"], "Ghost")
     monkeypatch.setattr("launcher.manager.pid_alive_fail_closed", lambda pid: "alive")
     with pytest.raises(ManagerError, match="pid 4242"):
-        manager.delete(item["id"], "Ghost")
+        manager.open_folder(item["id"], "Ghost")
     assert (data_dir / "imagevault.db").is_file()
     assert registry.get(item["id"]) is not None
 
 
 # ---------------------------------------------------------------- review B: TOCTOU
-
-def test_safe_rmtree_refuses_link_root(tmp_path):
-    real = tmp_path / "real"
-    real.mkdir()
-    (real / "keep.txt").write_text("k", encoding="utf-8")
-    link = tmp_path / "link"
-    kind = _make_link(link, real)
-    if kind is None:
-        pytest.skip("links unavailable in this environment")
-    with pytest.raises(OSError):
-        safe_rmtree(link)
-    # Цель цела: ссылка удалена как лист, содержимое не затронуто.
-    assert (real / "keep.txt").read_text(encoding="utf-8") == "k"
-
-
-def test_safe_rmtree_posix_swap_fails_closed(tmp_path, monkeypatch):
-    # Замечание B, пункт 6: детерминированная имитация подмены компонента
-    # между классификацией и открытием. На POSIX O_NOFOLLOW-отказ делает
-    # обход структурно защищённым: подменённая ссылка роняет open (ELOOP).
-    if os.name == "nt":
-        pytest.skip("fd-pinned POSIX traversal")
-    root = tmp_path / "lib"
-    root.mkdir()
-    child = root / "child"
-    child.mkdir()
-    (child / "f.txt").write_text("x", encoding="utf-8")
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "keep.txt").write_text("k", encoding="utf-8")
-
-    real_open = os.open
-    swapped = {"done": False}
-
-    def swapping_open(file, flags, *args, **kwargs):
-        p = Path(file)
-        if not swapped["done"] and p.name == "child" and "dir_fd" in kwargs:
-            swapped["done"] = True
-            (child / "f.txt").unlink()
-            child.rmdir()
-            os.symlink(str(outside), str(child))
-        return real_open(file, flags, *args, **kwargs)
-
-    monkeypatch.setattr(os, "open", swapping_open)
-    with pytest.raises(OSError):
-        safe_rmtree(root)
-    assert (outside / "keep.txt").read_text(encoding="utf-8") == "k"
-
-
-def test_safe_rmtree_windows_residual_swap_window(tmp_path, monkeypatch):
-    # Замечание B, пункты 5–6: честно фиксируем остаточное окно Windows.
-    # Подмена между повторной проверкой и scandir на Windows
-    # не обнаруживается (path-based stdlib без handle); обход следует за
-    # подменённым junction, и повторная проверка на обратном проходе
-    # роняет удаление. POSIX закрывает это окно структурно (выше).
-    if os.name != "nt":
-        pytest.skip("Windows-specific residual race")
-    root = tmp_path / "lib"
-    root.mkdir()
-    child = root / "child"
-    child.mkdir()
-    (child / "f.txt").write_text("x", encoding="utf-8")
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "keep.txt").write_text("k", encoding="utf-8")
-
-    real_scandir = os.scandir
-    swapped = {"done": False}
-
-    def swapping_scandir(path):
-        p = Path(path)
-        if not swapped["done"] and p.name == "child":
-            swapped["done"] = True
-            (child / "f.txt").unlink()
-            child.rmdir()
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(child), str(outside)],
-                           capture_output=True)
-        return real_scandir(path)
-
-    monkeypatch.setattr(os, "scandir", swapping_scandir)
-    with pytest.raises(OSError):
-        safe_rmtree(root)
-    # Документированное остаточное поведение: содержимое за junction
-    # было затронуто до обнаружения подмены на обратном проходе.
-    assert not (outside / "keep.txt").exists()
-    assert child.exists()  # junction на месте, root не удалён
+#
+# Повторное ревью сняло саму причину: ImageVault больше не обходит дерево
+# сам. Поток «Удалить с диска» только валидирует путь и открывает папку в
+# файловом менеджере; физическое удаление выполняет пользователь (Корзина),
+# поэтому подмена компонента между lstat и scandir больше не может
+# перенаправить серверное удаление. Сохранность всего вне data_dir
+# доказывает test_open_folder_does_not_delete_anything выше.
 
 
 # ---------------------------------------------------------------- review C: exact confirm
 
-def test_delete_confirm_name_requires_exact_match(tmp_path):
+def test_open_folder_confirm_name_requires_exact_match(tmp_path, monkeypatch):
+    opens = _record_opens(monkeypatch)
     registry, item, data_dir = _register(tmp_path, "Exact", tmp_path / "exact")
     manager = WorkerManager(registry)
     for bad in ("Exact ", " Exact", "Exact  ", "exact"):
         with pytest.raises(ManagerError, match="confirm_name"):
-            manager.delete(item["id"], bad)
+            manager.open_folder(item["id"], bad)
+    assert opens == []
     assert data_dir.is_dir()
     assert registry.get(item["id"]) is not None
-    result = manager.delete(item["id"], "Exact")
-    assert result["deleted"] is True
+    result = manager.open_folder(item["id"], "Exact")
+    assert result["opened"] is True
