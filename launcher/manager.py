@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from config import load_config
-from core.process_lock import lock_owner_pid
+from core.process_lock import classify_lock_owner, lock_owner_pid, pid_alive_fail_closed
 from launcher.delete import delete_refusal, safe_rmtree
 from launcher.home import default_library_home, ensure_home, validate_library_location
 from launcher.registry import LibraryRegistry
@@ -538,7 +538,10 @@ class WorkerManager:
             library = self.registry.get(library_id)
             if library is None:
                 raise ManagerError(f"Unknown library id: {library_id}")
-            if not isinstance(confirm_name, str) or confirm_name.strip() != library["name"]:
+            if not isinstance(confirm_name, str) or confirm_name != library["name"]:
+                # Exact match, no normalisation (PR #60 review C): the
+                # handler already rejects blank values; here surrounding
+                # whitespace counts as a mismatch.
                 raise ManagerError(
                     f"confirm_name must be exactly the library name: {library['name']!r}"
                 )
@@ -561,14 +564,33 @@ class WorkerManager:
                 and self.library["id"] == library_id
             ):
                 self._stop_unlocked()
-            # 3.4: a foreign LIVE DB lock owner means the database is open
-            # elsewhere; refuse and surface the pid, never kill it.
-            owner = lock_owner_pid(data_dir / "imagevault.db.lock")
-            if owner is not None and owner != os.getpid() and pid_alive(owner):
+            # 3.4 (review A): fail-closed foreign DB lock check. An
+            # undecidable lock state refuses the deletion instead of
+            # assuming the owner is gone.
+            lock_state, lock_pid = classify_lock_owner(data_dir / "imagevault.db.lock")
+            if lock_state in ("unreadable", "empty", "invalid"):
                 raise ManagerError(
-                    f"Каталог библиотеки занят другим процессом ImageVault (pid {owner}). "
-                    "Остановите его и повторите удаление."
+                    f"Состояние lock-файла базы данных не удалось достоверно "
+                    f"определить ({lock_state}); удаление запрещено до выяснения."
                 )
+            if lock_state == "owner" and lock_pid != os.getpid():
+                liveness = pid_alive_fail_closed(lock_pid)
+                if liveness == "alive":
+                    raise ManagerError(
+                        f"Каталог библиотеки занят другим процессом ImageVault "
+                        f"(pid {lock_pid}). Остановите его и повторите удаление."
+                    )
+                if liveness == "unknown":
+                    raise ManagerError(
+                        f"Состояние процесса-владельца базы данных (pid {lock_pid}) "
+                        "не удалось достоверно определить; удаление запрещено до выяснения."
+                    )
+                # "dead": stale lock file — the deletion may proceed.
+            # Review B: re-check immediately before the destructive phase;
+            # a component may have changed since the initial validation.
+            refusal = delete_refusal(data_dir, other_dirs)
+            if refusal is not None:
+                raise LibrarySafetyError(refusal)
             # 3.3: guarded traversal — links/junctions are removed as leaves.
             try:
                 safe_rmtree(data_dir)
