@@ -163,7 +163,15 @@ def _safe_rmtree_posix(root: Path) -> None:
     descriptor. A component swapped to a link between lstat and open
     fails the open (ELOOP/ENOTDIR) and aborts the deletion fail-closed,
     so the walk can never be redirected outside the pinned tree.
+
+    A directory is rmdir'd only after its whole subtree was removed:
+    the revisit frame goes to the BOTTOM of the stack (appendleft) so
+    it is popped after every child frame. Descriptors stay open until
+    the walk finishes — child frames reference their parent's
+    descriptor long after the parent frame itself was popped.
     """
+    from collections import deque
+
     parent = root.parent
     pfd = _open_dir_nofollow(parent)
     try:
@@ -175,32 +183,44 @@ def _safe_rmtree_posix(root: Path) -> None:
     except OSError as exc:
         os.close(pfd)
         raise OSError(f"каталог библиотеки недоступен или является ссылкой: {root}") from exc
+    open_fds = [cfd]
     try:
-        # Stack entries: (dir_fd, parent_fd, name). A directory is rmdir'd
-        # only after its whole subtree was removed.
-        stack = [(cfd, None, None)]
+        stack: deque = deque([(cfd, None, None)])
         while stack:
             fd, parent_fd, name = stack.pop()
-            try:
-                for entry_name in os.listdir(fd):
+            pushed_child = False
+            for entry_name in os.listdir(fd):
+                try:
                     st = os.stat(entry_name, dir_fd=fd, follow_symlinks=False)
-                    if stat.S_ISLNK(st.st_mode):
-                        os.unlink(entry_name, dir_fd=fd)
-                    elif stat.S_ISDIR(st.st_mode):
-                        cfd_child = os.open(
-                            entry_name,
-                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                            dir_fd=fd,
-                        )
-                        stack.append((cfd_child, fd, entry_name))
-                    else:
-                        os.unlink(entry_name, dir_fd=fd)
-            finally:
-                os.close(fd)
+                except FileNotFoundError:
+                    continue  # vanished concurrently: nothing left to remove
+                if stat.S_ISLNK(st.st_mode):
+                    os.unlink(entry_name, dir_fd=fd)
+                elif stat.S_ISDIR(st.st_mode):
+                    cfd_child = os.open(
+                        entry_name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=fd,
+                    )
+                    open_fds.append(cfd_child)
+                    stack.append((cfd_child, fd, entry_name))
+                    pushed_child = True
+                else:
+                    os.unlink(entry_name, dir_fd=fd)
             if parent_fd is not None:
-                os.rmdir(name, dir_fd=parent_fd)
+                if pushed_child:
+                    # Revisit after every child frame: children sit above
+                    # this frame, the revisit goes below them.
+                    stack.appendleft((fd, parent_fd, name))
+                else:
+                    os.rmdir(name, dir_fd=parent_fd)
         os.rmdir(root.name, dir_fd=pfd)
     finally:
+        for open_fd in open_fds:
+            try:
+                os.close(open_fd)
+            except OSError:
+                pass
         os.close(pfd)
 
 
