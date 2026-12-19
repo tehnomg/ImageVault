@@ -227,7 +227,8 @@ const st = {
   jobs: { items: [], paused: false },
   manager: {
     status: { running: true, library: { id: "lib-1", name: "Основная" } },
-    libraries: { libraries: [{ id: "lib-1", name: "Основная", data_dir: "E:\\lib1" }] },
+    libraries: { libraries: [{ id: "lib-1", name: "Основная", data_dir: "E:\\lib1" }],
+                 home_dir: "C:\\Users\\test\\ImageVault.lib" },
     postLibraries: [],
     postSwitch: { url: "http://127.0.0.1:8766/" },
     lastSwitch: null,
@@ -892,6 +893,47 @@ async function main() {
     "finally возвращает надпись кнопке");
   assert.strictEqual($("#createLib").disabled, false);
   quietSaving();
+
+  // ---------------------------------------------------------------
+  // K6. №59: автоподстановка домашнего каталога при вводе названия
+  // новой библиотеки; ручное правка поля пути останавливает
+  // автоподстановку; без homeDir поле не меняется.
+  // ---------------------------------------------------------------
+  const HOME59 = "C:\\Users\\test\\ImageVault.lib";
+  st.manager.libraries.home_dir = HOME59;
+  await run("refreshLibraryControl()");
+  assert.strictEqual(run("managerState.homeDir"), HOME59,
+    "homeDir получен из /libraries");
+  $("#newLibDir").value = "";
+  $("#newLibName").value = "Архив: 2026<test>";
+  fireEl("#newLibName", "input");
+  assert.strictEqual($("#newLibDir").value, HOME59 + "\\Архив_ 2026_test_",
+    "автоподстановка: домашний каталог +-sanitize имени");
+  // Ручное редактирование пути останавливает автоподстановку.
+  $("#newLibDir").value = "E:\\custom";
+  $("#newLibName").value = "Другая";
+  fireEl("#newLibName", "input");
+  assert.strictEqual($("#newLibDir").value, "E:\\custom",
+    "ручной путь не перезаписывается");
+  // Очистка поля возвращает автоподстановку.
+  $("#newLibDir").value = "";
+  fireEl("#newLibName", "input");
+  assert.strictEqual($("#newLibDir").value, HOME59 + "\\Другая",
+    "после очистки поля автоподстановка возобновилась");
+  // Без homeDir (менеджер недоступен) поле остаётся пустым.
+  run("managerState.homeDir = \"\";");
+  $("#newLibDir").value = "";
+  $("#newLibName").value = "Без дома";
+  fireEl("#newLibName", "input");
+  assert.strictEqual($("#newLibDir").value, "",
+    "без homeDir поле не меняется");
+  // Уборка, чтобы не влиять на последующие сценарии.
+  $("#newLibName").value = "";
+  $("#newLibDir").value = "";
+  delete st.manager.libraries.home_dir;
+  await run("refreshLibraryControl()");
+  assert.strictEqual(run("managerState.homeDir"), "",
+    "без home_dir в ответе менеджера homeDir пуст");
 
   // ---------------------------------------------------------------
   // K5. Кнопка «Менеджер библиотек» (#libsManage): при доступном
