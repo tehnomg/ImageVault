@@ -22,10 +22,20 @@ def default_library_home() -> Path:
         if not path.is_absolute():
             raise ValueError(f"{HOME_ENV_VAR} must be an absolute path: {override!r}")
         return path
-    if os.name == "nt":
+    return platform_default_library_home(os.name == "nt")
+
+
+def platform_default_library_home(is_windows: bool, home_lookup=None) -> Path:
+    """Pure platform choice without os.name side effects — testable on CI.
+
+    ``home_lookup`` replaces ``Path.home()`` in tests (a callable returning
+    the home directory). On Windows ``USERPROFILE`` wins when set.
+    """
+    home = Path.home() if home_lookup is None else Path(home_lookup())
+    if is_windows:
         profile = os.environ.get("USERPROFILE")
-        return Path(profile) / "ImageVault.lib" if profile else Path.home() / "ImageVault.lib"
-    return Path.home() / ".imagevault-lib"
+        return Path(profile) / "ImageVault.lib" if profile else home / "ImageVault.lib"
+    return home / ".imagevault-lib"
 
 
 def ensure_home(home: Path | None = None) -> Path:

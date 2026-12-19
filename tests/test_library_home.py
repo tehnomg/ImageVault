@@ -5,15 +5,13 @@
 изолируется monkeypatch (IMAGEVAULT_LIBRARY_HOME, USERPROFILE, HOME).
 """
 
-import os
-from pathlib import Path
-
 import pytest
 
 from launcher.home import (
     HOME_ENV_VAR,
     default_library_home,
     ensure_home,
+    platform_default_library_home,
     validate_library_location,
 )
 
@@ -31,7 +29,8 @@ def test_env_override_must_be_absolute(tmp_path, monkeypatch):
 
 
 def test_env_override_takes_precedence_over_platform_default(monkeypatch, tmp_path):
-    monkeypatch.setattr(os, "name", "nt")
+    # os.name не патчится: pathlib на linux не переваривает «nt»-режим,
+    # а override важнее платформы в любом случае.
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "profile"))
     override = tmp_path / "override"
     monkeypatch.setenv(HOME_ENV_VAR, str(override))
@@ -39,25 +38,20 @@ def test_env_override_takes_precedence_over_platform_default(monkeypatch, tmp_pa
 
 
 def test_windows_default_uses_userprofile(monkeypatch, tmp_path):
-    monkeypatch.delenv(HOME_ENV_VAR, raising=False)
-    monkeypatch.setattr(os, "name", "nt")
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "user"))
-    assert default_library_home() == tmp_path / "user" / "ImageVault.lib"
+    assert (platform_default_library_home(True)
+            == tmp_path / "user" / "ImageVault.lib")
 
 
 def test_windows_default_without_userprofile_falls_back_to_home(monkeypatch, tmp_path):
-    monkeypatch.delenv(HOME_ENV_VAR, raising=False)
-    monkeypatch.setattr(os, "name", "nt")
     monkeypatch.delenv("USERPROFILE", raising=False)
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    assert default_library_home() == tmp_path / "ImageVault.lib"
+    assert (platform_default_library_home(True, home_lookup=lambda: tmp_path)
+            == tmp_path / "ImageVault.lib")
 
 
-def test_posix_default_is_dot_imagevault_lib(monkeypatch, tmp_path):
-    monkeypatch.delenv(HOME_ENV_VAR, raising=False)
-    monkeypatch.setattr(os, "name", "posix")
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    assert default_library_home() == tmp_path / ".imagevault-lib"
+def test_posix_default_is_dot_imagevault_lib(tmp_path):
+    assert (platform_default_library_home(False, home_lookup=lambda: tmp_path)
+            == tmp_path / ".imagevault-lib")
 
 
 def test_ensure_home_creates_and_is_idempotent(tmp_path, monkeypatch):
