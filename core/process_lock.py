@@ -130,7 +130,7 @@ class DatabaseProcessLock:
 # ---------------------------------------------------------------- fail-closed helpers (PR #60 review A)
 #
 # lock_owner_pid() and pid_alive() are advisory: both collapse "unknown"
-# into a negative answer. The physical-deletion flow needs the opposite
+# into a negative answer. The reveal/delete flow needs the opposite
 # bias — an undecidable state must refuse, never assume the owner is
 # gone. These helpers are additive; existing call sites are unchanged.
 
@@ -183,33 +183,58 @@ def windows_open_error_is_alive(error: int) -> bool | None:
     return None
 
 
-def pid_alive_fail_closed(pid: int) -> str:
-    """Liveness verdict: ``"alive"``, ``"dead"`` or ``"unknown"``.
+def _windows_liveness(pid: int) -> str:
+    """Windows liveness via kernel32 (PR #60 final review, point 1).
 
-    Unlike :func:`pid_alive`, errors that do not prove the process is
-    gone never yield ``False``: POSIX ``EPERM`` (process owned by another
-    user) is ``"alive"``, Windows ``ERROR_ACCESS_DENIED`` is ``"alive"``,
-    and any other inconclusive error is ``"unknown"``.
+    Returns ``"alive"``, ``"dead"`` or ``"unknown"``. The process handle
+    is pointer-sized (``wintypes.HANDLE``) and every kernel32 entry point
+    gets explicit argtypes/restype declarations instead of relying on the
+    ctypes default ``c_int`` truncation. A failed ``GetExitCodeProcess``
+    query yields ``"unknown"`` — an error while asking is not proof that
+    the process is gone — and the handle is always closed.
     """
-    if not pid or pid <= 0:
-        return "dead"
-    if os.name == "nt":
-        import ctypes
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(0x0400, False, pid)  # QUERY_LIMITED_INFORMATION
-        if handle:
-            try:
-                exit_code = ctypes.c_ulong()
-                kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-                return "alive" if exit_code.value == 259 else "dead"
-            finally:
-                kernel32.CloseHandle(handle)
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.OpenProcess(0x0400, False, pid)  # QUERY_LIMITED_INFORMATION
+    if not handle:
         verdict = windows_open_error_is_alive(kernel32.GetLastError())
         if verdict is True:
             return "alive"
         if verdict is False:
             return "dead"
         return "unknown"
+    try:
+        exit_code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            # The query itself failed: the process may well be alive.
+            return "unknown"
+        return "alive" if exit_code.value == 259 else "dead"
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def pid_alive_fail_closed(pid: int) -> str:
+    """Liveness verdict: ``"alive"``, ``"dead"`` or ``"unknown"``.
+
+    Unlike :func:`pid_alive`, errors that do not prove the process is
+    gone never yield ``False``: POSIX ``EPERM`` (process owned by another
+    user) is ``"alive"``, Windows ``ERROR_ACCESS_DENIED`` is ``"alive"``,
+    a failed Windows ``GetExitCodeProcess`` query is ``"unknown"``, and
+    any other inconclusive error is ``"unknown"``.
+    """
+    if not pid or pid <= 0:
+        return "dead"
+    if os.name == "nt":
+        return _windows_liveness(pid)
     try:
         os.kill(pid, 0)
         return "alive"

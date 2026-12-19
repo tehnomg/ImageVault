@@ -30,6 +30,7 @@ from launcher.delete import (
     eligibility_refusal,
 )
 from core.process_lock import (
+    _windows_liveness,
     classify_lock_owner,
     pid_alive_fail_closed,
     windows_open_error_is_alive,
@@ -143,6 +144,57 @@ def _record_opens(monkeypatch):
         "launcher.manager._open_in_file_manager", lambda path: opens.append(Path(path))
     )
     return opens
+
+
+class _FakeKernel32:
+    """Drives _windows_liveness without a real process table.
+
+    The entry points are plain functions stored as instance attributes
+    (a bound method has no ``__dict__``), so the caller can assign
+    argtypes/restype onto them exactly like onto real kernel32 entry
+    points; the tests then assert those declarations exist and that
+    handles are closed in every outcome branch.
+    """
+
+    FAKE_HANDLE = 1234
+
+    def __init__(self, open_ok=True, exit_ok=True, exit_code=259, last_error=87):
+        self.open_ok = open_ok
+        self.exit_ok = exit_ok
+        self.exit_code = exit_code
+        self.last_error = last_error
+        self.opened_pids = []
+        self.queried_handles = []
+        self.closed_handles = []
+
+        def get_last_error():
+            return self.last_error
+
+        def open_process(access, inherit, pid):
+            self.opened_pids.append(pid)
+            return self.FAKE_HANDLE if self.open_ok else None
+
+        def get_exit_code_process(handle, out_ptr):
+            self.queried_handles.append(handle)
+            if self.exit_ok:
+                out_ptr._obj.value = self.exit_code
+            return 1 if self.exit_ok else 0
+
+        def close_handle(handle):
+            self.closed_handles.append(handle)
+            return 1
+
+        self.GetLastError = get_last_error
+        self.OpenProcess = open_process
+        self.GetExitCodeProcess = get_exit_code_process
+        self.CloseHandle = close_handle
+
+
+def _patch_fake_kernel32(monkeypatch, fake):
+    import ctypes
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=fake), raising=False)
 
 
 # ---------------------------------------------------------------- pure safety
@@ -435,6 +487,39 @@ def test_open_folder_file_manager_failure_keeps_everything(tmp_path, monkeypatch
     assert registry.get(item["id"]) is not None
 
 
+def test_open_folder_lock_with_manager_pid_refuses(tmp_path, monkeypatch):
+    # Финальное ревью, пункт 2: PID самого менеджера — не исключение.
+    # Менеджер и его worker — разные процессы; процесс менеджера жив,
+    # поэтому любая обнаруженная запись owner обязана отказать.
+    opens = _record_opens(monkeypatch)
+    registry, item, data_dir = _register(tmp_path, "SelfLock", tmp_path / "selflock")
+    manager = WorkerManager(registry)
+    _foreign_lock(data_dir, os.getpid())
+    with pytest.raises(ManagerError, match=f"pid {os.getpid()}"):
+        manager.open_folder(item["id"], "SelfLock")
+    assert opens == []
+    assert (data_dir / "imagevault.db").is_file()
+    assert registry.get(item["id"]) is not None
+
+
+def test_open_folder_posix_refuses_without_file_manager(tmp_path, monkeypatch):
+    # Финальное ревью, пункт 3: POSIX не поддерживается — xdg-open не
+    # запускается, ошибка понятная, файлы и запись не тронуты.
+    if os.name == "nt":
+        pytest.skip("Windows-only reveal")
+    registry, item, data_dir = _register(tmp_path, "PosixNo", tmp_path / "posixno")
+    manager = WorkerManager(registry)
+    launched = []
+    monkeypatch.setattr(
+        "launcher.manager.subprocess.Popen", lambda *a, **k: launched.append((a, k))
+    )
+    with pytest.raises(ManagerError, match="только в Windows"):
+        manager.open_folder(item["id"], "PosixNo")
+    assert launched == []  # ни один файловый менеджер не запущен
+    assert (data_dir / "imagevault.db").is_file()
+    assert registry.get(item["id"]) is not None
+
+
 def test_open_folder_does_not_delete_anything(tmp_path, monkeypatch):
     # Повторное ревью PR #60: ImageVault сам файлы не удаляет. Даже если
     # в дереве библиотеки есть junction во внешний мир, поток только
@@ -629,6 +714,70 @@ def test_windows_open_error_mapping():
     assert windows_open_error_is_alive(5) is True    # ERROR_ACCESS_DENIED
     assert windows_open_error_is_alive(87) is False  # ERROR_INVALID_PARAMETER
     assert windows_open_error_is_alive(998) is None  # inconclusive
+
+
+def test_windows_liveness_classification_and_declarations(monkeypatch):
+    # Финальное ревью, пункт 1: pointer-sized HANDLE, argtypes/restype
+    # объявлены явно, классификация результатов корректна.
+    import ctypes
+    from ctypes import wintypes
+
+    fake = _FakeKernel32(exit_ok=True, exit_code=259)
+    _patch_fake_kernel32(monkeypatch, fake)
+    assert _windows_liveness(4242) == "alive"
+    assert fake.opened_pids == [4242]
+    assert fake.queried_handles == [_FakeKernel32.FAKE_HANDLE]
+    assert fake.closed_handles == [_FakeKernel32.FAKE_HANDLE]
+    # Объявления действительно существуют (а не дефолтный c_int).
+    assert len(fake.OpenProcess.argtypes) == 3
+    assert fake.OpenProcess.restype is wintypes.HANDLE
+    assert len(fake.GetExitCodeProcess.argtypes) == 2
+    assert fake.GetExitCodeProcess.restype is wintypes.BOOL
+    assert len(fake.CloseHandle.argtypes) == 1
+    assert fake.CloseHandle.restype is wintypes.BOOL
+
+
+def test_windows_liveness_finished_process_is_dead(monkeypatch):
+    fake = _FakeKernel32(exit_ok=True, exit_code=0)
+    _patch_fake_kernel32(monkeypatch, fake)
+    assert _windows_liveness(7) == "dead"
+    # HANDLE закрыт даже на успешной ветке.
+    assert fake.closed_handles == [_FakeKernel32.FAKE_HANDLE]
+
+
+def test_windows_liveness_get_exit_code_error_is_unknown(monkeypatch):
+    # Финальное ревью, пункт 1: ошибка GetExitCodeProcess — это unknown,
+    # а не dead; HANDLE закрыт в finally.
+    fake = _FakeKernel32(exit_ok=False)
+    _patch_fake_kernel32(monkeypatch, fake)
+    assert _windows_liveness(7) == "unknown"
+    assert fake.queried_handles == [_FakeKernel32.FAKE_HANDLE]
+    assert fake.closed_handles == [_FakeKernel32.FAKE_HANDLE]
+
+
+def test_windows_liveness_open_failure_mapping(monkeypatch):
+    alive = _FakeKernel32(open_ok=False, last_error=5)
+    _patch_fake_kernel32(monkeypatch, alive)
+    assert _windows_liveness(7) == "alive"  # ERROR_ACCESS_DENIED
+    assert alive.queried_handles == [] and alive.closed_handles == []
+
+    dead = _FakeKernel32(open_ok=False, last_error=87)
+    _patch_fake_kernel32(monkeypatch, dead)
+    assert _windows_liveness(7) == "dead"  # ERROR_INVALID_PARAMETER
+
+    unknown = _FakeKernel32(open_ok=False, last_error=998)
+    _patch_fake_kernel32(monkeypatch, unknown)
+    assert _windows_liveness(7) == "unknown"  # не доказывает отсутствие
+
+
+def test_pid_alive_fail_closed_dispatches_windows(monkeypatch):
+    # nt-ветка маршрутизируется через _windows_liveness; результат
+    # «unknown» никуда не превращается в «dead».
+    import core.process_lock as process_lock
+
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(process_lock, "_windows_liveness", lambda pid: "unknown")
+    assert process_lock.pid_alive_fail_closed(4242) == "unknown"
 
 
 def test_pid_alive_fail_closed_self_and_reaped():

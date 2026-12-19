@@ -31,11 +31,6 @@ def test_pause_resume(client):
     jm = client.app.state.jobs
     jm.register("test_noop", _noop)
     client.post("/api/jobs/pause")
-    # Give the worker loop time to observe the pause and park: without
-    # this, a worker whose is_paused() check raced the pause commit could
-    # claim the job below before it was even created — an existing flake
-    # on loaded CI runners (observed on windows-latest, PR #60 run #503).
-    time.sleep(0.6)
     jid = jm.create("test_noop", {})
     time.sleep(1.0)
     assert client.get(f"/api/jobs/{jid}").json()["status"] == "pending"

@@ -163,19 +163,22 @@ def pid_alive(pid: int | None) -> bool:
 
 
 def _open_in_file_manager(path: Path) -> None:
-    """Open ``path`` in the system file manager (PR #60, re-scoped).
+    """Open ``path`` in Windows Explorer with it selected (PR #60 final review, point 3).
 
-    Windows: Explorer highlights the folder itself via ``/select``; the
-    comma form with embedded quotes is what explorer.exe expects for
-    paths containing spaces. POSIX: ``xdg-open`` opens the folder; the
-    physical-delete flow is Windows-first by design, POSIX only needs
-    the reveal to work for tests and desktop use. Raises OSError when
-    the file manager cannot be launched — the caller reports it.
+    The reveal-and-delete flow is Windows-only by design: Explorer's
+    Recycle Bin is what makes the manual deletion restorable, and the
+    ``/select`` highlight is the Windows affordance. POSIX does not
+    launch ``xdg-open`` — it raises a clear "Windows only" error instead,
+    so no POSIX user is promised a Recycle Bin that does not exist
+    there. Raises OSError when the file manager cannot be launched —
+    the caller reports it.
     """
-    if os.name == "nt":
-        subprocess.Popen(["explorer.exe", '/select,"{}"'.format(path)])
-    else:
-        subprocess.Popen(["xdg-open", str(path)])
+    if os.name != "nt":
+        raise OSError(
+            "открытие папки в файловом менеджере доступно только в Windows: "
+            f"{path}"
+        )
+    subprocess.Popen(["explorer.exe", '/select,"{}"'.format(path)])
 
 
 class ExclusiveAddressUseError(ManagerError):
@@ -582,7 +585,12 @@ class WorkerManager:
                     f"Состояние lock-файла базы данных не удалось достоверно "
                     f"определить ({lock_state}); действие запрещено до выяснения."
                 )
-            if lock_state == "owner" and lock_pid != os.getpid():
+            # Every detected owner goes through the fail-closed liveness
+            # check (final review, point 2): the manager's own pid in the
+            # lock is NOT an exception — the manager and its worker are
+            # different processes, so a manager pid proves nothing about
+            # the worker's lock.
+            if lock_state == "owner":
                 liveness = pid_alive_fail_closed(lock_pid)
                 if liveness == "alive":
                     raise ManagerError(
