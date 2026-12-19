@@ -125,3 +125,99 @@ class DatabaseProcessLock:
             handle.close()
             with _LOCAL_GUARD:
                 _LOCAL_OWNERS.discard(self._key)
+
+
+# ---------------------------------------------------------------- fail-closed helpers (PR #60 review A)
+#
+# lock_owner_pid() and pid_alive() are advisory: both collapse "unknown"
+# into a negative answer. The physical-deletion flow needs the opposite
+# bias — an undecidable state must refuse, never assume the owner is
+# gone. These helpers are additive; existing call sites are unchanged.
+
+
+def classify_lock_owner(lock_path: Path) -> tuple[str, int | None]:
+    """Classify a database lock file for fail-closed checks.
+
+    Returns ``(state, pid)`` where state is one of:
+      ``missing``    — the lock file does not exist (nobody held the lock);
+      ``unreadable`` — it exists but cannot be opened or read (OSError);
+      ``empty``      — readable but carries no ``pid=`` marker (the owner
+                       may be mid-acquire: byte lock taken, pid not written);
+      ``invalid``    — a ``pid=`` marker exists but its value is not an int;
+      ``owner``      — a pid was read; ``pid`` is that value.
+
+    Only ``missing`` and ``owner``-with-a-dead-pid justify proceeding.
+    """
+    try:
+        with Path(lock_path).open("rb") as handle:
+            handle.seek(1)
+            raw = handle.read(128)
+    except FileNotFoundError:
+        return ("missing", None)
+    except OSError:
+        return ("unreadable", None)
+    text = raw.decode("ascii", errors="ignore")
+    for line in text.splitlines():
+        marker = line.find("pid=")
+        if marker < 0:
+            continue
+        try:
+            return ("owner", int(line[marker + 4:].strip()))
+        except ValueError:
+            return ("invalid", None)
+    return ("empty", None)
+
+
+def windows_open_error_is_alive(error: int) -> bool | None:
+    """Map an OpenProcess failure code to a liveness verdict.
+
+    ``True``  — the process exists (ERROR_ACCESS_DENIED: it is there, we
+                simply may not query it);
+    ``False`` — there is no such process (ERROR_INVALID_PARAMETER);
+    ``None``  — inconclusive; the caller must fail closed.
+    """
+    if error == 5:    # ERROR_ACCESS_DENIED
+        return True
+    if error == 87:   # ERROR_INVALID_PARAMETER
+        return False
+    return None
+
+
+def pid_alive_fail_closed(pid: int) -> str:
+    """Liveness verdict: ``"alive"``, ``"dead"`` or ``"unknown"``.
+
+    Unlike :func:`pid_alive`, errors that do not prove the process is
+    gone never yield ``False``: POSIX ``EPERM`` (process owned by another
+    user) is ``"alive"``, Windows ``ERROR_ACCESS_DENIED`` is ``"alive"``,
+    and any other inconclusive error is ``"unknown"``.
+    """
+    if not pid or pid <= 0:
+        return "dead"
+    if os.name == "nt":
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x0400, False, pid)  # QUERY_LIMITED_INFORMATION
+        if handle:
+            try:
+                exit_code = ctypes.c_ulong()
+                kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                return "alive" if exit_code.value == 259 else "dead"
+            finally:
+                kernel32.CloseHandle(handle)
+        verdict = windows_open_error_is_alive(kernel32.GetLastError())
+        if verdict is True:
+            return "alive"
+        if verdict is False:
+            return "dead"
+        return "unknown"
+    try:
+        os.kill(pid, 0)
+        return "alive"
+    except ProcessLookupError:
+        return "dead"
+    except PermissionError:
+        # EPERM: the process exists, owned by another user — not a proof
+        # of death (PR #60 review A, point 3).
+        return "alive"
+    except OSError:
+        return "unknown"
