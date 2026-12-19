@@ -47,25 +47,79 @@ library can be selected.
 - `GET /health` — manager health: `{"ok": true, "service": "imagevault-manager", "pid": ...}`.
   The `service` marker is what distinguishes a live manager from any other
   local HTTP service on the port.
-- `GET /libraries` — registered libraries.
+- `GET /libraries` — registered libraries; the response also carries `home_dir`,
+  the standard library home container (see «Library home directory» below).
 - `GET /status` — active worker, library, PID, port, and URL.
 - `GET /pick-folder` — native folder picker for the create/import forms;
   falls back to manual path entry when no dialog is available.
-- `POST /libraries` with `{"name":"...","data_dir":"absolute path"}` — create and register a new empty library directory. The endpoint validates that `name` is a non-empty string and `data_dir` is a non-empty absolute path; if the path already exists, it must be an empty directory (not a file or a non-empty directory). It then calls `LibraryRegistry.create()`, which repeats the relevant name/path and directory checks under the registry lock, rejects duplicate names and data directories, creates a missing directory, and atomically registers the library. Relative paths, files, and non-empty directories (including directories containing an existing database) are rejected. The manager does not impose a fixed parent-directory allowlist: choose a dedicated data directory on the intended local volume.
+- `POST /libraries` with `{"name":"...","data_dir":"absolute path"}` — create and register a new empty library directory. The endpoint validates that `name` is a non-empty string and `data_dir` is a non-empty absolute path; if the path already exists, it must be an empty directory (not a file or a non-empty directory). It then calls `LibraryRegistry.create()`, which repeats the relevant name/path and directory checks under the registry lock, rejects duplicate names and data directories, creates a missing directory, and atomically registers the library. Relative paths, files, and non-empty directories (including directories containing an existing database) are rejected (409). The location is additionally validated against the standard library home container (see below): the container itself is rejected, and a library inside the container must be its immediate child. Any location outside the container is allowed. The manager UI pre-fills the creation path from the library name inside the home directory; the user may replace it with any valid path via manual entry or the folder picker.
 - `POST /libraries/import` with `{"name":"...","data_dir":"absolute path"}` —
   register an existing library directory. Requires an existing directory
-  containing `imagevault.db`; nothing is created or modified. This is also how
-  a previously detached library is re-registered.
-- `POST /libraries/detach` with `{"library_id":"..."}` — remove the library
-  from the registry only. Photos, `imagevault.db`, thumbnails, logs and other
-  files stay on disk; the name and path become available for re-registration.
-  Detaching the active library is rejected (409) until its worker is stopped.
-  If the detached library was the last-used one, the most recently used
-  remaining library becomes last-used (or none remain).
+  containing `imagevault.db`; nothing is created or modified. The same
+  home-container location rules apply. This is also how a previously
+  detached or unregistered library is re-registered.
+- `POST /libraries/detach` with `{"library_id":"..."}` — legacy detach: the
+  library is marked detached; its registry entry and files stay on disk. The
+  manager UI still offers «Отключить от ImageVault» for this. An active
+  library's owned worker is stopped first; a failed stop aborts the operation
+  with the state untouched.
+- `POST /libraries/unregister` with `{"library_id":"..."}` — remove the registry
+  entry (PR #60). Photos, `imagevault.db`, thumbnails, logs and other files
+  stay on disk; the library can be re-registered later through
+  `/libraries/import`. An active library's owned worker is stopped first; a
+  failed stop aborts the operation with the registry untouched. Foreign
+  processes are never terminated. If the unregistered library was the
+  last-used one, the most recently used remaining library becomes last-used
+  (or none remain).
+- `POST /libraries/open-folder` with `{"library_id":"...","confirm_name":"..."}` —
+  reveal-and-delete handoff (PR #60, **Windows only**). Fixed order:
+  1. Validation: `confirm_name` must equal the library name exactly (no
+     normalisation; surrounding whitespace counts as a mismatch), and the
+     path is taken exclusively from the trusted registry record — the client
+     never supplies it. Safety/eligibility checks then run (drive root, home
+     directory, the `ImageVault.lib` container itself, ancestors of other
+     registered libraries, symlink/junction components, non-empty directories
+     without `imagevault.db`). A safety refusal is 422 with `kind: "safety"`.
+  2. The worker this manager owns is stopped; a failed stop aborts.
+  3. Fail-closed DB lock check on `<data_dir>/imagevault.db.lock`: a live
+     foreign owner refuses the whole action and surfaces its pid; an
+     unreadable/empty/invalid lock or an undecidable process state also
+     refuses (409 with diagnostics); a dead or missing lock allows proceeding.
+  4. The folder is opened in Windows Explorer with the folder selected
+     (`explorer.exe /select,"<path>"`). ImageVault deletes nothing and keeps
+     the registry entry.
+  On POSIX the endpoint fails with a clear "Windows only" error without
+  launching any file manager. After the user removes the folder through the
+  Recycle Bin, the registry entry is removed separately with
+  `/libraries/unregister`.
 - `POST /start` with `{"library_id":"..."}` — start a worker if none is active.
 - `POST /switch` with `{"library_id":"..."}` — stop the current worker, wait for
   its process to exit, then start the selected library.
 - `POST /stop` — stop the current worker.
+
+Error mapping: safety refusals are 422 (`kind: "safety"`); `ManagerError`,
+`ValueError` and `OSError` are 409 with the message.
+
+## Library home directory
+
+Since PR #59 libraries have a standard home container:
+
+- Windows: `%USERPROFILE%\ImageVault.lib`;
+- POSIX: `~/.imagevault-lib`;
+- override: `IMAGEVAULT_LIBRARY_HOME` (must be an absolute path).
+
+Rules (validated server-side on both create and import; client input is not
+trusted):
+
+- the container itself is not a library (409);
+- a library inside the container must be its immediate child — exactly one
+  level of nesting (409);
+- any location outside the container is allowed: the home directory is a
+  default suggestion, not a mandatory place.
+
+`GET /libraries` returns `home_dir`; the manager UI auto-fills the new-library
+path from the name inside the home directory, and the user can pick any other
+valid location via manual entry or the folder picker.
 
 The API binds only to loopback and rejects requests whose Host or Origin points
 outside loopback. Requests without an Origin header (for example, local CLI
@@ -76,15 +130,28 @@ port 8764. It is not a LAN control endpoint.
 
 The manager UI (`http://127.0.0.1:8764/`) is the primary library-management
 scenario: it lists registered libraries with the active one marked, offers
-«Открыть библиотеку» and «Вернуться в галерею», detaches the selected library
-(with a confirmation that files are kept), and creates or imports libraries
-with a native folder picker. The list refreshes automatically.
+«Открыть библиотеку» and «Вернуться в галерею», and creates or imports
+libraries with a native folder picker — the creation path is pre-filled
+inside the standard home container and can be replaced with any valid
+location. The selected library can be managed with three danger actions:
+
+- «Отключить от ImageVault» — legacy detach: the registry entry stays and the
+  library is marked detached;
+- «Убрать из реестра» — remove the registry entry; all files stay on disk and
+  the library can be re-imported later;
+- «Удалить с диска» — type the exact library name for confirmation, and the
+  manager stops that library's worker and opens its folder in Windows
+  Explorer. ImageVault deletes nothing: the user removes the folder
+  themselves (the Recycle Bin keeps it restorable), then unregisters the
+  entry separately. Windows only — on POSIX the action returns a clear error.
+
+The list refreshes automatically.
 
 In the worker UI, the top bar shows the active library. The «Менеджер
 библиотек» button opens the manager UI in a new tab regardless of the worker
 state (the manager root route never redirects away while the manager itself is
 reachable). The quick-switch overlay remains for switching only; the library
-chip, «Создать библиотеку» and detach/re-register flows live in the manager.
+chip, «Создать библиотеку» and the unregister/import flows live in the manager.
 If the manager is not running, a worker opened directly remains usable, but
 library controls are disabled and the control explains why.
 
