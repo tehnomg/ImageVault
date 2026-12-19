@@ -68,7 +68,7 @@ async function managerApi(path, opts = {}) {
 
 // ===== Состояние менеджера библиотек и навигатора =====
 
-const managerState = { ok: false, running: false, libraries: [], activeId: "" };
+const managerState = { ok: false, running: false, libraries: [], activeId: "", homeDir: "" };
 const volumeCache = { current: [] };
 const volumeRootsCache = {};   // volumeId -> roots[] (undefined — ещё не загружены)
 const activeScans = new Map(); // rootId -> jobId идущего сканирования
@@ -128,11 +128,14 @@ async function refreshLibraryControl() {
     managerState.running = !!statusInfo.running;
     managerState.libraries = Array.isArray(list.libraries) ? list.libraries : [];
     managerState.activeId = statusInfo.library && statusInfo.library.id ? statusInfo.library.id : "";
+    // №59: домашний каталог библиотек — значение по умолчанию при создании.
+    managerState.homeDir = typeof list.home_dir === "string" ? list.home_dir : "";
   } catch (error) {
     managerState.ok = false;
     managerState.running = false;
     managerState.libraries = [];
     managerState.activeId = "";
+    managerState.homeDir = "";
   }
   renderCaps();
   renderLibs();
@@ -517,6 +520,27 @@ $("#libChip").onclick = () => { renderLibs(); openOv("ovLibs"); };
 $("#libChip").addEventListener("keydown", e => {
   if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("#libChip").click(); }
 });
+
+// №59: автоподстановка домашнего каталога при вводе названия новой библиотеки.
+// Ручное редактирование поля пути останавливает автоподстановку до очистки поля.
+let newLibAutoDir = "";
+function sanitizeLibNamePart(name) {
+  return String(name || "").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/[ .]+$/, "").slice(0, 80);
+}
+function suggestNewLibDir() {
+  const home = managerState.homeDir || "";
+  const dirInput = $("#newLibDir");
+  const nameInput = $("#newLibName");
+  if (!home || !dirInput || !nameInput) return;
+  const current = dirInput.value.trim();
+  if (current && current !== newLibAutoDir) return;
+  const part = sanitizeLibNamePart(nameInput.value);
+  if (!part) return;
+  const sep = home.indexOf("\\") >= 0 ? "\\" : "/";
+  newLibAutoDir = home + sep + part;
+  dirInput.value = newLibAutoDir;
+}
+$("#newLibName").addEventListener("input", suggestNewLibDir);
 
 $("#createLib").onclick = async () => {
   if (libraryOperationInProgress) return;

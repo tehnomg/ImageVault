@@ -18,6 +18,7 @@ from typing import Any
 
 from config import load_config
 from core.process_lock import lock_owner_pid
+from launcher.home import default_library_home, ensure_home, validate_library_location
 from launcher.registry import LibraryRegistry
 
 log = logging.getLogger("imagevault.manager")
@@ -583,7 +584,12 @@ class _ManagerHandler(BaseHTTPRequestHandler):
         elif self.path == "/health":
             self._send(200, {"ok": True, "service": MANAGER_SERVICE, "pid": os.getpid()})
         elif self.path == "/libraries":
-            self._send(200, {"libraries": self.manager.registry.list_libraries()})
+            # №59: home_dir — стандартный домашний каталог библиотек; UI
+            # использует его как значение по умолчанию при создании.
+            self._send(200, {
+                "libraries": self.manager.registry.list_libraries(),
+                "home_dir": str(default_library_home()),
+            })
         elif self.path == "/status":
             self._send(200, self.manager.status())
         elif self.path == "/pick-folder":
@@ -651,6 +657,10 @@ class _ManagerHandler(BaseHTTPRequestHandler):
                 path = Path(data_dir).expanduser()
                 if not path.is_absolute():
                     raise ManagerError("library data_dir must be an absolute path")
+                # №59: контейнер ImageVault.lib сам по себе не библиотека, а
+                # вложенность внутри контейнера — ровно один уровень. Проверка
+                # серверная: клиенту не доверяем. ValueError → 409 ниже.
+                validate_library_location(path, default_library_home())
                 if self.path == "/libraries/import":
                     if not path.is_dir():
                         raise ManagerError(f"existing library directory is unavailable: {path}")
@@ -730,6 +740,9 @@ def serve(host: str = "127.0.0.1", port: int = 8764,
           registry_dir: Path | None = None, *, open_browser: bool = True) -> None:
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("the library manager may only bind to loopback")
+    # №59: домашний каталог библиотек создаётся при запуске менеджера
+    # (идемпотентно). Галерея без менеджера эту логику не дублирует.
+    ensure_home()
     registry = LibraryRegistry(registry_dir)
     lock = ManagerLock(registry.directory)
 

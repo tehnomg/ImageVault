@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ImageVault</title>
-<link rel="stylesheet" href="/static/style.css?v=7">
+<link rel="stylesheet" href="/static/style.css?v=8">
 </head>
 <body>
 
@@ -215,7 +215,7 @@
   <div class="dhead"><h3>Новая библиотека</h3><button class="x" data-close type="button">✕</button></div>
   <div class="dbody">
     <div class="field"><label for="newLibName">Название</label><input type="text" id="newLibName" placeholder="Например: Архив 2026" autocomplete="off"></div>
-    <div class="field"><label for="newLibDir">Где хранить каталог (служебная папка ImageVault)</label><input type="text" id="newLibDir" placeholder="D:\ImageVaultData\arhiv-2026" autocomplete="off"><div class="hint">Оригинальные фотографии остаются там, где лежат. В этой папке будет только база миниатюр и индексов.</div></div>
+    <div class="field"><label for="newLibDir">Где хранить каталог (по умолчанию — внутри ImageVault.lib)</label><input type="text" id="newLibDir" placeholder="D:\ImageVaultData\arhiv-2026" autocomplete="off"><div class="hint">При вводе названия путь подставится автоматически; можно указать любое место. Оригинальные фотографии остаются там, где лежат. В этой папке будет только база миниатюр и индексов.</div></div>
     <div class="err" id="library-error"></div>
   </div>
   <div class="dfoot"><button class="btn ghost" data-close type="button">Отмена</button><button class="btn pri" id="createLib" type="button">Создать и перейти</button></div>
@@ -273,6 +273,6 @@
   </form>
 </div>
 
-<script src="/static/app.js?v=7"></script>
+<script src="/static/app.js?v=8"></script>
 </body>
 </html>

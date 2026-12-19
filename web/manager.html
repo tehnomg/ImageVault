@@ -47,9 +47,9 @@ hr{border:0;border-top:1px solid #34343e;margin:22px 0}
 <form id="create-form">
 <label for="library-name">Название</label>
 <input id="library-name" required maxlength="80" placeholder="Например, Архив">
-<label for="library-dir">Где хранить каталог (служебная папка ImageVault)</label>
+<label for="library-dir">Где хранить каталог (по умолчанию — внутри ImageVault.lib)</label>
 <div class="row"><input id="library-dir" required placeholder="Например, E:\ImageVault\Archive"><button style="width:120px" type="button" id="pickCreate">Обзор…</button></div>
-<p class="muted">Папка должна быть пустой или ещё не существовать. Существующая база данных не перезаписывается. Оригинальные фотографии остаются там, где лежат.</p>
+<p class="muted">При вводе названия путь подставляется автоматически: <span id="homeHint">домашний каталог библиотек</span>. Можно указать любое другое место. Папка должна быть пустой или ещё не существовать. Оригинальные фотографии остаются там, где лежат.</p>
 <button type="submit">Создать и открыть</button>
 </form>
 <hr>
@@ -66,7 +66,7 @@ hr{border:0;border-top:1px solid #34343e;margin:22px 0}
 <script>
 "use strict";
 const $=s=>document.querySelector(s);
-let STATE={running:false,library:null,libraries:[]};
+let STATE={running:false,library:null,libraries:[],homeDir:""};
 let SELECTED="";
 const message=t=>{$("#message").textContent=t};
 async function call(path,body){
@@ -107,7 +107,7 @@ function render(){
 async function load(){
   try{
     const [list,state]=await Promise.all([call("/libraries"),call("/status")]);
-    STATE={running:!!state.running,library:state.library||null,libraries:Array.isArray(list.libraries)?list.libraries:[]};
+    STATE={running:!!state.running,library:state.library||null,libraries:Array.isArray(list.libraries)?list.libraries:[],homeDir:typeof list.home_dir==="string"?list.home_dir:""};
     if(SELECTED&&!STATE.libraries.some(l=>l.id===SELECTED))SELECTED="";
     render();
   }catch(error){message(error.message)}
@@ -156,6 +156,23 @@ function pickInto(inputId){
 }
 $("#pickCreate").onclick=pickInto("#library-dir");
 $("#pickImport").onclick=pickInto("#existing-library-dir");
+// №59: автоподстановка домашнего каталога при вводе названия новой библиотеки.
+// Ручное редактирование поля пути останавливает автоподстановку до очистки поля.
+let lastAutoLibDir="";
+function sanitizeLibNamePart(name){return String(name||"").replace(/[<>:"/\\|?*\u0000-\u001f]/g,"_").replace(/[ .]+$/,"").slice(0,80);}
+function suggestNewLibDir(){
+  const home=STATE.homeDir,dirInput=$("#library-dir"),nameInput=$("#library-name");
+  const hint=$("#homeHint");if(hint&&home)hint.textContent=home;
+  if(!home||!dirInput||!nameInput)return;
+  const current=dirInput.value.trim();
+  if(current&&current!==lastAutoLibDir)return;
+  const part=sanitizeLibNamePart(nameInput.value);
+  if(!part)return;
+  const sep=home.indexOf("\\")>=0?"\\":"/";
+  lastAutoLibDir=home+sep+part;
+  dirInput.value=lastAutoLibDir;
+}
+$("#library-name").addEventListener("input",suggestNewLibDir);
 $("#create-form").onsubmit=async event=>{
   event.preventDefault();
   const button=$("#create-form button[type=submit]");button.disabled=true;
