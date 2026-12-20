@@ -63,6 +63,9 @@ def _set_home_env(monkeypatch, tmp_path, home=None):
     monkeypatch.setenv("HOME", str(home or tmp_path / "home"))
     monkeypatch.setenv("USERPROFILE", str(home or tmp_path / "home"))
     monkeypatch.setenv(HOME_ENV_VAR, str(home or tmp_path / "home") + "_container")
+    # Этап 1: каталог settings.json — во временной области, не в реальном профиле.
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
 
 
 def _start_server(tmp_path, manager):

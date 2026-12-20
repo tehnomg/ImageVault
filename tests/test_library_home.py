@@ -18,13 +18,26 @@ from launcher.home import (
 )
 
 
+def _isolate_settings(monkeypatch, tmp_path):
+    """Каталог settings.json — во временной области, не в реальном профиле.
+
+    Этап 1: default_library_home() читает сохранённую настройку из
+    %APPDATA%\\ImageVault\\settings.json; без изоляции тесты зависели бы
+    от настроек реальной машины.
+    """
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+
 def test_env_override_returns_absolute_path(tmp_path, monkeypatch):
+    _isolate_settings(monkeypatch, tmp_path)
     override = tmp_path / "custom-home"
     monkeypatch.setenv(HOME_ENV_VAR, str(override))
     assert default_library_home() == override
 
 
 def test_env_override_must_be_absolute(tmp_path, monkeypatch):
+    _isolate_settings(monkeypatch, tmp_path)
     monkeypatch.setenv(HOME_ENV_VAR, "relative/home")
     with pytest.raises(ValueError, match="absolute"):
         default_library_home()
@@ -33,6 +46,7 @@ def test_env_override_must_be_absolute(tmp_path, monkeypatch):
 def test_env_override_takes_precedence_over_platform_default(monkeypatch, tmp_path):
     # os.name не патчится: pathlib на linux не переваривает «nt»-режим,
     # а override важнее платформы в любом случае.
+    _isolate_settings(monkeypatch, tmp_path)
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "profile"))
     override = tmp_path / "override"
     monkeypatch.setenv(HOME_ENV_VAR, str(override))
@@ -57,6 +71,7 @@ def test_posix_default_is_dot_imagevault_lib(tmp_path):
 
 
 def test_ensure_home_creates_and_is_idempotent(tmp_path, monkeypatch):
+    _isolate_settings(monkeypatch, tmp_path)
     monkeypatch.setenv(HOME_ENV_VAR, str(tmp_path / "home-lib"))
     first = ensure_home()
     assert first.is_dir()
@@ -65,10 +80,11 @@ def test_ensure_home_creates_and_is_idempotent(tmp_path, monkeypatch):
 
 
 def test_ensure_home_refuses_file_at_home_path(tmp_path, monkeypatch):
+    _isolate_settings(monkeypatch, tmp_path)
     blocker = tmp_path / "home-lib"
     blocker.write_text("not a directory", encoding="utf-8")
     monkeypatch.setenv(HOME_ENV_VAR, str(blocker))
-    with pytest.raises(RuntimeError, match="not a directory"):
+    with pytest.raises(RuntimeError, match="недоступен"):
         ensure_home()
 
 

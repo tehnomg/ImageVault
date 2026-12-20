@@ -25,6 +25,9 @@ def _start_manager_server(tmp_path, monkeypatch, manager=None):
     """Поднимает тестовый сервер менеджера на случайном loopback-порту."""
     home = tmp_path / "ImageVault.lib"
     monkeypatch.setenv(HOME_ENV_VAR, str(home))
+    # Этап 1: каталог settings.json — во временной области, не в реальном профиле.
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     registry = manager.registry if manager else LibraryRegistry(tmp_path / "settings")
     manager = manager or WorkerManager(registry)
     handler = type("TestManagerHandler", (_ManagerHandler,), {"manager": manager})
@@ -127,6 +130,9 @@ def test_serve_creates_home_directory_on_start(tmp_path, monkeypatch):
     """serve() создаёт домашний каталог при запуске (идемпотентно)."""
     home = tmp_path / "ImageVault.lib"
     monkeypatch.setenv(HOME_ENV_VAR, str(home))
+    # Этап 1: каталог settings.json — во временной области, не в реальном профиле.
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     manager = WorkerManager(LibraryRegistry(tmp_path / "settings"))
     server, thread, _registry, _home = _start_manager_server(
         tmp_path, monkeypatch, manager=manager)

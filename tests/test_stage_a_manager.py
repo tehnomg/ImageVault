@@ -476,6 +476,9 @@ def test_restore_last_library_unavailable_directory_keeps_manager(tmp_path):
 def test_serve_attaches_to_running_manager_instead_of_second_instance(tmp_path, monkeypatch):
     # №59: домашний каталог — во временной области, не в реальном профиле.
     monkeypatch.setenv(HOME_ENV_VAR, str(tmp_path / "home-lib"))
+    # Этап 1: каталог settings.json — во временной области, не в реальном профиле.
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     registry = LibraryRegistry(tmp_path / "settings")
     manager = WorkerManager(registry)
     server, thread, base = _start_manager_server(tmp_path, manager)
@@ -499,6 +502,9 @@ def test_serve_reports_foreign_port_occupant(tmp_path, monkeypatch):
     import socket
 
     monkeypatch.setenv(HOME_ENV_VAR, str(tmp_path / "home-lib"))
+    # Этап 1: каталог settings.json — во временной области, не в реальном профиле.
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy:
         busy.bind(("127.0.0.1", 0))
         busy.listen(1)
@@ -546,6 +552,9 @@ def test_second_launch_waits_for_slow_restore_and_attaches(tmp_path, monkeypatch
     import launcher.manager as manager_module
 
     monkeypatch.setenv(HOME_ENV_VAR, str(tmp_path / "home-lib"))
+    # Этап 1: каталог settings.json — во временной области, не в реальном профиле.
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     restore_started = threading.Event()
 
     def slow_restore(mgr, reg):
@@ -607,6 +616,9 @@ def test_second_launch_reports_stuck_owner_after_timeout(tmp_path, monkeypatch):
     import launcher.manager as manager_module
 
     monkeypatch.setenv(HOME_ENV_VAR, str(tmp_path / "home-lib"))
+    # Этап 1: каталог settings.json — во временной области, не в реальном профиле.
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setattr(manager_module, "MANAGER_JOIN_WAIT_SECONDS", 1.0)
     monkeypatch.setattr(manager_module, "MANAGER_JOIN_POLL_SECONDS", 0.2)
 

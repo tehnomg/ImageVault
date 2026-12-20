@@ -48,6 +48,16 @@ hr{border:0;border-top:1px solid #34343e;margin:22px 0}
 <button id="stopBtn" type="button" hidden>Остановить worker активной библиотеки</button>
 <div id="message" role="status" aria-live="polite"></div>
 <hr>
+<h2>Корневой контейнер библиотек</h2>
+<p class="muted">Новые библиотеки по умолчанию создаются внутри этого каталога. Изменение пути не переносит существующие библиотеки: они остаются на своих местах и доступны как раньше.</p>
+<div class="row"><input id="homeDirInput" readonly aria-label="Путь корневого контейнера библиотек"><button style="width:120px" type="button" id="pickHome" hidden>Обзор…</button></div>
+<label class="opt"><input type="checkbox" id="homeEditToggle"><span class="tt">Изменить расположение</span></label>
+<div class="row" id="homeEditActions" hidden>
+  <button type="button" id="homeSaveBtn">Сохранить путь</button>
+  <button type="button" id="homeResetBtn">Восстановить стандартный путь</button>
+</div>
+<p class="muted" id="homeSettingsNote"></p>
+<hr>
 <h2>Новая библиотека</h2>
 <form id="create-form">
 <label for="library-name">Название</label>
@@ -74,8 +84,8 @@ const $=s=>document.querySelector(s);
 let STATE={running:false,library:null,libraries:[],homeDir:""};
 let SELECTED="";
 const message=t=>{$("#message").textContent=t};
-async function call(path,body){
-  const response=await fetch(path,{method:body?"POST":"GET",headers:body?{"Content-Type":"application/json"}:{},body:body?JSON.stringify(body):undefined});
+async function call(path,body,method){
+  const response=await fetch(path,{method:method||(body?"POST":"GET"),headers:body?{"Content-Type":"application/json"}:{},body:body?JSON.stringify(body):undefined});
   let data={};try{data=await response.json()}catch{}
   if(!response.ok)throw new Error(data.error||response.statusText||"Ошибка менеджера");
   return data;
@@ -113,9 +123,10 @@ function render(){
 }
 async function load(){
   try{
-    const [list,state]=await Promise.all([call("/libraries"),call("/status")]);
+    const [list,state,settings]=await Promise.all([call("/libraries"),call("/status"),call("/settings").catch(()=>null)]);
     STATE={running:!!state.running,library:state.library||null,libraries:Array.isArray(list.libraries)?list.libraries:[],homeDir:typeof list.home_dir==="string"?list.home_dir:""};
     if(SELECTED&&!STATE.libraries.some(l=>l.id===SELECTED))SELECTED="";
+    renderSettings(settings);
     render();
   }catch(error){message(error.message)}
 }
@@ -245,6 +256,51 @@ $("#import-form").onsubmit=async event=>{
     });
     await openLibrary(library.id);
   }catch(error){message(error.message);button.disabled=false}
+};
+// Этап 1: настройки корневого контейнера библиотек (GET/PUT /settings).
+// Поле заблокировано, пока пользователь не включит «Изменить расположение»;
+// смена пути влияет только на размещение НОВЫХ библиотек — ранее
+// зарегистрированные остаются по своим абсолютным data_dir.
+function renderSettings(settings){
+  if(!settings)return;
+  if(typeof settings.library_home==="string"&&settings.library_home)STATE.homeDir=settings.library_home;
+  const note=$("#homeSettingsNote");
+  if(note)note.textContent=settings.is_custom
+    ?"Путь задан вручную и хранится в settings.json."
+    :"Стандартный путь вычисляется из каталога программы.";
+  const reset=$("#homeResetBtn");if(reset)reset.disabled=!settings.is_custom;
+  const input=$("#homeDirInput");
+  if(input&&!$("#homeEditToggle").checked)input.value=STATE.homeDir||"";
+}
+$("#homeEditToggle").onchange=()=>{
+  const on=$("#homeEditToggle").checked;
+  $("#homeDirInput").readOnly=!on;
+  $("#pickHome").hidden=!on;
+  $("#homeEditActions").hidden=!on;
+  $("#homeDirInput").value=STATE.homeDir||"";
+  if(on)$("#homeDirInput").focus();
+};
+$("#pickHome").onclick=pickInto("#homeDirInput");
+$("#homeSaveBtn").onclick=async()=>{
+  const value=$("#homeDirInput").value.trim();
+  if(!value){message("Укажите абсолютный путь контейнера");return}
+  try{
+    message("Сохраняю путь контейнера…");
+    const result=await call("/settings",{library_home:value},"PUT");
+    STATE.homeDir=result.library_home||value;
+    $("#homeEditToggle").checked=false;$("#homeEditToggle").onchange();
+    await load();
+    message("Путь контейнера обновлён. Новые библиотеки будут создаваться в новом контейнере; существующие библиотеки остались на своих местах.");
+  }catch(error){message("Не удалось сохранить путь: "+error.message)}
+};
+$("#homeResetBtn").onclick=async()=>{
+  try{
+    message("Восстанавливаю стандартный путь…");
+    await call("/settings",{library_home:null},"PUT");
+    $("#homeEditToggle").checked=false;$("#homeEditToggle").onchange();
+    await load();
+    message("Стандартный путь контейнера восстановлен.");
+  }catch(error){message("Не удалось восстановить путь: "+error.message)}
 };
 load();
 setInterval(load,5000);
