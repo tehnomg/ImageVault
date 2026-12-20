@@ -41,6 +41,10 @@ hr{border:0;border-top:1px solid #34343e;margin:22px 0}
 </div>
 <p class="muted">«Отключить» помечает библиотеку как отключённую: запись остаётся в списке, фотографии, база и индексы не удаляются. Отключённую библиотеку можно открыть снова — она вернётся в активный список без потери данных.</p>
 <div class="row">
+  <button id="sizeBtn" type="button">Пересчитать объём</button>
+</div>
+<p class="muted">Объём считается в фоне и показывает три значения: исходные данные (оригиналы, зарегистрированные в каталоге), служебные данные (база данных, миниатюры, журналы, резервные копии и прочие файлы библиотеки) и полный объём. Это логический размер файлов, а не гарантированно занятое место на диске с учётом кластеров и сжатия. Расчёт обновляется автоматически после сканирования библиотеки; если он завершился с ошибками или устарел, строка объёма показывает состояние.</p>
+<div class="row">
   <button class="danger" id="unregisterBtn" type="button">Убрать из реестра</button>
   <button class="danger" id="deleteBtn" type="button">Удалить с диска</button>
 </div>
@@ -83,6 +87,27 @@ hr{border:0;border-top:1px solid #34343e;margin:22px 0}
 const $=s=>document.querySelector(s);
 let STATE={running:false,library:null,libraries:[],homeDir:""};
 let SELECTED="";
+// Этап 1 (полный объём): снимки метрик размера по библиотекам из
+// memory-only GET /libraries/size. Все вычисления — на стороне менеджера.
+let SIZES={};
+const sizeAutoFired={};
+const SIZE_STATE_LABELS={not_computed:"не рассчитано",running:"рассчитывается…",ok:"актуально",partial:"частично (есть ошибки доступа)",stale:"устарело",error:"ошибка расчёта"};
+function fmtBytes(n){
+  if(typeof n!=="number"||!isFinite(n)||n<0)return "—";
+  const units=["Б","КБ","МБ","ГБ","ТБ"];let v=n,i=0;
+  while(v>=1024&&i<units.length-1){v/=1024;i++}
+  return (i===0?String(Math.round(v)):v.toFixed(1).replace(".",",")+"")+" "+units[i];
+}
+function sizeLine(id){
+  const snap=SIZES[id];
+  const block=snap&&snap.full?snap.full:null;
+  const state=block?block.state:"not_computed";
+  const cached=block&&block.cached?block.cached:null;
+  if(!cached)return "Объём: "+(SIZE_STATE_LABELS[state]||state);
+  const when=cached.finished_at?new Date(cached.finished_at).toLocaleString():"";
+  const label=SIZE_STATE_LABELS[state]||state;
+  return "Объём: исходные "+fmtBytes(cached.source_bytes)+" · служебные "+fmtBytes(cached.service_bytes)+" · полный "+fmtBytes(cached.bytes_total)+" — "+label+(when?", расчёт "+when:"");
+}
 const message=t=>{$("#message").textContent=t};
 async function call(path,body,method){
   const response=await fetch(path,{method:method||(body?"POST":"GET"),headers:body?{"Content-Type":"application/json"}:{},body:body?JSON.stringify(body):undefined});
@@ -110,26 +135,60 @@ function render(){
     if(item.id===active){const tag=document.createElement("span");tag.className="tag";tag.textContent="активна";tt.append(tag)}
     else if(item.state==="detached"){const tag=document.createElement("span");tag.className="tag off";tag.textContent="отключена";tt.append(tag)}
     const dd=document.createElement("span");dd.className="dd";dd.textContent=item.data_dir||"";
-    info.append(tt,dd);label.append(radio,info);box.append(label);
+    info.append(tt,dd);
+    const size=document.createElement("span");size.className="dd";
+    size.textContent=sizeLine(item.id);
+    size.title="Исходные данные, служебные данные ImageVault и полный объём (логический размер файлов). Полный объём обновляется в фоне после сканирования.";
+    info.append(size);label.append(radio,info);box.append(label);
   }
   if(!STATE.libraries.length){box.innerHTML='<p class="muted">Список пуст.</p>'}
   if(!SELECTED){const first=STATE.libraries.find(l=>l.id===active)||STATE.libraries[0];SELECTED=first?first.id:""}
   $("#openBtn").disabled=!SELECTED||STATE.running&&SELECTED===active;
   $("#galleryBtn").style.display=STATE.running?"block":"none";
   $("#detachBtn").disabled=!SELECTED;
+  $("#sizeBtn").disabled=!SELECTED;
   $("#unregisterBtn").disabled=!SELECTED;
   $("#deleteBtn").disabled=!SELECTED;
   $("#stopBtn").hidden=!(STATE.running&&SELECTED===active);
+}
+async function loadSizes(){
+  const results=await Promise.all(STATE.libraries.map(l=>
+    call("/libraries/size?library_id="+encodeURIComponent(l.id)).catch(()=>null)));
+  const next={};
+  STATE.libraries.forEach((l,i)=>{if(results[i])next[l.id]=results[i]});
+  SIZES=next;
+}
+// Автозапуск фонового расчёта, если метрики ещё не рассчитаны: один раз
+// на библиотеку за сессию страницы, чтобы не спамить менеджером.
+async function maybeAutoRecompute(){
+  const id=SELECTED||(STATE.library&&STATE.library.id)||"";
+  if(!id||sizeAutoFired[id])return;
+  const snap=SIZES[id];
+  if(snap&&snap.full&&snap.full.state==="not_computed"){
+    sizeAutoFired[id]=true;
+    try{await call("/libraries/size/full",{library_id:id})}catch{}
+  }
 }
 async function load(){
   try{
     const [list,state,settings]=await Promise.all([call("/libraries"),call("/status"),call("/settings").catch(()=>null)]);
     STATE={running:!!state.running,library:state.library||null,libraries:Array.isArray(list.libraries)?list.libraries:[],homeDir:typeof list.home_dir==="string"?list.home_dir:""};
     if(SELECTED&&!STATE.libraries.some(l=>l.id===SELECTED))SELECTED="";
+    await loadSizes();
+    await maybeAutoRecompute();
     renderSettings(settings);
     render();
   }catch(error){message(error.message)}
 }
+$("#sizeBtn").onclick=async()=>{
+  if(!SELECTED)return;
+  try{
+    message("Запускаю расчёт объёма в фоне…");
+    await call("/libraries/size/full",{library_id:SELECTED});
+    await load();
+    message("Расчёт объёма запущен; результат появится в строке «Объём» у библиотеки.");
+  }catch(error){message("Не удалось запустить расчёт объёма: "+error.message)}
+};
 async function openLibrary(id){
   if(!id)throw new Error("Сначала выберите библиотеку");
   message("Запускаю библиотеку…");

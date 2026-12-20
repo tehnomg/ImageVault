@@ -50,17 +50,34 @@ library can be selected.
 - `GET /libraries` — registered libraries; the response also carries `home_dir`,
   the standard library home container (see «Library home directory» below).
 - `GET /libraries/size?library_id=...` — size-metric snapshot for one library
-  (size metrics, stage 1). The response is memory-only — it never touches the
-  filesystem — and is safe for the regular UI poll. All three metrics share
-  one block shape: `{"db": …, "thumbnails": …, "full": …}`, each block
-  `{"state", "cached", "running", "last_attempt"}`. In stage 1 only the `db`
-  metric can hold data; `thumbnails` and `full` report `not_computed` until
-  the background-task stage lands. `state` is one of
-  `not_computed | ok | stale | error | running`, with a fixed priority: an
-  active background task (`running`) wins over cached data. `cached` carries
-  the last successful result with its `computed_at` (the time of that
-  measurement, not of the last attempt) and a `stale` flag; `last_attempt`
-  describes the most recent attempt.
+  (size metrics, stages 1–2). The response is memory-only — it never touches
+  the filesystem — and is safe for the regular UI poll. All four metrics
+  share one block shape: `{"db": …, "thumbnails": …, "source": …,
+  "full": …}`, each block `{"state", "cached", "running", "last_attempt"}`.
+  - `db` — the stage-1 synchronous SQLite stat (see `POST /libraries/size/db`).
+  - `source` — the logical size of the registered originals: the manager
+    reads the catalog (images + videos joined with volumes) through a
+    strictly read-only SQLite connection and stats each concrete file.
+    `cached` carries `bytes_total`, `files_count`, `missing_count`,
+    `errors_count`, a capped `errors` list and `unavailable_volumes`.
+  - `thumbnails` — the thumbnails component of the data_dir walk.
+  - `full` — source + service volume with duplicate control:
+    `bytes_total = source_bytes + service_bytes`, where the service side
+    (the whole `data_dir` walk: database, WAL/SHM, thumbnails, backups,
+    logs, anything else) already excludes files counted in the source
+    category; `duplicates` reports what was excluded, `components` breaks
+    the service volume into `database | thumbnails | backups | logs |
+    other`. Sizes are logical file sizes (`st_size`), not guaranteed
+    on-disk usage; rounding happens only in the UI.
+  - `state` is one of `not_computed | ok | partial | stale | error |
+    running`, with a fixed priority: an active background task (`running`)
+    wins over cached data; a fresh result with per-file errors is
+    `partial` and is never presented as fully accurate `ok`. `cached`
+    carries the last successful result with its `computed_at` (the time of
+    that measurement, not of the last attempt) and a `stale` flag;
+    `last_attempt` describes the most recent attempt (`complete | partial
+    | failed | cancelled`). A cancelled computation keeps the previous
+    successful results valid (not zeroed, not marked stale).
 - `GET /status` — active worker, library, PID, port, and URL.
 - `GET /pick-folder` — native folder picker for the create/import forms;
   falls back to manual path entry when no dialog is available.
@@ -134,6 +151,7 @@ library can be selected.
   generation assignment happen in one critical section under the service
   lock, so a measurement can never register for a library locked between
   the two steps.
+- `POST /libraries/size/full` with `{"library_id":"..."}` — start the background source+full recomputation (size metrics, stage 2). Nothing lengthy runs in the request: the computation is registered (one task slot per library — a second request while running changes nothing and gets the current `running` block) and the result is read from the memory-only `GET /libraries/size`. The computation: (1) reads the catalog through a strictly read-only SQLite connection (`mode=ro`; the manager never writes to `imagevault.db`) and stats every registered original (images + videos) at its concrete anchor+relative path — no directory scans of the volumes; missing files count in `missing_files` only; per-file access errors are collected (capped list, true `errors_count`) and never abort the computation; (2) walks the whole library `data_dir` with `lstat` (symlinks/reparse points excluded, never followed) and sums every real file into the service volume, partitioned into `database | thumbnails | backups | logs | other` — no extension filter, so new service file types are counted automatically; (3) applies duplicate control: a file whose canonical (absolute, case-normalised) path is already counted as a source original — an original registered inside `data_dir` — is counted once and attributed to the source category; the service side reports it under `duplicates`; (4) writes the linked `source`, `thumbnails` and `full` results under the same per-library generation guard as stage 1; a failed attempt keeps the previous results and marks them `stale`; a cancelled computation (library lock, explicit cancel) keeps the previous results valid and records `last_attempt: cancelled`. The manager also recomputes automatically after a completed library scan while its worker runs (job-queue polling); the first observation only seeds the seen-set, so manager start never triggers a recomputation storm. `open_folder`/`unregister` lock the library for size work and cancel a running computation.
 - `POST /start` with `{"library_id":"..."}` — start a worker if none is active.
 - `POST /switch` with `{"library_id":"..."}` — stop the current worker, wait for
   its process to exit, then start the selected library.

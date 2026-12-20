@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -26,7 +28,7 @@ from launcher.manager import WorkerManager, _ManagerHandler
 from launcher.registry import LibraryRegistry
 from launcher.sizes import LibrarySizeService, SizeLockedError
 
-METRICS = ("db", "thumbnails", "full")
+METRICS = ("db", "thumbnails", "source", "full")
 
 
 # ----------------------------------------------------------------- fixtures
@@ -195,7 +197,7 @@ def test_snapshot_is_memory_only_and_unified(tmp_path, monkeypatch):
     assert set(snapshot) == set(METRICS)
     db_block = snapshot["db"]
     assert db_block["state"] == "ok"
-    for metric in ("thumbnails", "full"):
+    for metric in ("thumbnails", "source", "full"):
         assert snapshot[metric] == {
             "state": "not_computed",
             "cached": None,
@@ -692,6 +694,538 @@ def test_http_size_endpoints_contract(tmp_path):
         # After unlock the measurement works again.
         status, payload = _http(base, "/libraries/size/db", {"library_id": item["id"]})
         assert status == 200 and payload["db"]["state"] == "ok"
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+# =================================================================== stage 2
+# Source, service and full volume: catalog-driven source sizes, the
+# data_dir walk with duplicate control, partial results, background
+# recomputation with a single task slot, cancellation and the HTTP
+# contract of POST /libraries/size/full.
+
+
+SCHEMA_PATH = Path(__file__).resolve().parents[1] / "database" / "schema.sql"
+
+
+def _make_catalog_db(db_path: Path, volumes: list[tuple], images: list[tuple]):
+    """Create a real-schema library database with the given volumes
+    ``(id, anchor, status)`` and images ``(id, volume_id, relative_path,
+    scan_status)``. A non-database placeholder (e.g. zero bytes) at the
+    path is replaced by a fresh database."""
+    script = SCHEMA_PATH.read_text(encoding="utf-8")
+    try:
+        conn = sqlite3.connect(db_path)
+        conn.executescript(script)
+    except sqlite3.DatabaseError:
+        conn.close()
+        db_path.unlink(missing_ok=True)
+        conn = sqlite3.connect(db_path)
+        conn.executescript(script)
+    try:
+        for vid, anchor, status in volumes:
+            conn.execute(
+                "INSERT INTO volumes(id, anchor, status) VALUES(?,?,?)",
+                (vid, anchor, status),
+            )
+        for iid, vid, rel, status in images:
+            conn.execute(
+                "INSERT INTO images(id, volume_id, relative_path, filename,"
+                " extension, scan_status) VALUES(?,?,?,?,?,?)",
+                (iid, vid, rel, Path(rel).name, Path(rel).suffix, status),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _make_service_library(tmp_path: Path, name: str = "lib"):
+    """A data_dir with a real-schema catalog database; returns the
+    data_dir. WAL/SHM sidecars are added by the tests that need them."""
+    data_dir = tmp_path / name
+    data_dir.mkdir()
+    _make_catalog_db(data_dir / "imagevault.db", [], [])
+    return data_dir
+
+
+def _db_bytes(data_dir: Path) -> int:
+    """Actual size of the catalog database file (SQLite decides it)."""
+    return (data_dir / "imagevault.db").stat().st_size
+
+
+def _wait_for_state(service: LibrarySizeService, library_id: str, metric: str,
+                    states, timeout: float = 10.0) -> dict:
+    deadline = time.monotonic() + timeout
+    block = None
+    while time.monotonic() < deadline:
+        block = service.snapshot(library_id)[metric]
+        if block["state"] in states:
+            return block
+        time.sleep(0.05)
+    raise AssertionError(f"state did not reach {states}: {block}")
+
+
+def test_full_volume_source_service_and_total(tmp_path):
+    """Категории A, B и В: исходные считаются по каталогу, служебные —
+    обходом data_dir, полный объём — их сумма без двойного учёта."""
+    service = LibrarySizeService()
+    data_dir = _make_service_library(tmp_path)
+    volume = tmp_path / "photos"
+    (volume / "sub").mkdir(parents=True)
+    (volume / "a.jpg").write_bytes(b"\0" * 1000)
+    (volume / "sub" / "b.jpg").write_bytes(b"\0" * 2000)
+    _make_catalog_db(
+        data_dir / "imagevault.db",
+        volumes=[("v1", str(volume), "online")],
+        images=[("i1", "v1", "a.jpg", "ok"),
+                ("i2", "v1", "sub/b.jpg", "ok")],
+    )
+    # Service data beyond the database itself.
+    thumbs = data_dir / "thumbnails" / "ab"
+    thumbs.mkdir(parents=True)
+    (thumbs / "abcd.webp").write_bytes(b"\0" * 50)
+    (data_dir / "backups").mkdir()
+    (data_dir / "backups" / "snap.zip").write_bytes(b"\0" * 700)
+    (data_dir / "logs").mkdir()
+    (data_dir / "logs" / "imagevault.log").write_bytes(b"\0" * 30)
+    nested = data_dir / "cache" / "deep"
+    nested.mkdir(parents=True)
+    (nested / "blob.bin").write_bytes(b"\0" * 20)
+    db_size = _db_bytes(data_dir)
+
+    block = service.measure_full("lib1", data_dir)
+
+    assert block["state"] == "ok"
+    cached = block["cached"]
+    assert cached["metric"] == "full"
+    # A: только зарегистрированные оригиналы, точные размеры.
+    assert cached["source_bytes"] == 3000
+    # B: всё содержимое data_dir: база, 50 миниатюры,
+    #    700 резервная копия, 30 журнал, 20 вложенный кэш.
+    assert cached["service_bytes"] == db_size + 800
+    # В: сумма без двойного учёта.
+    assert cached["bytes_total"] == 3000 + db_size + 800
+    assert cached["files_count"] == 2 + 5
+    assert cached["missing_files"] == 0
+    assert cached["duplicates"] == {"files_count": 0, "bytes": 0}
+    assert cached["components"] == {
+        "database": db_size, "thumbnails": 50, "backups": 700,
+        "logs": 30, "other": 20,
+    }
+    assert cached["errors_count"] == 0
+    assert cached["computed_at"]
+    # Связанные метрики заполнены согласованно.
+    snapshot = service.snapshot("lib1")
+    assert snapshot["source"]["state"] == "ok"
+    assert snapshot["source"]["cached"]["bytes_total"] == 3000
+    assert snapshot["thumbnails"]["state"] == "ok"
+    assert snapshot["thumbnails"]["cached"]["bytes_total"] == 50
+    assert snapshot["full"]["cached"]["bytes_total"] == 3000 + db_size + 800
+
+
+def test_empty_library_zero_source(tmp_path):
+    """Пустая библиотека: ноль исходных, полный объём = служебные."""
+    service = LibrarySizeService()
+    data_dir = _make_service_library(tmp_path)
+    db_size = _db_bytes(data_dir)
+
+    block = service.measure_full("lib1", data_dir)
+
+    assert block["state"] == "ok"
+    cached = block["cached"]
+    assert cached["source_bytes"] == 0
+    assert cached["files_count"] == 1  # только база данных
+    assert cached["bytes_total"] == cached["service_bytes"] == db_size
+    assert cached["missing_files"] == 0
+    snapshot = service.snapshot("lib1")
+    assert snapshot["source"]["cached"]["bytes_total"] == 0
+    assert snapshot["source"]["cached"]["files_count"] == 0
+
+
+def test_missing_original_excluded_and_counted(tmp_path):
+    """Отсутствующий оригинал не входит в объём, но учитывается
+    отдельно (missing_files)."""
+    service = LibrarySizeService()
+    data_dir = _make_service_library(tmp_path)
+    volume = tmp_path / "photos"
+    volume.mkdir()
+    (volume / "here.jpg").write_bytes(b"\0" * 300)
+    _make_catalog_db(
+        data_dir / "imagevault.db",
+        volumes=[("v1", str(volume), "online")],
+        images=[("i1", "v1", "here.jpg", "ok"),
+                ("i2", "v1", "gone.jpg", "missing")],
+    )
+
+    block = service.measure_full("lib1", data_dir)
+
+    assert block["state"] == "ok"
+    cached = block["cached"]
+    assert cached["source_bytes"] == 300
+    assert cached["missing_files"] == 1
+    # 1 существующий оригинал + 1 файл служебных (база данных).
+    assert cached["files_count"] == 1 + 1
+
+
+def test_inaccessible_file_is_partial_not_fatal(tmp_path, monkeypatch):
+    """Ошибка доступа к одному файлу не обрывает расчёт: частичный
+    результат с точными остальными суммами."""
+    service = LibrarySizeService()
+    data_dir = _make_service_library(tmp_path)
+    volume = tmp_path / "photos"
+    volume.mkdir()
+    (volume / "good.jpg").write_bytes(b"\0" * 400)
+    (volume / "locked.jpg").write_bytes(b"\0" * 900)
+    _make_catalog_db(
+        data_dir / "imagevault.db",
+        volumes=[("v1", str(volume), "online")],
+        images=[("i1", "v1", "good.jpg", "ok"),
+                ("i2", "v1", "locked.jpg", "ok")],
+    )
+
+    real_stat = os.stat
+
+    def failing_stat(path, **kwargs):
+        if Path(path).name == "locked.jpg":
+            raise PermissionError(13, "access denied")
+        return real_stat(path, **kwargs)
+
+    monkeypatch.setattr(sizes_module.os, "stat", failing_stat)
+    block = service.measure_full("lib1", data_dir)
+
+    assert block["state"] == "partial"
+    cached = block["cached"]
+    assert cached["status"] == "partial"
+    assert cached["errors_count"] == 1
+    # Остальные файлы посчитаны точно; недоступный не обнулил всё.
+    assert cached["source_bytes"] == 400
+    assert cached["bytes_total"] == 400 + _db_bytes(data_dir)
+    assert snapshot_state(service, "lib1") == "partial"
+
+
+def snapshot_state(service: LibrarySizeService, library_id: str) -> str:
+    return service.snapshot(library_id)["full"]["state"]
+
+
+def test_unavailable_volume_disk_is_reported(tmp_path):
+    """Недоступный носитель (том offline / диск недоступен): его файлы
+    не входят в объём, учитываются как отсутствующие, а том помечен в
+    unavailable_volumes — итог не выглядит «просто нулём»."""
+    service = LibrarySizeService()
+    data_dir = _make_service_library(tmp_path)
+    missing_anchor = tmp_path / "offline_drive"  # never created
+    _make_catalog_db(
+        data_dir / "imagevault.db",
+        volumes=[("v1", str(missing_anchor), "offline")],
+        images=[("i1", "v1", "a.jpg", "ok")],
+    )
+
+    block = service.measure_full("lib1", data_dir)
+
+    cached = block["cached"]
+    assert cached["source_bytes"] == 0
+    assert cached["missing_files"] == 1
+    assert cached["unavailable_volumes"] == [str(missing_anchor)]
+    assert block["state"] == "ok"
+
+
+def test_wal_and_shm_counted_in_database_component(tmp_path):
+    """SQLite с существующими WAL/SHM: они входят в служебный объём
+    в компоненте database."""
+    service = LibrarySizeService()
+    data_dir = _make_service_library(tmp_path)
+    (data_dir / "imagevault.db-wal").write_bytes(b"\0" * 10)
+    (data_dir / "imagevault.db-shm").write_bytes(b"\0" * 5)
+    db_size = _db_bytes(data_dir)
+
+    block = service.measure_full("lib1", data_dir)
+
+    # Точные размеры после расчёта: read-only открытие каталога может
+    # изменить размер shm (SQLite «обнаруживает» WAL-файл), а обход
+    # видит фактическое состояние файлов на момент расчёта; после
+    # расчёта файлы больше не трогаются.
+    wal_size = (data_dir / "imagevault.db-wal").stat().st_size
+    shm_size = (data_dir / "imagevault.db-shm").stat().st_size
+    assert wal_size >= 10 and shm_size >= 5
+    cached = block["cached"]
+    assert cached["components"]["database"] == db_size + wal_size + shm_size
+    assert cached["service_bytes"] == db_size + wal_size + shm_size
+
+
+def test_backups_and_thumbnails_components(tmp_path):
+    """Резервные копии и миниатюры попадают в свои компоненты;
+    метрика thumbnails согласована с обходом."""
+    service = LibrarySizeService()
+    data_dir = _make_service_library(tmp_path)
+    thumbs = data_dir / "thumbnails" / "ff"
+    thumbs.mkdir(parents=True)
+    (thumbs / "face.webp").write_bytes(b"\0" * 40)
+    (data_dir / "backups").mkdir()
+    (data_dir / "backups" / "pre.db").write_bytes(b"\0" * 120)
+
+    block = service.measure_full("lib1", data_dir)
+
+    cached = block["cached"]
+    assert cached["components"]["thumbnails"] == 40
+    assert cached["components"]["backups"] == 120
+    assert service.snapshot("lib1")["thumbnails"]["cached"]["bytes_total"] == 40
+
+
+def test_nested_directories_are_walked(tmp_path):
+    """Вложенные каталоги обходятся на всю глубину."""
+    service = LibrarySizeService()
+    data_dir = _make_service_library(tmp_path)
+    deep = data_dir / "a" / "b" / "c" / "d"
+    deep.mkdir(parents=True)
+    (deep / "file.bin").write_bytes(b"\0" * 7)
+
+    block = service.measure_full("lib1", data_dir)
+
+    assert block["cached"]["components"]["other"] == 7
+    assert block["cached"]["service_bytes"] == _db_bytes(data_dir) + 7
+
+
+def test_original_inside_data_dir_counted_once(tmp_path):
+    """Двойной учёт: оригинал, физически лежащий внутри data_dir,
+    учитывается один раз и относится к исходным данным."""
+    service = LibrarySizeService()
+    data_dir = _make_service_library(tmp_path)
+    # Том зарегистрирован прямо внутри каталога библиотеки.
+    (data_dir / "photo.jpg").write_bytes(b"\0" * 5000)
+    _make_catalog_db(
+        data_dir / "imagevault.db",
+        volumes=[("v1", str(data_dir), "online")],
+        images=[("i1", "v1", "photo.jpg", "ok")],
+    )
+
+    block = service.measure_full("lib1", data_dir)
+
+    cached = block["cached"]
+    db_size = _db_bytes(data_dir)
+    # Файл посчитан в исходных и исключён из служебных.
+    assert cached["source_bytes"] == 5000
+    assert cached["service_bytes"] == db_size  # только база данных
+    assert cached["bytes_total"] == 5000 + db_size  # без двойного учёта 5000
+    assert cached["duplicates"] == {"files_count": 1, "bytes": 5000}
+
+
+def test_partial_result_is_not_presented_as_ok(tmp_path, monkeypatch):
+    """Частичный результат не выдаётся за актуальный «ок»: состояние
+    partial, кэш свежий, но со статусом partial."""
+    service = LibrarySizeService()
+    data_dir = _make_service_library(tmp_path)
+    volume = tmp_path / "photos"
+    volume.mkdir()
+    (volume / "a.jpg").write_bytes(b"\0" * 10)
+    _make_catalog_db(
+        data_dir / "imagevault.db",
+        volumes=[("v1", str(volume), "online")],
+        images=[("i1", "v1", "a.jpg", "ok")],
+    )
+
+    real_walk = sizes_module._walk_data_dir
+
+    def failing_walk(dd, source_keys, cancel_event=None):
+        walk = real_walk(dd, source_keys, cancel_event)
+        walk["errors_count"] += 1
+        walk["errors"].append("синтетическая ошибка обхода")
+        return walk
+
+    monkeypatch.setattr(sizes_module, "_walk_data_dir", failing_walk)
+    block = service.measure_full("lib1", data_dir)
+
+    assert block["state"] == "partial"
+    assert block["cached"]["status"] == "partial"
+    assert block["cached"]["stale"] is False
+    assert block["last_attempt"]["status"] == "partial"
+
+
+def test_recompute_replaces_previous_result(tmp_path):
+    """Повторный расчёт заменяет предыдущий результат; computed_at
+    относится к последнему УСПЕШНОМУ расчёту."""
+    service = LibrarySizeService()
+    data_dir = _make_service_library(tmp_path)
+    db_size = _db_bytes(data_dir)
+    first = service.measure_full("lib1", data_dir)
+    assert first["cached"]["service_bytes"] == db_size
+
+    (data_dir / "extra.bin").write_bytes(b"\0" * 250)
+    second = service.measure_full("lib1", data_dir)
+
+    assert second["state"] == "ok"
+    assert second["cached"]["service_bytes"] == db_size + 250
+    assert second["cached"]["computed_at"] >= first["cached"]["computed_at"]
+    final = service.snapshot("lib1")["full"]
+    assert final["cached"]["service_bytes"] == db_size + 250
+
+
+def test_single_task_slot_and_running_state(tmp_path, monkeypatch):
+    """Один слот на библиотеку: пока расчёт идёт, второй запрос ничего
+    не запускает и получает состояние running."""
+    service = LibrarySizeService()
+    data_dir = _make_service_library(tmp_path)
+    real_measure = sizes_module._measure_full
+    gate = threading.Event()
+    started = threading.Event()
+    calls: list[str] = []
+
+    def gated(library_id, dd, cancel_event=None):
+        calls.append(library_id)
+        started.set()
+        assert gate.wait(timeout=10)
+        return real_measure(library_id, dd, cancel_event)
+
+    monkeypatch.setattr(sizes_module, "_measure_full", gated)
+
+    first = service.start_recompute("lib1", data_dir)
+    assert started.wait(timeout=10)
+    assert first["state"] == "running"
+    assert first["running"]["seq"] == 1
+
+    # Второй запрос во время выполнения: слот занят, новый расчёт
+    # не запускается.
+    second = service.start_recompute("lib1", data_dir)
+    assert second["state"] == "running"
+    gate.set()
+
+    final = _wait_for_state(service, "lib1", "full", ("ok", "partial", "error"))
+    assert final["state"] == "ok"
+    assert calls == ["lib1"]  # ровно один расчёт
+
+
+def test_cancelled_recompute_keeps_previous_result(tmp_path, monkeypatch):
+    """Прерванный расчёт: предыдущий результат сохраняется (не обнуляется
+    и не устаревает), попытка фиксируется как cancelled."""
+    service = LibrarySizeService()
+    data_dir = _make_service_library(tmp_path)
+    first = service.measure_full("lib1", data_dir)
+    assert first["state"] == "ok"
+
+    started = threading.Event()
+
+    def gated(library_id, dd, cancel_event=None):
+        started.set()
+        assert cancel_event.wait(timeout=10)
+        return None, None, None, None, True  # cancelled
+
+    monkeypatch.setattr(sizes_module, "_measure_full", gated)
+    block = service.start_recompute("lib1", data_dir)
+    assert block["state"] == "running"
+    assert started.wait(timeout=10)
+    assert service.cancel_recompute("lib1") is True
+
+    # Ждём именно фиксации отменённой попытки: state может оставаться
+    # "ok" всё время (предыдущий результат валиден).
+    final = None
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        final = service.snapshot("lib1")["full"]
+        attempt = final["last_attempt"]
+        if attempt and attempt["status"] == "cancelled":
+            break
+        time.sleep(0.05)
+    assert final["last_attempt"]["status"] == "cancelled"
+    assert final["state"] == "ok"  # предыдущий результат пережил отмену
+    assert final["cached"]["stale"] is False
+    assert final["cached"]["service_bytes"] == first["cached"]["service_bytes"]
+
+
+def test_locked_library_refuses_full_computation(tmp_path):
+    service = LibrarySizeService()
+    data_dir = _make_service_library(tmp_path)
+
+    service.lock("lib1")
+    with pytest.raises(SizeLockedError):
+        service.measure_full("lib1", data_dir)
+    with pytest.raises(SizeLockedError):
+        service.start_recompute("lib1", data_dir)
+    service.unlock("lib1")
+
+    assert service.measure_full("lib1", data_dir)["state"] == "ok"
+
+
+def test_zero_and_large_values_are_exact(tmp_path, monkeypatch):
+    """Нулевые и очень большие значения: точные байты без переполнений
+    и отрицательных итогов. Большие размеры задаются подменой stat
+    (диск тестов может не выдержать реальный 3-ТБ файл)."""
+    service = LibrarySizeService()
+    data_dir = _make_service_library(tmp_path)
+    volume = tmp_path / "photos"
+    volume.mkdir()
+    (volume / "huge.jpg").write_bytes(b"\0" * 10)
+    (volume / "empty.jpg").write_bytes(b"")  # ровно ноль байт
+    _make_catalog_db(
+        data_dir / "imagevault.db",
+        volumes=[("v1", str(volume), "online")],
+        images=[("i1", "v1", "huge.jpg", "ok"),
+                ("i2", "v1", "empty.jpg", "ok")],
+    )
+    db_size = _db_bytes(data_dir)
+    huge_key = os.path.normcase(str(volume / "huge.jpg"))
+    real_stat = os.stat
+
+    def fake_stat(path, **kwargs):
+        st = real_stat(path, **kwargs)
+        if os.path.normcase(str(path)) == huge_key:
+            # 3 ТБ логического размера; остальное поле — настоящее.
+            return type("S", (), {"st_size": 3 * 1024 ** 4,
+                                  "st_mode": st.st_mode})()
+        return st
+
+    monkeypatch.setattr(sizes_module.os, "stat", fake_stat)
+    block = service.measure_full("lib1", data_dir)
+
+    cached = block["cached"]
+    assert cached["source_bytes"] == 3 * 1024 ** 4  # empty.jpg добавляет 0
+    assert cached["bytes_total"] == 3 * 1024 ** 4 + db_size
+    assert cached["missing_files"] == 0
+    assert cached["source_bytes"] >= 0
+
+
+def test_http_size_full_endpoint_contract(tmp_path):
+    """POST /libraries/size/full запускает фоновый расчёт и не выполняет
+    его синхронно; результат читается из memory-only GET."""
+    registry = _make_registry(tmp_path)
+    item, data_dir = _register_library(registry, tmp_path, "Archiv", db_size=1000)
+    _make_catalog_db(data_dir / "imagevault.db", [], [])
+    # Каталог создан поверх файла-заглушки: ожидаемый полный объём —
+    # фактический размер единственного файла data_dir (wal/shm нет).
+    expected_total = (data_dir / "imagevault.db").stat().st_size
+    manager = WorkerManager(registry)
+    server, thread, base = _start_manager_server(manager)
+    try:
+        # Запуск фонового расчёта: 200, состояние running/ok, без
+        # ожидания результата в ответе.
+        status, payload = _http(base, "/libraries/size/full",
+                                {"library_id": item["id"]})
+        assert status == 200
+        assert payload["full"]["state"] in ("running", "ok")
+
+        # Результат появляется в memory-only снимке.
+        block = _wait_for_state(manager.size_service, item["id"], "full",
+                                ("ok", "partial", "error"))
+        assert block["state"] == "ok"
+        status, payload = _http(base, f"/libraries/size?library_id={item['id']}")
+        assert status == 200
+        assert set(payload) == set(METRICS)
+        assert payload["full"]["cached"]["bytes_total"] == expected_total
+
+        # Неизвестная библиотека и пустой запрос — 409.
+        status, payload = _http(base, "/libraries/size/full",
+                                {"library_id": "nope"})
+        assert status == 409
+        status, payload = _http(base, "/libraries/size/full", {})
+        assert status == 409
+
+        # Заблокированная библиотека — 409 size_locked.
+        manager.size_service.lock(item["id"])
+        status, payload = _http(base, "/libraries/size/full",
+                                {"library_id": item["id"]})
+        assert status == 409
+        assert payload["kind"] == "size_locked"
+        manager.size_service.unlock(item["id"])
     finally:
         server.shutdown()
         thread.join(timeout=5)

@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,10 @@ PORT_BUSY_EXIT_CODE = 71
 # for /health to appear before declaring the first manager stuck.
 MANAGER_JOIN_WAIT_SECONDS = 30.0
 MANAGER_JOIN_POLL_SECONDS = 0.5
+# Stage 2 (PR B): while a worker runs, its job queue is polled this often;
+# a newly completed scan triggers a background size recomputation.
+SCAN_WATCH_INTERVAL_SECONDS = 10.0
+SCAN_KINDS = ("scan_root",)
 
 
 class ManagerError(RuntimeError):
@@ -261,6 +266,9 @@ class WorkerManager:
         # PR A (size metrics stage 1): in-memory size cache; the library
         # lock hooks arrive in stage 2 (PR B).
         self.size_service = LibrarySizeService()
+        # Stage 2 (PR B): scan-completion watcher (see _start_scan_watch).
+        self._scan_stop = threading.Event()
+        self._scan_watch_thread: threading.Thread | None = None
 
     @staticmethod
     def _validate_library_directory(data_dir: Path) -> None:
@@ -423,6 +431,7 @@ class WorkerManager:
                     self.process, self.library, self.port = process, library, port
                     self.registry.mark_used(library_id)
                     log.info("Worker started: library=%s pid=%s port=%s", library_id, process.pid, port)
+                    self._start_scan_watch()
                     return self.status()
                 time.sleep(0.2)
             else:
@@ -530,24 +539,30 @@ class WorkerManager:
         with self._operation_lock:
             if self.registry.get(library_id) is None:
                 raise ManagerError(f"Unknown library id: {library_id}")
-            if (
-                self.process is not None
-                and self.process.poll() is None
-                and self.library
-                and self.library["id"] == library_id
-            ):
-                # Stops the worker; raises ManagerError (registry untouched)
-                # when the worker survives terminate/kill.
-                self._stop_unlocked()
+            # Stage 2 (PR B): the library is locked for size work for the
+            # whole operation; a running background walk is cancelled.
+            self.size_service.lock(library_id)
             try:
-                item = self.registry.forget(library_id)
-            except KeyError:
-                raise ManagerError(f"Unknown library id: {library_id}") from None
-            log.info(
-                "Unregistered library from the registry: %s (id=%s), files kept",
-                item.get("name"), library_id,
-            )
-            return {"unregistered": True, "files_kept": True, "library": item}
+                if (
+                    self.process is not None
+                    and self.process.poll() is None
+                    and self.library
+                    and self.library["id"] == library_id
+                ):
+                    # Stops the worker; raises ManagerError (registry untouched)
+                    # when the worker survives terminate/kill.
+                    self._stop_unlocked()
+                try:
+                    item = self.registry.forget(library_id)
+                except KeyError:
+                    raise ManagerError(f"Unknown library id: {library_id}") from None
+                log.info(
+                    "Unregistered library from the registry: %s (id=%s), files kept",
+                    item.get("name"), library_id,
+                )
+                return {"unregistered": True, "files_kept": True, "library": item}
+            finally:
+                self.size_service.unlock(library_id)
 
     def open_folder(self, library_id: str, confirm_name: str) -> dict:
         """Reveal-and-delete flow (PR #60, re-scoped by owner review).
@@ -566,77 +581,88 @@ class WorkerManager:
             library = self.registry.get(library_id)
             if library is None:
                 raise ManagerError(f"Unknown library id: {library_id}")
-            if not isinstance(confirm_name, str) or confirm_name != library["name"]:
-                # Exact match, no normalisation (PR #60 review C): the
-                # handler already rejects blank values; here surrounding
-                # whitespace counts as a mismatch.
-                raise ManagerError(
-                    f"confirm_name must be exactly the library name: {library['name']!r}"
-                )
-            data_dir = Path(library["data_dir"])  # trusted registry path only
-            other_dirs = [
-                Path(item["data_dir"])
-                for item in self.registry.list_libraries()
-                if item["id"] != library_id
-            ]
-            # Safety and eligibility are verified BEFORE the worker is
-            # stopped or anything is opened; a refusal changes nothing.
-            refusal = delete_refusal(data_dir, other_dirs)
-            if refusal is not None:
-                raise LibrarySafetyError(refusal)
-            # Stop the worker this manager owns; a failed stop aborts.
-            if (
-                self.process is not None
-                and self.process.poll() is None
-                and self.library
-                and self.library["id"] == library_id
-            ):
-                self._stop_unlocked()
-            # Fail-closed foreign DB lock check (PR #60 review A): an
-            # undecidable lock state refuses instead of assuming the
-            # owner is gone.
-            lock_state, lock_pid = classify_lock_owner(data_dir / "imagevault.db.lock")
-            if lock_state in ("unreadable", "empty", "invalid"):
-                raise ManagerError(
-                    f"Состояние lock-файла базы данных не удалось достоверно "
-                    f"определить ({lock_state}); действие запрещено до выяснения."
-                )
-            # Every detected owner goes through the fail-closed liveness
-            # check (final review, point 2): the manager's own pid in the
-            # lock is NOT an exception — the manager and its worker are
-            # different processes, so a manager pid proves nothing about
-            # the worker's lock.
-            if lock_state == "owner":
-                liveness = pid_alive_fail_closed(lock_pid)
-                if liveness == "alive":
-                    raise ManagerError(
-                        f"Каталог библиотеки занят другим процессом ImageVault "
-                        f"(pid {lock_pid}). Остановите его и повторите."
-                    )
-                if liveness == "unknown":
-                    raise ManagerError(
-                        f"Состояние процесса-владельца базы данных (pid {lock_pid}) "
-                        "не удалось достоверно определить; действие запрещено до выяснения."
-                    )
-                # "dead": stale lock file — the action may proceed.
+            # Stage 2 (PR B): the library is locked for size work for the
+            # whole operation; a running background walk is cancelled.
+            self.size_service.lock(library_id)
             try:
-                _open_in_file_manager(data_dir)
-            except OSError as exc:
-                raise ManagerError(
-                    f"Не удалось открыть папку в файловом менеджере: {exc}. "
-                    f"Путь: {data_dir}. Запись в реестре не изменена."
-                ) from exc
-            log.info(
-                "Opened library %s at %s in the file manager for manual "
-                "deletion (id=%s); registry entry kept",
-                library.get("name"), data_dir, library_id,
+                return self._open_folder_unlocked(library_id, library,
+                                                  confirm_name)
+            finally:
+                self.size_service.unlock(library_id)
+
+    def _open_folder_unlocked(self, library_id: str, library: dict,
+                              confirm_name: str) -> dict:
+        if not isinstance(confirm_name, str) or confirm_name != library["name"]:
+            # Exact match, no normalisation (PR #60 review C): the
+            # handler already rejects blank values; here surrounding
+            # whitespace counts as a mismatch.
+            raise ManagerError(
+                f"confirm_name must be exactly the library name: {library['name']!r}"
             )
-            return {
-                "opened": True,
-                "files_kept": True,
-                "library": library,
-                "path": str(data_dir),
-            }
+        data_dir = Path(library["data_dir"])  # trusted registry path only
+        other_dirs = [
+            Path(item["data_dir"])
+            for item in self.registry.list_libraries()
+            if item["id"] != library_id
+        ]
+        # Safety and eligibility are verified BEFORE the worker is
+        # stopped or anything is opened; a refusal changes nothing.
+        refusal = delete_refusal(data_dir, other_dirs)
+        if refusal is not None:
+            raise LibrarySafetyError(refusal)
+        # Stop the worker this manager owns; a failed stop aborts.
+        if (
+            self.process is not None
+            and self.process.poll() is None
+            and self.library
+            and self.library["id"] == library_id
+        ):
+            self._stop_unlocked()
+        # Fail-closed foreign DB lock check (PR #60 review A): an
+        # undecidable lock state refuses instead of assuming the
+        # owner is gone.
+        lock_state, lock_pid = classify_lock_owner(data_dir / "imagevault.db.lock")
+        if lock_state in ("unreadable", "empty", "invalid"):
+            raise ManagerError(
+                f"Состояние lock-файла базы данных не удалось достоверно "
+                f"определить ({lock_state}); действие запрещено до выяснения."
+            )
+        # Every detected owner goes through the fail-closed liveness
+        # check (final review, point 2): the manager's own pid in the
+        # lock is NOT an exception — the manager and its worker are
+        # different processes, so a manager pid proves nothing about
+        # the worker's lock.
+        if lock_state == "owner":
+            liveness = pid_alive_fail_closed(lock_pid)
+            if liveness == "alive":
+                raise ManagerError(
+                    f"Каталог библиотеки занят другим процессом ImageVault "
+                    f"(pid {lock_pid}). Остановите его и повторите."
+                )
+            if liveness == "unknown":
+                raise ManagerError(
+                    f"Состояние процесса-владельца базы данных (pid {lock_pid}) "
+                    "не удалось достоверно определить; действие запрещено до выяснения."
+                )
+            # "dead": stale lock file — the action may proceed.
+        try:
+            _open_in_file_manager(data_dir)
+        except OSError as exc:
+            raise ManagerError(
+                f"Не удалось открыть папку в файловом менеджере: {exc}. "
+                f"Путь: {data_dir}. Запись в реестре не изменена."
+            ) from exc
+        log.info(
+            "Opened library %s at %s in the file manager for manual "
+            "deletion (id=%s); registry entry kept",
+            library.get("name"), data_dir, library_id,
+        )
+        return {
+            "opened": True,
+            "files_kept": True,
+            "library": library,
+            "path": str(data_dir),
+        }
 
     def status(self) -> dict:
         with self._operation_lock:
@@ -653,10 +679,64 @@ class WorkerManager:
         }
 
     def _clear_worker(self) -> None:
+        self._stop_scan_watch()
         self.process = None
         self.library = None
         self.port = None
         self._token = None
+
+    # ------------------------------------------- scan watcher (stage 2, PR B)
+
+    def _start_scan_watch(self) -> None:
+        """Start polling the worker's job queue while it runs; a newly
+        completed scan triggers a background size recomputation so the
+        metrics never present pre-scan data as current."""
+        self._scan_stop = threading.Event()
+        thread = threading.Thread(target=self._scan_watch_loop,
+                                  name="iv-size-scan-watch", daemon=True)
+        thread.start()
+        self._scan_watch_thread = thread
+
+    def _stop_scan_watch(self) -> None:
+        stop = getattr(self, "_scan_stop", None)
+        if stop is not None:
+            stop.set()
+        thread = getattr(self, "_scan_watch_thread", None)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        self._scan_watch_thread = None
+
+    def _scan_watch_loop(self) -> None:
+        seen: deque = deque(maxlen=500)
+        seen_set: set[str] = set()
+        seeded = False
+        while not self._scan_stop.wait(SCAN_WATCH_INTERVAL_SECONDS):
+            process, port, library = self.process, self.port, self.library
+            if process is None or port is None or process.poll() is not None:
+                continue
+            payload = self._request(port, "/api/jobs?status=completed&limit=50")
+            if payload is None:
+                continue
+            for job in payload.get("items") or []:
+                if job.get("kind") not in SCAN_KINDS:
+                    continue
+                jid = job.get("id")
+                if not jid or jid in seen_set:
+                    continue
+                seen_set.add(jid)
+                seen.append(jid)
+                # The first observation only seeds the seen-set: scans
+                # that completed before this watcher started must not
+                # cause a recomputation storm on manager start.
+                if not seeded or library is None:
+                    continue
+                try:
+                    self.size_service.start_recompute(
+                        library["id"], Path(library["data_dir"])
+                    )
+                except (SizeLockedError, ManagerError, OSError) as exc:
+                    log.warning("size recompute after scan failed: %s", exc)
+            seeded = True
 
 
 class _ManagerHandler(BaseHTTPRequestHandler):
@@ -819,7 +899,7 @@ class _ManagerHandler(BaseHTTPRequestHandler):
         if self.path not in ("/start", "/switch", "/stop", "/libraries",
                              "/libraries/import", "/libraries/detach",
                              "/libraries/unregister", "/libraries/open-folder",
-                             "/libraries/size/db"):
+                             "/libraries/size/db", "/libraries/size/full"):
             self._send(404, {"error": "not_found"})
             return
         try:
@@ -864,6 +944,21 @@ class _ManagerHandler(BaseHTTPRequestHandler):
                     library_id.strip(), Path(library["data_dir"])
                 )
                 result = {"db": block}
+            elif self.path == "/libraries/size/full":
+                # Stage 2 (PR B): background source+full recomputation.
+                # Nothing lengthy runs in this request: the computation
+                # is registered and returns immediately; the UI reads
+                # the result from the memory-only GET /libraries/size.
+                library_id = payload.get("library_id")
+                if not isinstance(library_id, str) or not library_id.strip():
+                    raise ManagerError("library_id is required")
+                library = self.manager.registry.get(library_id.strip())
+                if library is None:
+                    raise ManagerError(f"Unknown library id: {library_id.strip()}")
+                self.manager.size_service.start_recompute(
+                    library_id.strip(), Path(library["data_dir"])
+                )
+                result = self.manager.size_service.snapshot(library_id.strip())
             elif self.path in ("/libraries", "/libraries/import"):
                 name, data_dir = payload.get("name"), payload.get("data_dir")
                 if not isinstance(name, str) or not name.strip():

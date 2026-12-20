@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 ### Added
+- Full physical library volume (size metrics, stage 2): for every registered
+  library the manager now computes three figures — source data (the logical
+  size of the registered originals, read from the catalog through a strictly
+  read-only SQLite connection and stat file by file; missing files are
+  counted separately), ImageVault service data (a walk of the whole library
+  `data_dir`: database, WAL/SHM, thumbnails, backups, logs and any other
+  service files, partitioned into components) and the full volume (the sum
+  with duplicate control: an original registered inside `data_dir` is
+  counted once and attributed to the source data). The computation runs in
+  the background with one task slot per library (`POST
+  /libraries/size/full`), under the same per-library generation guard,
+  stale-preserving failure semantics and cancellation as stage 1; per-file
+  errors produce a `partial` state that is never presented as fully
+  accurate. The manager recomputes automatically after a completed library
+  scan; `open_folder`/`unregister` lock the library for size work. The
+  manager UI shows the three values, the calculation time and the state on
+  every library card. Sizes are logical file sizes, not guaranteed
+  on-disk usage.
 - Standard library home directory (PR #59): `%USERPROFILE%\ImageVault.lib` on Windows and
   `~/.imagevault-lib` on POSIX (override: `IMAGEVAULT_LIBRARY_HOME`). New libraries are
   pre-filled inside the home container by the manager UI; the container itself is not a
