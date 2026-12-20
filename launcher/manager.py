@@ -20,8 +20,19 @@ from urllib.parse import parse_qs, urlparse
 from config import load_config
 from core.process_lock import classify_lock_owner, lock_owner_pid, pid_alive_fail_closed
 from launcher.delete import delete_refusal
-from launcher.home import default_library_home, ensure_home, validate_library_location
+from launcher.home import (
+    default_library_home,
+    ensure_home,
+    program_default_library_home,
+    validate_library_location,
+)
 from launcher.registry import LibraryRegistry
+from launcher.settings import (
+    clear_library_home,
+    get_library_home,
+    set_library_home,
+    settings_path,
+)
 from launcher.sizes import LibrarySizeService, SizeLockedError
 
 log = logging.getLogger("imagevault.manager")
@@ -688,7 +699,7 @@ class _ManagerHandler(BaseHTTPRequestHandler):
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Access-Control-Max-Age", "600")
         self.send_header("Content-Length", "0")
@@ -741,6 +752,16 @@ class _ManagerHandler(BaseHTTPRequestHandler):
             self._send(200, {
                 "libraries": self.manager.registry.list_libraries(),
                 "home_dir": str(default_library_home()),
+            })
+        elif self.path == "/settings":
+            # Этап 1: настройки корневого контейнера. Действующий путь —
+            # settings.json > IMAGEVAULT_LIBRARY_HOME > вычисляемый
+            # стандартный путь от каталога программы (launcher.home).
+            self._send(200, {
+                "library_home": str(default_library_home()),
+                "is_custom": get_library_home() is not None,
+                "standard_home": str(program_default_library_home()),
+                "settings_file": str(settings_path()),
             })
         elif urlparse(self.path).path == "/libraries/size":
             # PR A (size metrics stage 1): memory-only snapshot of the size
@@ -904,6 +925,61 @@ class _ManagerHandler(BaseHTTPRequestHandler):
         except (ManagerError, ValueError, OSError) as exc:
             self._send(409, {"error": str(exc)})
 
+    def do_PUT(self) -> None:
+        # Этап 1: смена корневого контейнера библиотек.
+        # {"library_home": "<абсолютный путь>"} — сохранить пользовательский
+        # путь; {"library_home": null} — «восстановить стандартный путь».
+        # Существующие библиотеки не затрагиваются: реестр хранит
+        # абсолютные data_dir, перенос данных не выполняется.
+        if not self._local_request():
+            self._send(403, {"error": "loopback_only"})
+            return
+        if self.path != "/settings":
+            self._send(404, {"error": "not_found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 16_384:
+                raise ManagerError("request body is too large")
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(payload, dict):
+                raise ManagerError("request body must be a JSON object")
+            if "library_home" not in payload:
+                raise ManagerError(
+                    "library_home is required: absolute path or null"
+                )
+            value = payload["library_home"]
+            if value is None:
+                clear_library_home()
+                log.info("Library home container setting cleared (standard path restored)")
+            else:
+                if not isinstance(value, str) or not value.strip():
+                    raise ManagerError(
+                        "путь контейнера должен быть абсолютным или null "
+                        "(«восстановить стандартный путь»)"
+                    )
+                path = Path(value.strip()).expanduser()
+                if not path.is_absolute():
+                    raise ManagerError(
+                        f"путь контейнера должен быть абсолютным: {value.strip()!r}"
+                    )
+                if path.exists() and not path.is_dir():
+                    raise ManagerError(
+                        f"путь контейнера не является каталогом: {path}"
+                    )
+                # Проверка допустимости и возможности использования: каталог
+                # создаётся и проверяется на запись. Молча на системный диск
+                # не переключается (спецификация этапа 1, п. 2.6).
+                ensure_home(path)
+                set_library_home(path)
+                log.info("Library home container set to %s", path)
+            self._send(200, {
+                "library_home": str(default_library_home()),
+                "is_custom": get_library_home() is not None,
+            })
+        except (ManagerError, ValueError, OSError, RuntimeError) as exc:
+            self._send(409, {"error": str(exc)})
+
     def log_message(self, fmt: str, *args: Any) -> None:
         log.info("manager API: " + fmt, *args)
 
@@ -951,7 +1027,14 @@ def serve(host: str = "127.0.0.1", port: int = 8764,
         raise ValueError("the library manager may only bind to loopback")
     # №59: домашний каталог библиотек создаётся при запуске менеджера
     # (идемпотентно). Галерея без менеджера эту логику не дублирует.
-    ensure_home()
+    # Этап 1: недоступность каталога (например, Program Files без прав на
+    # запись) не останавливает менеджер — библиотеки берутся из реестра по
+    # своим абсолютным data_dir, а путь контейнера меняется через UI
+    # (PUT /settings). Понятная ошибка уходит в журнал.
+    try:
+        ensure_home()
+    except RuntimeError as exc:
+        log.error("Каталог контейнера библиотек недоступен: %s", exc)
     registry = LibraryRegistry(registry_dir)
     lock = ManagerLock(registry.directory)
 
