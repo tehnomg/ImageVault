@@ -331,6 +331,29 @@ def test_write_failure_keeps_previous_settings(tmp_path):
         os.chmod(file.parent, 0o755)
 
 
+def test_save_does_not_disturb_existing_tmp_file(tmp_path):
+    # Регрессия (замечание владельца от 20.12.2026): фиксированное имя
+    # "settings.json.tmp" не должно перезаписывать и удалять чужой
+    # (зависший после сбоя) файл с этим именем.
+    file = tmp_path / "cfg" / "settings.json"
+    file.parent.mkdir(parents=True)
+    stale = file.parent / "settings.json.tmp"
+    stale.write_text("stale control content", encoding="utf-8")
+
+    save_settings({"library_home": str(tmp_path / "custom.lib")}, file)
+
+    # новый settings.json записан (атомарно, через os.replace)
+    assert load_settings(file)["library_home"] == str(tmp_path / "custom.lib")
+    # зависший settings.json.tmp нетронут — уникальный временный файл его не тронул
+    assert stale.read_text(encoding="utf-8") == "stale control content"
+    # собственный уникальный временный файл удалён
+    leftovers = [
+        p.name for p in file.parent.iterdir()
+        if p.name not in ("settings.json", "settings.json.tmp")
+    ]
+    assert leftovers == []
+
+
 # --- HTTP-API менеджера: GET/PUT /settings ----------------------------------
 
 def _start_manager_server(tmp_path, monkeypatch):

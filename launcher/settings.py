@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 from pathlib import Path
 
 from launcher.registry import default_registry_dir
@@ -56,25 +57,41 @@ def load_settings(file: Path | None = None) -> dict:
 
 
 def save_settings(values: dict, file: Path | None = None) -> Path:
-    """Атомарная запись: временный файл в том же каталоге + os.replace.
+    """Атомарная запись: уникальный временный файл в том же каталоге + os.replace.
 
-    При сбое прежний файл остаётся нетронутым, а временный удаляется.
+    Имя временного файла уникально (``tempfile.mkstemp``): заранее
+    существующий ``settings.json.tmp`` (например, зависший после сбоя)
+    не перезаписывается и не удаляется. Запись идёт через ``os.fdopen``;
+    при отказе fdopen дескриптор закрывается явно. При сбое прежний
+    settings.json остаётся нетронутым, а собственный временный файл
+    удаляется в ``finally``.
     """
     target = Path(file) if file is not None else settings_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(target.name + ".tmp")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=target.name + ".", suffix=".tmp", dir=str(target.parent)
+    )
     try:
-        tmp.write_text(
-            json.dumps(values, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(tmp, target)
-    except OSError:
         try:
-            tmp.unlink()
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+        except OSError:
+            # fdopen упал до принятия владения дескриптором — закрываем
+            # fd сами, иначе дескриптор остаётся открытым.
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with handle:
+            handle.write(json.dumps(values, ensure_ascii=False, indent=2) + "\n")
+        os.replace(tmp_name, target)
+    finally:
+        # Собственный временный файл: при успехе уже заменён os.replace
+        # (unlink — best-effort); при сбое удаляет незавершённый tmp.
+        try:
+            os.unlink(tmp_name)
         except OSError:
             pass
-        raise
     return target
 
 
