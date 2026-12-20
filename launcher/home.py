@@ -152,7 +152,11 @@ def ensure_home(home: Path | None = None) -> Path:
     try:
         path.mkdir(parents=True, exist_ok=True)
     except FileExistsError as exc:
-        raise RuntimeError(f"library home exists but is not a directory: {path}") from exc
+        raise RuntimeError(
+            f"каталог контейнера библиотек недоступен: {path} — путь занят файлом "
+            "или не является каталогом. Выберите другое расположение: менеджер "
+            "библиотек → «Корневой контейнер библиотек» → «Изменить расположение»."
+        ) from exc
     except PermissionError as exc:
         raise RuntimeError(
             f"каталог контейнера библиотек недоступен для записи: {path}. "
@@ -166,7 +170,11 @@ def ensure_home(home: Path | None = None) -> Path:
             "«Корневой контейнер библиотек» → «Изменить расположение»."
         ) from exc
     if not path.is_dir():
-        raise RuntimeError(f"library home exists but is not a directory: {path}")
+        raise RuntimeError(
+            f"каталог контейнера библиотек недоступен: {path} — путь занят файлом "
+            "или не является каталогом. Выберите другое расположение: менеджер "
+            "библиотек → «Корневой контейнер библиотек» → «Изменить расположение»."
+        )
     _probe_writable(path)
     return path
 

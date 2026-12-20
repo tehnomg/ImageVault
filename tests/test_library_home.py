@@ -84,7 +84,7 @@ def test_ensure_home_refuses_file_at_home_path(tmp_path, monkeypatch):
     blocker = tmp_path / "home-lib"
     blocker.write_text("not a directory", encoding="utf-8")
     monkeypatch.setenv(HOME_ENV_VAR, str(blocker))
-    with pytest.raises(RuntimeError, match="not a directory"):
+    with pytest.raises(RuntimeError, match="недоступен"):
         ensure_home()
 
 

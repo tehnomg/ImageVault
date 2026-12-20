@@ -234,7 +234,7 @@ def test_probe_closes_descriptor_when_fdopen_fails(tmp_path, monkeypatch):
 def test_home_path_blocked_by_file(tmp_path):
     blocker = tmp_path / "home-lib"
     blocker.write_text("not a directory", encoding="utf-8")
-    with pytest.raises(RuntimeError, match="not a directory"):
+    with pytest.raises(RuntimeError, match="недоступен"):
         ensure_home(blocker)
 
 
