@@ -59,8 +59,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        # Acquire ownership before touching SQLite: migrations and stale-job
-        # recovery must never race another process using this database.
+        # Acquire ownership before touching SQLite: schema bootstrap and
+        # stale-job recovery must never race another process using this database.
         lock = DatabaseProcessLock(cfg.db_path)
         try:
             lock.acquire()

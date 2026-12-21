@@ -1,10 +1,10 @@
 import json, os, shutil, sys
 import pytest
 import core.scanner as scanner_mod
-from database.db import Database, REQUIRED_TABLES
+from database.db import Database, REQUIRED_TABLES, SCHEMA_VERSION
 from tests.util import register_and_scan, find_image, rescan
 
-def test_fresh_database_uses_forward_migrations(tmp_path):
+def test_fresh_database_uses_canonical_schema(tmp_path):
     db = Database(tmp_path / "x.db")
     db.init()
     tables = {
@@ -14,10 +14,10 @@ def test_fresh_database_uses_forward_migrations(tmp_path):
     }
     assert REQUIRED_TABLES <= tables
     assert db.conn().execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-    assert db.conn().execute("PRAGMA user_version").fetchone()[0] == 3
+    assert db.conn().execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     assert db.conn().execute(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_state'"
-    ).fetchone()[0] == 0
+        "SELECT COUNT(*) FROM schema_state WHERE singleton=1"
+    ).fetchone()[0] == 1
 
 
 def test_online_backup_contains_committed_database_state(tmp_path):
@@ -49,19 +49,19 @@ def test_newer_database_version_is_rejected_without_mutation(tmp_path):
     db_path = tmp_path / "newer.db"
     db = Database(db_path)
     db.init()
-    db.conn().execute("PRAGMA user_version=4")
+    db.conn().execute(f"PRAGMA user_version={SCHEMA_VERSION + 1}")
 
-    with pytest.raises(RuntimeError, match="newer than this application supports"):
+    with pytest.raises(RuntimeError, match="recreate"):
         Database(db_path).init()
 
-    assert db.conn().execute("PRAGMA user_version").fetchone()[0] == 4
+    assert db.conn().execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION + 1
 
 
 def test_old_incomplete_database_is_rejected_without_mutation(tmp_path):
     db = Database(tmp_path / "old.db")
     conn = db.conn()
     conn.execute("CREATE TABLE volumes (id TEXT PRIMARY KEY)")
-    with pytest.raises(RuntimeError, match="refusing to guess"):
+    with pytest.raises(RuntimeError, match="recreate"):
         db.init()
     assert [r["name"] for r in conn.execute("PRAGMA table_info(volumes)")] == ["id"]
 

@@ -229,7 +229,8 @@ def delete_images(conn, image_ids) -> int:
     for offset in range(0, len(ids), batch_size):
         batch = ids[offset:offset + batch_size]
         marks = ",".join("?" for _ in batch)
-        conn.execute(f"DELETE FROM images_fts WHERE image_id IN ({marks})", batch)
+        # metadata_fts rows for deleted images are removed by the
+        # AFTER DELETE trigger on image_metadata (cascade from images).
         # Queued thumbnails must not run after catalog removal. A running worker
         # gets a cancellation request and performs a post-write existence check.
         conn.execute(
@@ -349,3 +350,119 @@ def touch_session(conn, sid):
 
 def purge_expired_sessions(conn):
     conn.execute("DELETE FROM auth_sessions WHERE expires_at < ?", (utcnow(),))
+
+# ---------------------------------------------------------------------------
+# Metadata infrastructure (stage A1): sources, projections, conflicts.
+# Raw-bytes storage itself lives in core/metadata/store.py.
+# ---------------------------------------------------------------------------
+
+_METADATA_SOURCE_TABLE = {
+    "image": "image_metadata_sources",
+    "video": "video_metadata_sources",
+}
+
+_PROJECTION_TABLE = {"image": "image_metadata", "video": "video_metadata"}
+_CONFLICT_TABLE = {"image": "image_metadata_conflicts", "video": "video_metadata_conflicts"}
+_PROJECTION_MEDIA_COL = {"image": "image_id", "video": "video_id"}
+
+_PROJECTION_COLS = [
+    "prompt", "negative_prompt", "seed_text", "seed_int", "steps", "cfg_scale",
+    "resolution_width", "resolution_height", "model", "model_provider",
+    "generator_application", "exif_software", "origin_marker", "settings_version",
+    "generated_at", "captured_at", "modified_at", "container_created_at",
+    "filesystem_created_at", "filesystem_time_kind", "sort_date", "sort_date_source",
+    "batch_size", "loras_json", "extra_json", "field_sources_json",
+    "parser_name", "parser_version",
+]
+
+
+def insert_metadata_source(conn, media, row: dict) -> str:
+    row = dict(row)
+    row.setdefault("id", uuid.uuid4().hex)
+    table = _METADATA_SOURCE_TABLE[media]
+    cols = list(row.keys())
+    conn.execute(
+        f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join('?'*len(cols))})",
+        [row[k] for k in cols])
+    return row["id"]
+
+
+def list_metadata_sources(conn, media, media_id):
+    table = _METADATA_SOURCE_TABLE[media]
+    col = _PROJECTION_MEDIA_COL[media]
+    return _rows(conn.execute(
+        f"SELECT * FROM {table} WHERE {col}=? ORDER BY source_type, locator, occurrence",
+        (media_id,)))
+
+
+def get_metadata_source(conn, media, sid):
+    table = _METADATA_SOURCE_TABLE[media]
+    return _row(conn.execute(f"SELECT * FROM {table} WHERE id=?", (sid,)).fetchone())
+
+
+def set_metadata_source_status(conn, media, sid, source_status, checked_at=None):
+    table = _METADATA_SOURCE_TABLE[media]
+    conn.execute(f"UPDATE {table} SET source_status=?, checked_at=? WHERE id=?",
+                 (source_status, checked_at or utcnow(), sid))
+
+
+def set_metadata_source_parse(conn, media, sid, parse_status,
+                              parser_name=None, parser_version=None):
+    table = _METADATA_SOURCE_TABLE[media]
+    conn.execute(
+        f"UPDATE {table} SET parse_status=?, parser_name=?, parser_version=? WHERE id=?",
+        (parse_status, parser_name, parser_version, sid))
+
+
+def upsert_image_metadata(conn, row: dict):
+    _upsert_projection(conn, "image", row)
+
+
+def upsert_video_metadata(conn, row: dict):
+    _upsert_projection(conn, "video", row)
+
+
+def _upsert_projection(conn, media, row: dict):
+    table = _PROJECTION_TABLE[media]
+    mcol = _PROJECTION_MEDIA_COL[media]
+    media_id = row[mcol]
+    sets = ", ".join(f"{c}=excluded.{c}" for c in _PROJECTION_COLS)
+    conn.execute(
+        f"INSERT INTO {table} ({mcol}, {', '.join(_PROJECTION_COLS)}, updated_at) "
+        f"VALUES (?, {', '.join('?'*len(_PROJECTION_COLS))}, ?) "
+        f"ON CONFLICT({mcol}) DO UPDATE SET {sets}, updated_at=excluded.updated_at",
+        [media_id] + [row.get(c) for c in _PROJECTION_COLS] + [utcnow()])
+
+
+def get_image_metadata(conn, iid):
+    return _row(conn.execute(
+        "SELECT * FROM image_metadata WHERE image_id=?", (iid,)).fetchone())
+
+
+def get_video_metadata(conn, vid):
+    return _row(conn.execute(
+        "SELECT * FROM video_metadata WHERE video_id=?", (vid,)).fetchone())
+
+
+def insert_metadata_conflict(conn, media, row: dict) -> str:
+    row = dict(row)
+    row.setdefault("id", uuid.uuid4().hex)
+    table = _CONFLICT_TABLE[media]
+    cols = list(row.keys())
+    conn.execute(
+        f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join('?'*len(cols))})",
+        [row[k] for k in cols])
+    return row["id"]
+
+
+def list_metadata_conflicts(conn, media, media_id):
+    table = _CONFLICT_TABLE[media]
+    mcol = _PROJECTION_MEDIA_COL[media]
+    return _rows(conn.execute(
+        f"SELECT * FROM {table} WHERE {mcol}=? ORDER BY detected_at, field_name",
+        (media_id,)))
+
+
+def set_metadata_conflict_status(conn, media, cid, status):
+    table = _CONFLICT_TABLE[media]
+    conn.execute(f"UPDATE {table} SET status=? WHERE id=?", (status, cid))

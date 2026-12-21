@@ -149,6 +149,10 @@ CREATE TABLE IF NOT EXISTS videos (
   sidecar_relative_path TEXT,
   index_status          TEXT NOT NULL DEFAULT 'pending'
                         CHECK(index_status IN ('pending','indexed','failed','missing','stale')),
+  ffprobe_status        TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(ffprobe_status IN ('pending','ok','unavailable','failed')),
+  poster_status         TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(poster_status IN ('pending','ready','unavailable','failed','stale')),
   scanned_at            TEXT,
   UNIQUE(volume_id, relative_path)
 );
@@ -159,10 +163,13 @@ CREATE TABLE IF NOT EXISTS video_frames (
   relative_path TEXT NOT NULL,
   width         INTEGER,
   height        INTEGER,
-  kind          TEXT NOT NULL DEFAULT 'interval' CHECK(kind IN ('first','interval','scene','manual')),
-  description   TEXT
+  kind          TEXT NOT NULL DEFAULT 'interval'
+                CHECK(kind IN ('first','interval','scene','manual','poster')),
+  description   TEXT,
+  UNIQUE(video_id, ts_ms)
 );
 CREATE INDEX IF NOT EXISTS ix_vf_video ON video_frames(video_id, ts_ms);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_vf_poster ON video_frames(video_id) WHERE kind = 'poster';
 CREATE TABLE IF NOT EXISTS video_analyses (
   id             TEXT PRIMARY KEY,
   video_id       TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
@@ -224,11 +231,9 @@ CREATE TABLE IF NOT EXISTS settings (
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
-CREATE VIRTUAL TABLE IF NOT EXISTS images_fts USING fts5(
-  image_id UNINDEXED,
-  short_description, full_description, tags, objects, scene, style, colors, notes,
-  tokenize = "unicode61 remove_diacritics 2"
-);
+-- images_fts (legacy, never populated) is replaced by metadata_fts below:
+-- prompt search over normalized fields for both media types, kept in sync
+-- by triggers on the metadata projections (audit v2 D8).
 
 -- Authentication sessions
 CREATE TABLE IF NOT EXISTS auth_sessions (
@@ -376,3 +381,212 @@ CREATE TABLE IF NOT EXISTS schema_state (
   schema_sha256 TEXT NOT NULL CHECK(length(schema_sha256) = 64),
   created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
+
+-- ============================================================================
+-- Metadata infrastructure (Architecture Specification v1.0 §3, audit v2 D4-D8).
+-- No migrations: this section is part of the canonical schema from day one.
+-- ============================================================================
+
+-- Content-addressed raw storage for metadata sources larger than the inline
+-- threshold (256 KiB, see core/metadata/limits.py). No ref_count: garbage
+-- collection checks real references from the metadata sources tables.
+CREATE TABLE IF NOT EXISTS metadata_blobs (
+  sha256      TEXT PRIMARY KEY CHECK(length(sha256) = 64),
+  size        INTEGER NOT NULL CHECK(size > 262144),
+  status      TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','deleting')),
+  created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+CREATE TABLE IF NOT EXISTS image_metadata_sources (
+  id             TEXT PRIMARY KEY,
+  image_id       TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+  source_type    TEXT NOT NULL
+                 CHECK(source_type IN ('exif','xmp','png_text','jpeg_app','webp_meta',
+                                       'icc','a1111','comfyui_prompt','comfyui_workflow',
+                                       'sidecar_wangp','other')),
+  source_origin  TEXT NOT NULL CHECK(source_origin IN ('embedded','sidecar')),
+  locator        TEXT NOT NULL,
+  occurrence     INTEGER NOT NULL DEFAULT 0 CHECK(occurrence >= 0),
+  raw_size       INTEGER NOT NULL CHECK(raw_size >= 0),
+  raw_sha256     TEXT NOT NULL CHECK(length(raw_sha256) = 64),
+  raw_inline     BLOB,
+  blob_sha256    TEXT REFERENCES metadata_blobs(sha256) ON DELETE RESTRICT,
+  parser_name    TEXT,
+  parser_version TEXT,
+  parse_status   TEXT NOT NULL DEFAULT 'pending'
+                 CHECK(parse_status IN ('pending','ok','partial','failed',
+                                        'unsupported_format','limit_exceeded')),
+  source_status  TEXT NOT NULL DEFAULT 'ok'
+                 CHECK(source_status IN ('ok','missing','stale','failed')),
+  checked_at     TEXT,
+  created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  UNIQUE(image_id, source_type, locator, occurrence),
+  CHECK((raw_inline IS NULL) <> (blob_sha256 IS NULL))
+);
+CREATE INDEX IF NOT EXISTS ix_ims_image ON image_metadata_sources(image_id, source_status);
+CREATE INDEX IF NOT EXISTS ix_ims_blob  ON image_metadata_sources(blob_sha256);
+
+CREATE TABLE IF NOT EXISTS video_metadata_sources (
+  id             TEXT PRIMARY KEY,
+  video_id       TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+  source_type    TEXT NOT NULL
+                 CHECK(source_type IN ('mp4_tag','webm_tag','sidecar_wangp',
+                                       'comfyui_prompt','comfyui_workflow','civitai',
+                                       'comment','other')),
+  source_origin  TEXT NOT NULL CHECK(source_origin IN ('embedded','sidecar')),
+  locator        TEXT NOT NULL,
+  occurrence     INTEGER NOT NULL DEFAULT 0 CHECK(occurrence >= 0),
+  raw_size       INTEGER NOT NULL CHECK(raw_size >= 0),
+  raw_sha256     TEXT NOT NULL CHECK(length(raw_sha256) = 64),
+  raw_inline     BLOB,
+  blob_sha256    TEXT REFERENCES metadata_blobs(sha256) ON DELETE RESTRICT,
+  parser_name    TEXT,
+  parser_version TEXT,
+  parse_status   TEXT NOT NULL DEFAULT 'pending'
+                 CHECK(parse_status IN ('pending','ok','partial','failed',
+                                        'unsupported_format','limit_exceeded')),
+  source_status  TEXT NOT NULL DEFAULT 'ok'
+                 CHECK(source_status IN ('ok','missing','stale','failed')),
+  checked_at     TEXT,
+  created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  UNIQUE(video_id, source_type, locator, occurrence),
+  CHECK((raw_inline IS NULL) <> (blob_sha256 IS NULL))
+);
+CREATE INDEX IF NOT EXISTS ix_vms_video ON video_metadata_sources(video_id, source_status);
+CREATE INDEX IF NOT EXISTS ix_vms_blob  ON video_metadata_sources(blob_sha256);
+
+-- Normalized projections: one row per media item. Technical video fields
+-- stay in `videos`; projections hold generated metadata only.
+CREATE TABLE IF NOT EXISTS image_metadata (
+  image_id              TEXT PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+  prompt                TEXT,
+  negative_prompt       TEXT,
+  seed_text             TEXT,
+  seed_int              INTEGER,
+  steps                 INTEGER,
+  cfg_scale             REAL,
+  resolution_width      INTEGER,
+  resolution_height     INTEGER,
+  model                 TEXT,
+  model_provider        TEXT,
+  generator_application TEXT,
+  exif_software         TEXT,
+  origin_marker         TEXT,
+  settings_version      TEXT,
+  generated_at          TEXT,
+  captured_at           TEXT,
+  modified_at           TEXT,
+  container_created_at  TEXT,
+  filesystem_created_at TEXT,
+  filesystem_time_kind  TEXT CHECK(filesystem_time_kind IN ('creation','modification','unknown')),
+  sort_date             TEXT,
+  sort_date_source      TEXT,
+  batch_size            INTEGER,
+  loras_json            TEXT,
+  extra_json            TEXT,
+  field_sources_json    TEXT,
+  parser_name           TEXT,
+  parser_version        TEXT,
+  updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+CREATE TABLE IF NOT EXISTS video_metadata (
+  video_id              TEXT PRIMARY KEY REFERENCES videos(id) ON DELETE CASCADE,
+  prompt                TEXT,
+  negative_prompt       TEXT,
+  seed_text             TEXT,
+  seed_int              INTEGER,
+  steps                 INTEGER,
+  cfg_scale             REAL,
+  resolution_width      INTEGER,
+  resolution_height     INTEGER,
+  model                 TEXT,
+  model_provider        TEXT,
+  generator_application TEXT,
+  exif_software         TEXT,
+  origin_marker         TEXT,
+  settings_version      TEXT,
+  generated_at          TEXT,
+  captured_at           TEXT,
+  modified_at           TEXT,
+  container_created_at  TEXT,
+  filesystem_created_at TEXT,
+  filesystem_time_kind  TEXT CHECK(filesystem_time_kind IN ('creation','modification','unknown')),
+  sort_date             TEXT,
+  sort_date_source      TEXT,
+  batch_size            INTEGER,
+  loras_json            TEXT,
+  extra_json            TEXT,
+  field_sources_json    TEXT,
+  parser_name           TEXT,
+  parser_version        TEXT,
+  updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+-- Conflicts as relations between two sources for one field; raw values are
+-- never overwritten, conflicts are detected and recorded per field.
+CREATE TABLE IF NOT EXISTS image_metadata_conflicts (
+  id          TEXT PRIMARY KEY,
+  image_id    TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+  field_name  TEXT NOT NULL,
+  source_a_id TEXT NOT NULL REFERENCES image_metadata_sources(id) ON DELETE CASCADE,
+  source_b_id TEXT NOT NULL REFERENCES image_metadata_sources(id) ON DELETE CASCADE,
+  values_json TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','resolved','ignored')),
+  detected_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  UNIQUE(image_id, field_name, source_a_id, source_b_id),
+  CHECK(source_a_id < source_b_id)
+);
+CREATE INDEX IF NOT EXISTS ix_imc_image ON image_metadata_conflicts(image_id, status);
+
+CREATE TABLE IF NOT EXISTS video_metadata_conflicts (
+  id          TEXT PRIMARY KEY,
+  video_id    TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+  field_name  TEXT NOT NULL,
+  source_a_id TEXT NOT NULL REFERENCES video_metadata_sources(id) ON DELETE CASCADE,
+  source_b_id TEXT NOT NULL REFERENCES video_metadata_sources(id) ON DELETE CASCADE,
+  values_json TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','resolved','ignored')),
+  detected_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  UNIQUE(video_id, field_name, source_a_id, source_b_id),
+  CHECK(source_a_id < source_b_id)
+);
+CREATE INDEX IF NOT EXISTS ix_vmc_video ON video_metadata_conflicts(video_id, status);
+
+-- Prompt search over normalized fields only (audit v2 D8); raw workflow
+-- JSON is never indexed. Replaces the empty legacy images_fts.
+CREATE VIRTUAL TABLE IF NOT EXISTS metadata_fts USING fts5(
+  media_type      UNINDEXED,
+  media_id        UNINDEXED,
+  prompt,
+  negative_prompt,
+  model,
+  tokenize = "unicode61 remove_diacritics 2"
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_im_fts_ai AFTER INSERT ON image_metadata BEGIN
+  DELETE FROM metadata_fts WHERE media_type='image' AND media_id=NEW.image_id;
+  INSERT INTO metadata_fts(media_type, media_id, prompt, negative_prompt, model)
+    VALUES('image', NEW.image_id, NEW.prompt, NEW.negative_prompt, NEW.model);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_im_fts_au AFTER UPDATE ON image_metadata BEGIN
+  DELETE FROM metadata_fts WHERE media_type='image' AND media_id=OLD.image_id;
+  INSERT INTO metadata_fts(media_type, media_id, prompt, negative_prompt, model)
+    VALUES('image', NEW.image_id, NEW.prompt, NEW.negative_prompt, NEW.model);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_im_fts_ad AFTER DELETE ON image_metadata BEGIN
+  DELETE FROM metadata_fts WHERE media_type='image' AND media_id=OLD.image_id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_vm_fts_ai AFTER INSERT ON video_metadata BEGIN
+  DELETE FROM metadata_fts WHERE media_type='video' AND media_id=NEW.video_id;
+  INSERT INTO metadata_fts(media_type, media_id, prompt, negative_prompt, model)
+    VALUES('video', NEW.video_id, NEW.prompt, NEW.negative_prompt, NEW.model);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_vm_fts_au AFTER UPDATE ON video_metadata BEGIN
+  DELETE FROM metadata_fts WHERE media_type='video' AND media_id=OLD.video_id;
+  INSERT INTO metadata_fts(media_type, media_id, prompt, negative_prompt, model)
+    VALUES('video', NEW.video_id, NEW.prompt, NEW.negative_prompt, NEW.model);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_vm_fts_ad AFTER DELETE ON video_metadata BEGIN
+  DELETE FROM metadata_fts WHERE media_type='video' AND media_id=OLD.video_id;
+END;
