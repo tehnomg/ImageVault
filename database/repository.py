@@ -463,6 +463,54 @@ def list_metadata_conflicts(conn, media, media_id):
         (media_id,)))
 
 
+def delete_metadata_for(conn, media, media_id):
+    """Remove sources, conflicts and projection for one media item.
+
+    Conflicts cascade with their sources; the projection row is removed
+    explicitly. Used when an image's metadata is discarded entirely; the
+    stage-B extractor's re-runs use the update model instead (rows are
+    replaced in place or marked missing/stale, never bulk-deleted).
+    """
+    mcol = _PROJECTION_MEDIA_COL[media]
+    conn.execute(f"DELETE FROM {_METADATA_SOURCE_TABLE[media]} WHERE {mcol}=?",
+                 (media_id,))
+    conn.execute(f"DELETE FROM {_CONFLICT_TABLE[media]} WHERE {mcol}=?",
+                 (media_id,))
+    conn.execute(f"DELETE FROM {_PROJECTION_TABLE[media]} WHERE {mcol}=?",
+                 (media_id,))
+
+
+def update_metadata_source_content(conn, media, sid, raw_size, raw_sha256,
+                                   raw_inline, blob_sha256, parse_status,
+                                   parser_name, parser_version,
+                                   source_status="ok"):
+    """Replace the stored content of one source row in place.
+
+    Keeps the row id (and therefore conflict/projection references) stable
+    while the raw bytes, their hash and the parse outcome change. Used by
+    the stage-B extractor when a source's content changed and the new
+    parse succeeded.
+    """
+    table = _METADATA_SOURCE_TABLE[media]
+    conn.execute(
+        f"UPDATE {table} SET raw_size=?, raw_sha256=?, raw_inline=?, "
+        f"blob_sha256=?, parse_status=?, parser_name=?, parser_version=?, "
+        f"source_status=?, checked_at=? WHERE id=?",
+        (raw_size, raw_sha256, raw_inline, blob_sha256, parse_status,
+         parser_name, parser_version, source_status, utcnow(), sid))
+
+
+def delete_metadata_conflicts(conn, media, media_id):
+    """Remove derived conflict rows for one media item.
+
+    Conflicts are recomputed from the current source set on every
+    extraction; source rows (the history) are not touched.
+    """
+    mcol = _PROJECTION_MEDIA_COL[media]
+    conn.execute(f"DELETE FROM {_CONFLICT_TABLE[media]} WHERE {mcol}=?",
+                 (media_id,))
+
+
 def set_metadata_conflict_status(conn, media, cid, status):
     table = _CONFLICT_TABLE[media]
     conn.execute(f"UPDATE {table} SET status=? WHERE id=?", (status, cid))

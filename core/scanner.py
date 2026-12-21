@@ -5,6 +5,7 @@ from database import repository as repo
 from database.db import utcnow
 from . import image_loader
 from .errors import ServiceError
+from .metadata import extract as metadata_extract
 from .paths import safe_join, path_key
 
 log = logging.getLogger("imagevault.scanner")
@@ -219,6 +220,20 @@ def _process_file(db, cfg, volume, rel, entry, st, stats):
     if (existing and existing["scan_status"] == "ok"
             and existing["file_size"] == st.st_size
             and existing["mtime_ns"] == st.st_mtime_ns):
+        # Unchanged image bytes, but the sidecar may have changed or
+        # vanished independently (matrix §7: its re-index key is its own
+        # content, not the media mtime). Re-extract only when the sidecar
+        # state actually differs from what is stored. Isolated: a failure
+        # here must never fail the scan.
+        try:
+            if metadata_extract.sidecar_state_changed(
+                    db, Path(entry.path), existing["id"]):
+                res = metadata_extract.extract_for_image(
+                    db, cfg, Path(entry.path), existing["id"])
+                stats["metadata_sources"] = \
+                    stats.get("metadata_sources", 0) + res["sources"]
+        except Exception:
+            log.exception("metadata sidecar re-extraction failed for %s", rel)
         return
     meta, error = image_loader.read_metadata(Path(entry.path))
     common = {"file_size": st.st_size, "mtime_ns": st.st_mtime_ns,
@@ -249,3 +264,15 @@ def _process_file(db, cfg, volume, rel, entry, st, stats):
     if not meta:
         stats["corrupt"] += 1
         log.warning("corrupt image %s: %s", rel, error)
+    # Stage B: extract image metadata for new or changed images. Isolated:
+    # an extraction failure must never fail the scan itself. Unchanged
+    # images keep their previous sources (re-extraction is idempotent but
+    # only needed when the file actually changed).
+    if meta and (existing is None or changed):
+        try:
+            res = metadata_extract.extract_for_image(
+                db, cfg, Path(entry.path), iid)
+            stats["metadata_sources"] = \
+                stats.get("metadata_sources", 0) + res["sources"]
+        except Exception:
+            log.exception("metadata extraction failed for %s", rel)
