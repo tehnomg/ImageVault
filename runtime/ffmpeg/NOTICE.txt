@@ -1,0 +1,146 @@
+ImageVault — FFmpeg runtime NOTICE
+===================================
+СТАТУС: ЧЕРНОВИК для ревью (C2d). Не является итоговым документом и не
+является юридической консультацией. Позиции, помеченные [НЕ ЗАКРЫТО], должны быть
+проверены по upstream-источникам до использования NOTICE в дистрибутиве.
+
+Артефакт: ffmpeg-n9.1-55-g7b14643730-win64-lgpl-shared-9.1.zip
+  SHA-256: 05e6a1318a8074f6e37cb4b83d0d45e09e4d21ee8156691c471da3a4f5cb7743
+  Размер:  82 925 679 байт
+  FFmpeg:  n9.1-55-g7b14643730-20261222 (9.1 + 55 коммитов release/9.1)
+  Сборка:  FFmpeg-Builds/FFmpeg-Builds, тег autobuild-2026-12-22-12-44
+
+1. FFmpeg
+---------
+Copyright (c) 2000-2026 the FFmpeg developers.
+
+Лицензия ядра: GNU Lesser General Public License, версия 2.1 или поздней
+(LGPL-2.1-or-later). Сборка скомпилирована с --enable-version3 (дозволяет
+upgrade компонентов до LGPLv3); файл LICENSE.txt внутри архива — текст
+GNU LGPL v3 (прилагается как LICENSE-ffmpeg.txt).
+
+Конфигурация сборки не включает --enable-gpl и --enable-nonfree;
+GPL-only библиотеки (libx264, libx265, libxvid, libxavs2) и nonfree
+(fdk-aac) явно отключены (подтверждено выводом ffmpeg -buildconf).
+
+Исходный код: https://github.com/FFmpeg/FFmpeg
+  ветка release/9.1, коммит 7b14643730 (n9.1 + 55 коммитов)
+Инструкции по воспроизведению сборки: см. BUILD_INFO.md.
+
+ВАЖНО: утверждение «вся сборка целиком LGPL» недопустимо, пока лицензии
+ВСЕХ внешних библиотек из раздела 3 не подтверждены. Статус LGPL относится
+к ядру FFmpeg и его конфигурации, а не автоматически ко всем включённым
+внешним компонентам.
+
+2. Внешние библиотеки с подтверждёнными лицензиями
+---------------------------------------------------
+(в итоговый NOTICE должны быть включены соответствующие copyright-notice
+и тексты лицензий каждой из этих библиотек)
+
+  libaom*        — BSD-2-Clause (+ патентный грант AOMedia) [текст сверить]
+  libdav1d       — BSD-2-Clause
+  libzimg        — BSD-2-Clause
+  libvmaf        — BSD-2-Clause
+  libkvazaar     — BSD-2-Clause
+  libopenjpeg    — BSD-2-Clause
+  libopus        — BSD-3-Clause
+  libvorbis      — BSD-3-Clause
+  libogg         — BSD-3-Clause (зависимость libvorbis)
+  libvpx         — BSD-3-Clause
+  libwebp        — BSD-3-Clause
+  libtheora      — Xiph BSD-style
+  libsnappy      — BSD-3-Clause
+  libxml2        — MIT
+  libharfbuzz    — MIT-style
+  fontconfig     — fontconfig License (MIT-style)
+  lcms2          — MIT
+  zlib           — zlib License
+  lzma           — public-domain/0BSD-style
+  SDL2           — zlib License
+  libmp3lame     — LGPL-2.0-or-later
+  libtwolame     — LGPL-2.0-or-later
+  libsoxr        — LGPL-2.1-or-later
+  libssh         — LGPL-2.1-or-later
+  libgme         — LGPL-2.1-or-later
+  libfribidi     — LGPL-2.1-or-later
+  iconv          — LGPL-2.1-or-later
+  libsrt         — MPL-2.0
+  libzmq         — MPL-2.0 (+ исключение для статической линковки;
+                   в сборке линкуется статически)
+  libbluray      — Apache-2.0
+  libopencore-amrnb/wb — Apache-2.0
+  libcurl        — curl License
+  lv2            — ISC
+  pthreads-win32 — public-domain/ZPL
+  libvvenc       — Clear BSD License (сверено по LICENSE.txt upstream
+                   fraunhoferhhi/vvenc; патентные права НЕ предоставляются)
+
+3. Нерешённые вопросы [НЕ ЗАКРЫТО]
+----------------------------------
+Лицензии/происхождение нижеследующих компонентов НЕ подтверждены в ходе
+технического аудита (C2c/C2d). До их закрытия по upstream-источникам
+распространение сборки не должно сопровождаться утверждениями о полной
+лицензионной чистоте:
+
+  libfreetype   — ДВОЙНАЯ лицензия FreeType License (BSD-style) / GPL-2.0+.
+                  При распространении требуется явный выбор лицензии
+                  (рекомендуется FTL) и документирование выбора. Выбор
+                  GPL-варианта меняет лицензионный режим всей сборки.
+  ffnvcodec / nv-codec-headers — заголовки NVIDIA (видеокодеки): лицензия
+                  upstream не проверена.
+  cuda-llvm     — заголовки NVIDIA CUDA Toolkit: проприетарная/специальная
+                  лицензия NVIDIA.
+  amf           — заголовки AMD Media Framework: лицензия не проверена.
+  vulkan / opencl / vaapi — заголовки Khronos/сборочные: лицензии не
+                  проверены (ожидаются MIT/Apache-style, не подтверждено).
+  openh264      — BSD-style лицензия + патентный грант Cisco: точный текст
+                  не сверен.
+  libsvtav1     — BSD-style + патентный грант AOMedia: точный текст не сверен.
+  libass        — лицензия (ожидаемо ISC-style) не подтверждена.
+  libjxl        — лицензия (ожидаемо BSD-3) не подтверждена.
+  libaribb24    — лицензия (ожидаемо LGPL-2.1+) не подтверждена.
+  libaribcaption — лицензия не проверена.
+  liblcevc-dec  — лицензия не проверена.
+  liboapv       — лицензия не проверена.
+  libplacebo    — лицензия не проверена.
+  librist       — лицензия не проверена.
+  libuavs3d     — лицензия не проверена.
+  libvpl        — заголовки Intel: лицензия не проверена.
+  openal        — OpenAL Soft: лицензия (ожидаемо тройная LGPL/Apache/MPL)
+                  не подтверждена.
+  vapoursynth   — лицензия не проверена.
+  chromaprint   — лицензия (ожидаемо LGPL-2.1+) не подтверждена.
+  librsvg       — лицензия (ожидаемо LGPL-2.1+) не подтверждена.
+  librav1e      — лицензия (ожидаемо BSD-3) не подтверждена.
+  schannel      — системный компонент Windows (в архив не включается;
+                  лицензионных обязательств распространения нет).
+
+Примечание: компоненты аппаратных интерфейсов (nvenc/qsv/amf/vaapi/vulkan)
+представлены заголовками; соответствующие runtime-библиотеки вендоров
+в архив НЕ включаются и не распространяются ImageVault.
+
+4. Патенты
+----------
+Проект FFmpeg сам по себе не предоставляет патентных лицензий
+(см. https://ffmpeg.org/legal.html, Patent Mini-FAQ). Отдельные библиотеки
+имеют патентные гранты: openh264 (Cisco), libsvtav1/libaom/libdav1d/libvpx
+(AOMedia). libvvenc патентных прав не предоставляет (Clear BSD).
+Патентный риск кодеков (H.264/HEVC/VVC/AV1 и др.) остаётся на
+распространителе/продукте и отдельным решением не закрывался.
+
+5. Обязательства при распространении (по чек-листу ffmpeg.org/legal.html)
+------------------------------------------------------------------------
+  - сохранить LICENSE-ffmpeg.txt (текст LGPL) и итоговый NOTICE.txt;
+  - предоставить соответствующий исходный код FFmpeg (release/9.1 @
+    7b14643730) и сведения о сборке (BUILD_INFO.md: конфигурация,
+    toolchain, репозиторий/тег сборщика);
+  - включить copyright-notice и лицензии всех внешних библиотек
+    (раздел 2 + закрытые позиции раздела 3);
+  - упоминание «This software uses code of FFmpeg licensed under the LGPL
+    and its source can be downloaded here» в about/документации и на
+    странице загрузки;
+  - не переименовывать DLL обфусцирующе;
+  - явный выбор и документирование лицензии FreeType (см. раздел 3).
+
+Документ подготовлен в рамках технического аудита (C2d, 2026-12-22).
+Не является юридической консультацией.

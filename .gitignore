@@ -8,3 +8,10 @@ demo_data/
 *.db
 *.db-wal
 *.db-shm
+
+# FFmpeg runtime (этап C): бинарники и журналы установщика вне Git;
+# runtime/ffmpeg/manifest.json, LICENSE и NOTICE остаются в Git.
+runtime/ffmpeg/bin/
+runtime/ffmpeg.install.json
+runtime/ffmpeg.install.json.*.tmp
+runtime/ffmpeg.install.lock

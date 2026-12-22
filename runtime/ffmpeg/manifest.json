@@ -1,0 +1,105 @@
+{
+  "manifest_version": 1,
+  "product": "ffmpeg",
+  "version": "n9.1-55-g7b14643730-20261222",
+  "build": {
+    "provider": "FFmpeg-Builds/FFmpeg-Builds (BtbN FFmpeg-Builds)",
+    "release_tag": "autobuild-2026-12-22-12-44",
+    "build_id": "autobuild-2026-12-22-12-44",
+    "build_date": "2026-12-22",
+    "toolchain": "gcc 16.2.0 (crosstool-NG 1.29.0.36_fbb6372), x86_64-w64-mingw32"
+  },
+  "source": {
+    "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-22-12-44/ffmpeg-n9.1-55-g7b14643730-win64-lgpl-shared-9.1.zip",
+    "archive": "ffmpeg-n9.1-55-g7b14643730-win64-lgpl-shared-9.1.zip",
+    "archive_sha256": "05e6a1318a8074f6e37cb4b83d0d45e09e4d21ee8156691c471da3a4f5cb7743",
+    "archive_size": 82925679,
+    "ffmpeg_source": {
+      "repository": "https://github.com/FFmpeg/FFmpeg",
+      "branch": "release/9.1",
+      "commit": "7b14643730",
+      "description": "FFmpeg 9.1 (n9.1) + 55 commits release/9.1"
+    },
+    "builder_source": {
+      "repository": "https://github.com/FFmpeg-Builds/FFmpeg-Builds",
+      "ref": "autobuild-2026-12-22-12-44"
+    }
+  },
+  "license": {
+    "family": "LGPL-3.0-or-later",
+    "bundled_license_text": "LGPLv3 (LICENSE.txt в архиве = COPYING.LGPLv3)",
+    "configure": "--enable-version3 --disable-debug --enable-shared --disable-static (без --enable-gpl, без --enable-nonfree)",
+    "gpl": false,
+    "nonfree": false,
+    "notices_file": "NOTICE.txt",
+    "notes": "Статус LGPL относится к сборке FFmpeg (конфигурация без GPL/nonfree); лицензии внешних библиотек — см. NOTICE.txt и BUILD_INFO.md, часть позиций помечена как нерешённые вопросы."
+  },
+  "platform": {
+    "os": "windows",
+    "arch": "x64"
+  },
+  "prepared_at": "2026-12-22",
+  "prepared_by": "C2d production preparation (draft for review; NOT committed)",
+  "files": [
+    {
+      "path": "bin/avcodec-63.dll",
+      "sha256": "1675151b9bb05c012f047733d43ad97bc7787fa89ecda23be8b33ad70b60c937",
+      "size": 95281664,
+      "required": true
+    },
+    {
+      "path": "bin/avdevice-63.dll",
+      "sha256": "3cc7004923e98257d9973b809535e401d0ef20f937da7bc08baa9292e8b001a5",
+      "size": 4950528,
+      "required": true
+    },
+    {
+      "path": "bin/avfilter-12.dll",
+      "sha256": "9168ee78b1304dd5bad7fbf5f4e46907fe6d392f330517fae20745673bef4cca",
+      "size": 32279040,
+      "required": true
+    },
+    {
+      "path": "bin/avformat-63.dll",
+      "sha256": "071dd95fdf2bada0c131e25c2cfbabf56edabd0dded11fb9fa87097b192a487b",
+      "size": 22988800,
+      "required": true
+    },
+    {
+      "path": "bin/avutil-61.dll",
+      "sha256": "8e8b0c17704385fad4efd90fd09a54d53611644c8de23158f0c903a10b4233f3",
+      "size": 3055616,
+      "required": true
+    },
+    {
+      "path": "bin/ffmpeg.exe",
+      "sha256": "767fb39f8133eeaa86c5cd43655082302ef854fa83ffc2aeae2e02d0e40cd8b3",
+      "size": 575488,
+      "required": true
+    },
+    {
+      "path": "bin/ffplay.exe",
+      "sha256": "cbfea4916517c23eee87ae082212b47ec6545f517a4e9006d72406093ac18479",
+      "size": 24662016,
+      "required": true
+    },
+    {
+      "path": "bin/ffprobe.exe",
+      "sha256": "fbe9d15407a3502cce538b688989bfa4a8756fb9627a9fb10bfd2a3c617e0c17",
+      "size": 279040,
+      "required": true
+    },
+    {
+      "path": "bin/swresample-7.dll",
+      "sha256": "deffb859e5fdafcb37368ed1a55a24cfb2fd075d75d25f2c3e33495e408b7931",
+      "size": 754688,
+      "required": true
+    },
+    {
+      "path": "bin/swscale-10.dll",
+      "sha256": "44e05147e5d4abfce7d3bd8888d8944232fdbe5926bf9210679ea3220a3f998a",
+      "size": 2422784,
+      "required": true
+    }
+  ]
+}
