@@ -11,6 +11,9 @@ from .paths import safe_join, path_key
 log = logging.getLogger("imagevault.scanner")
 DEFAULT_EXCLUDE = {"$recycle.bin", "system volume information", ".imagevault_quarantine",
                    "__pycache__", "node_modules", ".git"}
+# C3a: supported video containers for discovery/registration only (no probe, no posters).
+# `.3gp` is intentionally NOT part of the first version.
+VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi"}
 REPARSE, HIDDEN = 0x400, 0x2
 
 def _under(key: str, prefix_key: str) -> bool:
@@ -47,6 +50,7 @@ def scan_root(db, cfg, volume: dict, root: dict, ctx) -> dict:
     # The security boundary is the registered root, not the physical volume anchor.
     root_real = _canonical(root_abs)
     stats = {"files": 0, "new": 0, "changed": 0, "corrupt": 0, "missing": 0,
+             "videos": 0, "videos_new": 0, "videos_changed": 0, "videos_missing": 0,
              "skipped_by_reason": {}, "aliases_created": 0,
              "protected_by_skipped_path": 0, "protected_by_alias": 0}
     seen: set[str] = set()
@@ -150,6 +154,15 @@ def scan_root(db, cfg, volume: dict, root: dict, ctx) -> dict:
                 stack.append(Path(entry.path))
             elif is_file:
                 ext = os.path.splitext(entry.name)[1].lower()
+                if ext in VIDEO_EXTS:
+                    rel = rel_of(entry.path)
+                    seen.add(path_key(rel))
+                    stats["videos"] += 1
+                    try:
+                        _process_video_file(db, cfg, volume, rel, entry, st_eff, stats)
+                    except Exception:
+                        log.exception("failed to process %s", entry.path)
+                    continue
                 if ext not in image_loader.IMAGE_EXTS:
                     continue
                 rel = rel_of(entry.path)
@@ -210,6 +223,24 @@ def scan_root(db, cfg, volume: dict, root: dict, ctx) -> dict:
             # One transaction avoids an autocommit/fsync for every missing image.
             with db.tx():
                 stats["missing"] = repo.mark_images_missing(conn, missing_ids)
+        # Video rows follow the exact same protection rules as images: they are
+        # only judged after a complete walk, and skipped directories (plus their
+        # dot-name rename aliases) keep protecting prior video rows.
+        video_missing_ids = []
+        for row in repo.videos_under_root(conn, volume["id"]):
+            k = path_key(row["relative_path"])
+            if prefix and not _under(k, pkey):
+                continue
+            if k in seen:
+                continue
+            if any(_under(k, s) for s in exact_keys):
+                continue
+            if any(_under(k, s) for s in alias_keys):
+                continue
+            video_missing_ids.append(row["id"])
+        if video_missing_ids:
+            with db.tx():
+                stats["videos_missing"] = repo.mark_videos_missing(conn, video_missing_ids)
         stats["missing_check"] = "complete"
     ctx.progress(1.0, f"готово: {stats}")
     return stats
@@ -276,3 +307,35 @@ def _process_file(db, cfg, volume, rel, entry, st, stats):
                 stats.get("metadata_sources", 0) + res["sources"]
         except Exception:
             log.exception("metadata extraction failed for %s", rel)
+
+def _process_video_file(db, cfg, volume, rel, entry, st, stats):
+    """Register or update one video file in `videos` (C3a: discovery only).
+
+    Discovery never runs ffprobe and never creates posters (C3b/C3c). An
+    unchanged file only refreshes `scanned_at` and keeps every processing
+    status untouched. A changed file — or a previously missing one that has
+    reappeared — is requeued for indexing: index_status and ffprobe_status
+    become 'pending', poster_status becomes 'stale'.
+    """
+    conn = db.conn()
+    existing = repo.get_video_by_path(conn, volume["id"], rel)
+    if (existing and existing["index_status"] != "missing"
+            and existing["file_size"] == st.st_size
+            and existing["mtime_ns"] == st.st_mtime_ns):
+        repo.update_video(conn, existing["id"], scanned_at=utcnow())
+        return
+    if existing is None:
+        repo.insert_video(conn, {
+            "id": uuid.uuid4().hex, "volume_id": volume["id"], "relative_path": rel,
+            "filename": os.path.basename(rel),
+            "extension": os.path.splitext(rel)[1].lower(),
+            "file_size": st.st_size, "mtime_ns": st.st_mtime_ns,
+            "scanned_at": utcnow()})
+        stats["videos_new"] += 1
+        return
+    repo.update_video(conn, existing["id"],
+                      file_size=st.st_size, mtime_ns=st.st_mtime_ns,
+                      scanned_at=utcnow(),
+                      index_status="pending", ffprobe_status="pending",
+                      poster_status="stale")
+    stats["videos_changed"] += 1

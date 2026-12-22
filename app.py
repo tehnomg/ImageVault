@@ -16,7 +16,7 @@ from core.process_lock import DatabaseProcessLock, lock_owner_pid
 from database.db import Database
 from services.catalog import CatalogService
 from services.scan_pipeline import run_scan_with_auto_embeddings
-from api import routes_auth, routes_volumes, routes_images, routes_jobs, routes_duplicates, routes_ocr, routes_embeddings, routes_system, routes_gallery, routes_sample
+from api import routes_auth, routes_volumes, routes_images, routes_jobs, routes_duplicates, routes_ocr, routes_embeddings, routes_system, routes_gallery, routes_sample, routes_videos
 
 log = logging.getLogger("imagevault.app")
 # Keep ownership locks alive if a worker cannot stop cleanly; OS releases them at process exit.
@@ -56,6 +56,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     jm.register("ocr_root", catalog.run_ocr_images)
     jm.register("embedding_images", catalog.run_embedding_images)
     jm.register("embedding_root", catalog.run_embedding_images)
+    jm.register("video_probe_root", catalog.run_video_probe_root)
+    jm.register("video_poster_root", catalog.run_video_poster_root)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -123,7 +125,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return await call_next(request)
 
     for r in (routes_auth.router, routes_volumes.router,
-              routes_images.router, routes_jobs.router, routes_duplicates.router, routes_ocr.router, routes_embeddings.router, routes_system.router, routes_gallery.router, routes_sample.router):
+              routes_images.router, routes_jobs.router, routes_duplicates.router, routes_ocr.router, routes_embeddings.router, routes_system.router, routes_gallery.router, routes_sample.router, routes_videos.router):
         app.include_router(r)
 
     @app.get("/")

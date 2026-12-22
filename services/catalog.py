@@ -4,7 +4,7 @@ from pathlib import Path
 
 from PIL import Image
 from core import image_loader, scanner, volume_manager as vm, fingerprints, duplicate_finder, duplicate_confirmation, ocr, embeddings
-from core import global_sample
+from core import global_sample, video_probe, video_poster
 from core.errors import ServiceError
 from core.paths import safe_join, path_key
 from database import repository as repo
@@ -441,6 +441,93 @@ class CatalogService:
         ctx.checkpoint()
         return {"thumbnail": str(dst)}
 
+    def request_video_probe_root(self, root_id, retry_failed: bool = False) -> str:
+        """Постановка FFprobe-индексации root в очередь (C3b).
+
+        Защита от параллельной обработки: пока для этого root есть задача
+        video_probe_root в состоянии pending/running, повторный запрос
+        отклоняется конфликтом.
+        """
+        conn = self.db.conn()
+        root = repo.get_root(conn, root_id)
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        v = repo.get_volume(conn, root["volume_id"])
+        if not v or v["status"] != "online":
+            raise ServiceError("offline", "volume is offline")
+        if not root["enabled"]:
+            raise ServiceError("conflict", "root is disabled")
+        active = conn.execute(
+            "SELECT 1 FROM jobs WHERE kind='video_probe_root' "
+            "AND status IN ('pending','running') "
+            "AND json_extract(payload_json,'$.root_id')=? LIMIT 1",
+            (root_id,),
+        ).fetchone()
+        if active:
+            raise ServiceError("conflict",
+                               "video probe already queued or running for this root")
+        return repo.create_job(
+            conn, "video_probe_root",
+            {"root_id": root_id, "retry_failed": bool(retry_failed)}, priority=4,
+        )
+
+    def run_video_probe_root(self, payload, ctx):
+        conn = self.db.conn()
+        root = repo.get_root(conn, payload["root_id"])
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        if not root["enabled"]:
+            log.info("skip video probe for disabled root %s", root["id"])
+            return {"skipped": "disabled"}
+        volume = repo.get_volume(conn, root["volume_id"])
+        if not volume or volume["status"] != "online":
+            raise ServiceError("offline", "volume went offline")
+        return video_probe.probe_root(self.db, self.cfg, volume, root, ctx,
+                                      retry_failed=bool(payload.get("retry_failed")))
+
+    def request_video_poster_root(self, root_id, retry_failed: bool = False) -> str:
+        """Постановка генерации постеров root в очередь (C3c).
+
+        Защита от параллельной обработки: пока для этого root есть задача
+        video_poster_root в состоянии pending/running, повторный запрос
+        отклоняется конфликтом.
+        """
+        conn = self.db.conn()
+        root = repo.get_root(conn, root_id)
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        v = repo.get_volume(conn, root["volume_id"])
+        if not v or v["status"] != "online":
+            raise ServiceError("offline", "volume is offline")
+        if not root["enabled"]:
+            raise ServiceError("conflict", "root is disabled")
+        active = conn.execute(
+            "SELECT 1 FROM jobs WHERE kind='video_poster_root' "
+            "AND status IN ('pending','running') "
+            "AND json_extract(payload_json,'$.root_id')=? LIMIT 1",
+            (root_id,),
+        ).fetchone()
+        if active:
+            raise ServiceError("conflict",
+                               "video poster already queued or running for this root")
+        return repo.create_job(
+            conn, "video_poster_root",
+            {"root_id": root_id, "retry_failed": bool(retry_failed)}, priority=4,
+        )
+
+    def run_video_poster_root(self, payload, ctx):
+        conn = self.db.conn()
+        root = repo.get_root(conn, payload["root_id"])
+        if not root:
+            raise ServiceError("not_found", "root not found")
+        if not root["enabled"]:
+            log.info("skip video poster for disabled root %s", root["id"])
+            return {"skipped": "disabled"}
+        volume = repo.get_volume(conn, root["volume_id"])
+        if not volume or volume["status"] != "online":
+            raise ServiceError("offline", "volume went offline")
+        return video_poster.poster_root(self.db, self.cfg, volume, root, ctx,
+                                        retry_failed=bool(payload.get("retry_failed")))
 
     def request_fingerprint_root(self, root_id) -> str:
         conn = self.db.conn()

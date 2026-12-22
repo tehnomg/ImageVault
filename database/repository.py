@@ -9,6 +9,10 @@ NOCASE = " COLLATE NOCASE" if os.name == "nt" else ""
 
 _IMAGE_COLS = {"file_size","mtime_ns","width","height","format","mode","exif_json",
                "orientation","created_at_fs","scanned_at","scan_status"}
+_VIDEO_COLS = {"file_size","mtime_ns","duration_s","width","height","fps",
+               "video_codec","audio_codec","bitrate","audio_streams_json",
+               "created_at_fs","sha256","sidecar_relative_path",
+               "index_status","ffprobe_status","poster_status","scanned_at"}
 _VOL_COLS = {"marker_uuid","volume_guid","fs_serial","label","fs_type","media_type",
              "anchor","status","last_seen_at","last_scan_at","identity_warning"}
 
@@ -84,6 +88,149 @@ def mark_images_missing(conn, image_ids) -> int:
         )
         updated += cur.rowcount
     return updated
+
+def insert_video(conn, row: dict) -> str:
+    vid = row.get("id") or uuid.uuid4().hex
+    # Explicit column order: correct for any key order of the input dict.
+    cols = ["id"] + [k for k in row if k != "id"]
+    vals = [vid] + [row[k] for k in cols if k != "id"]
+    conn.execute(f"INSERT INTO videos ({','.join(cols)}) VALUES ({','.join('?'*len(cols))})", vals)
+    return vid
+
+def update_video(conn, vid, **f): _update(conn, "videos", "id", vid, f, _VIDEO_COLS)
+
+def get_video_by_path(conn, vid, rel):
+    return _row(conn.execute(
+        f"SELECT * FROM videos WHERE volume_id=? AND relative_path=?{NOCASE}",
+        (vid, rel)).fetchone())
+
+def videos_under_root(conn, vid):
+    return _rows(conn.execute(
+        "SELECT id, relative_path FROM videos WHERE volume_id=? AND index_status!='missing'", (vid,)))
+
+def mark_videos_missing(conn, video_ids) -> int:
+    """Mark video rows missing in bounded SQL batches; caller owns the transaction."""
+    ids = list(video_ids)
+    updated = 0
+    batch_size = 500  # Stay below SQLite's traditional 999 bind-variable limit.
+    for offset in range(0, len(ids), batch_size):
+        batch = ids[offset:offset + batch_size]
+        placeholders = ",".join("?" for _ in batch)
+        cur = conn.execute(
+            f"UPDATE videos SET index_status='missing' "
+            f"WHERE index_status!='missing' AND id IN ({placeholders})",
+            batch,
+        )
+        updated += cur.rowcount
+    return updated
+
+def videos_needing_probe(conn, vid, statuses):
+    # index_status='missing' исключается непосредственно в SQL: C3a помечает
+    # исчезнувшие файлы как missing, не трогая ffprobe_status, и такие
+    # записи не должны попадать в FFprobe-выборку вообще.
+    ph = ",".join("?" for _ in statuses)
+    return _rows(conn.execute(
+        "SELECT id, relative_path, filename, file_size, mtime_ns FROM videos "
+        f"WHERE volume_id=? AND ffprobe_status IN ({ph}) "
+        "AND index_status!='missing' ORDER BY relative_path",
+        (vid, *statuses)))
+
+def mark_videos_unavailable(conn, video_ids) -> int:
+    """Park target rows as 'unavailable' when the FFmpeg runtime is down."""
+    ids = list(video_ids)
+    updated = 0
+    batch_size = 500  # Stay below SQLite's traditional 999 bind-variable limit.
+    for offset in range(0, len(ids), batch_size):
+        batch = ids[offset:offset + batch_size]
+        placeholders = ",".join("?" for _ in batch)
+        cur = conn.execute(
+            f"UPDATE videos SET ffprobe_status='unavailable' "
+            f"WHERE id IN ({placeholders}) AND ffprobe_status!='ok' "
+            # Список целей мог быть собран до того, как параллельный скан
+            # пометил запись отсутствующей: missing-строки не трогаем.
+            "AND index_status!='missing'",
+            batch,
+        )
+        updated += cur.rowcount
+    return updated
+
+_PROBE_UPDATE_COLS = {"duration_s","width","height","fps","video_codec","audio_codec",
+                      "bitrate","audio_streams_json","ffprobe_status"}
+
+def update_video_probe_if_unchanged(conn, vid, expected_size, expected_mtime, **fields) -> bool:
+    """Write probe results only while the row still describes the same bytes.
+
+    Защита от гонки «устаревший результат FFprobe»: если параллельный скан
+    уже обновил file_size/mtime_ns строки, запись отклоняется (False).
+    Записи ``index_status='missing'`` также не трогаем: сканер мог пометить
+    файл отсутствующим, не изменив размер/mtime (зеркало постер-хелпера).
+    """
+    updates = {k: v for k, v in fields.items() if k in _PROBE_UPDATE_COLS}
+    if not updates:
+        return False
+    sets = ", ".join(f"{k}=?" for k in updates)
+    cur = conn.execute(
+        f"UPDATE videos SET {sets} WHERE id=? AND file_size IS ? AND mtime_ns IS ? "
+        "AND index_status!='missing'",
+        (*updates.values(), vid, expected_size, expected_mtime))
+    return cur.rowcount > 0
+
+def videos_needing_poster(conn, vid, statuses):
+    # index_status='missing' исключается непосредственно в SQL (урок C3b):
+    # исчезнувшие файлы не должны попадать в выборку генерации постеров.
+    ph = ",".join("?" for _ in statuses)
+    return _rows(conn.execute(
+        "SELECT id, relative_path, filename, file_size, mtime_ns FROM videos "
+        f"WHERE volume_id=? AND poster_status IN ({ph}) "
+        "AND index_status!='missing' ORDER BY relative_path",
+        (vid, *statuses)))
+
+def mark_videos_poster_unavailable(conn, video_ids) -> int:
+    """Park target rows as poster 'unavailable' when the runtime is down."""
+    ids = list(video_ids)
+    updated = 0
+    batch_size = 500  # Stay below SQLite's traditional 999 bind-variable limit.
+    for offset in range(0, len(ids), batch_size):
+        batch = ids[offset:offset + batch_size]
+        placeholders = ",".join("?" for _ in batch)
+        cur = conn.execute(
+            f"UPDATE videos SET poster_status='unavailable' "
+            f"WHERE id IN ({placeholders}) AND poster_status!='ready' "
+            # Список целей мог быть собран до того, как параллельный скан
+            # пометил запись отсутствующей: missing-строки не трогаем.
+            "AND index_status!='missing'",
+            batch,
+        )
+        updated += cur.rowcount
+    return updated
+
+def update_video_poster_status_if_unchanged(conn, vid, expected_size, expected_mtime,
+                                            poster_status) -> bool:
+    """Set poster_status only while the row still describes the same bytes.
+
+    Условная защита от устаревшего результата (урок C3b): если параллельный
+    скан уже обновил file_size/mtime_ns строки, запись отклоняется (False).
+    Записи ``index_status='missing'`` также не трогаем: сканер мог пометить
+    файл отсутствующим, не изменив размер/mtime.
+    """
+    cur = conn.execute(
+        "UPDATE videos SET poster_status=? "
+        "WHERE id=? AND file_size IS ? AND mtime_ns IS ? "
+        "AND index_status!='missing'",
+        (poster_status, vid, expected_size, expected_mtime))
+    return cur.rowcount > 0
+
+def upsert_video_poster_frame(conn, video_id, relative_path) -> None:
+    """One poster row per video (partial unique index ux_vf_poster).
+
+    Повторная генерация обновляет строку, а не создаёт дубликат.
+    """
+    conn.execute(
+        "INSERT INTO video_frames (id, video_id, ts_ms, relative_path, kind) "
+        "VALUES (?,?,0,?,'poster') "
+        "ON CONFLICT(video_id) WHERE kind='poster' DO UPDATE SET "
+        "relative_path=excluded.relative_path, ts_ms=0",
+        (uuid.uuid4().hex, video_id, relative_path))
 
 _ORDERS = {"name": "filename COLLATE NOCASE", "mtime": "mtime_ns",
            "size": "file_size", "scanned": "scanned_at",
