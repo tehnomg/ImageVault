@@ -853,8 +853,7 @@ async function navSelectVolume(vid) {
     await loadRoots(token);
     if (navStale(token)) return;
     renderCrumb();
-    if (G.viewMode === "folders") await loadFolders(token);
-    await loadImages(token);
+    await loadGalleryContent(token);
   } catch (e) { status(e.message); }
 }
 
@@ -872,8 +871,7 @@ async function navSelectRoot(rid) {
   renderNavTree();
   try {
     renderCrumb();
-    if (G.viewMode === "folders") await loadFolders(token);
-    await loadImages(token);
+    await loadGalleryContent(token);
   }
   catch (e) { status(e.message); }
 }
@@ -971,8 +969,7 @@ async function handleNavAction(act, el) {
     try {
       await loadRoots(token);
       renderCrumb();
-      if (G.viewMode === "folders") await loadFolders(token);
-      await loadImages(token);
+      await loadGalleryContent(token);
     } catch (e) { status(e.message); }
     return;
   }
@@ -996,11 +993,18 @@ function applyGalleryViewMode(mode) {
   $("#folders").classList.add("hidden");
   $("#grid").classList.remove("hidden");
   document.querySelector(".pager").hidden = false;
+  // C3d: фильтр состояния и сортировка принадлежат списку изображений;
+  // список видео всегда упорядочен по имени, фильтров не имеет.
+  const imgMode = mode !== "videos";
+  $("#fStatus").hidden = !imgMode;
+  $("#fSort").hidden = !imgMode;
+  $("#fDir").hidden = !imgMode;
 }
 
 document.querySelectorAll("#modeSeg button").forEach(b => {
   b.onclick = onGalleryChange(async () => {
-    const m = b.dataset.m === "folders" ? "folders" : "images";
+    const m = b.dataset.m === "folders" ? "folders"
+      : b.dataset.m === "videos" ? "videos" : "images";
     if (m === G.viewMode) return;
     const token = beginNav();
     clearGallerySelection();
@@ -1008,7 +1012,7 @@ document.querySelectorAll("#modeSeg button").forEach(b => {
     applyGalleryViewMode(m);
     try {
       if (m === "folders") await loadRoots(token);
-      await loadImages(token);
+      await loadGalleryContent(token);
     } catch (e) { status(e.message); }
   });
 });
@@ -1028,8 +1032,8 @@ $("#fDir").onclick = onGalleryChange(async () => {
   try { await loadImages(token); } catch (e) { status(e.message); }
 });
 
-$("#pgPrev").onclick = onGalleryChange(async () => { if (G.page > 1) { G.page--; await loadImages(); } });
-$("#pgNext").onclick = onGalleryChange(async () => { if (G.page * G.pageSize < G.total) { G.page++; await loadImages(); } });
+$("#pgPrev").onclick = onGalleryChange(async () => { if (G.page > 1) { G.page--; await loadGalleryContent(); } });
+$("#pgNext").onclick = onGalleryChange(async () => { if (G.page * G.pageSize < G.total) { G.page++; await loadGalleryContent(); } });
 $("#pgExport").onclick = () => {
   if (SEARCH.snapshot) downloadSearchJSON();
   else status("Экспорт доступен после выполнения поиска.");
@@ -1043,8 +1047,7 @@ $("#crumb").onclick = onGalleryChange(async e => {
   G.prefix = c.dataset.prefix;
   G.page = 1;
   try {
-    if (G.viewMode === "folders") await loadFolders(token);
-    await loadImages(token);
+    await loadGalleryContent(token);
   } catch (e) { status(e.message); }
 });
 
@@ -2713,6 +2716,275 @@ document.addEventListener("keydown", e => {
   if (e.key === "ArrowLeft") { e.preventDefault(); safeVStep(-1); }
   if (e.key === "ArrowRight") { e.preventDefault(); safeVStep(1); }
 });
+
+// ===== C3d: Video Inspector — режим «Видео» и видеопросмотрщик =====
+//
+// Отдельный от галереи и просмотрщика изображений: список видео корня/тома,
+// карточки с постерами и отдельный просмотрщик. Оригинал недоступен —
+// показываем постер (если есть) и метаданные, без неработающих контролов.
+
+// Единая точка загрузки содержимого рабочей области: «Видео» — свой
+// список; «Папки»/«Изображения» — прежний путь (порядок вызовов сохранён).
+async function loadGalleryContent(token) {
+  if (G.viewMode === "videos") { await loadVideos(token); return; }
+  if (G.viewMode === "folders") await loadFolders(token);
+  await loadImages(token);
+}
+
+function videoQueryParams() {
+  const p = new URLSearchParams({ page: G.page, page_size: G.pageSize });
+  if (G.volumeId) p.set("volume_id", G.volumeId);
+  if (G.prefix) p.set("prefix", G.prefix);
+  return p.toString();
+}
+
+function fmtVideoDuration(s) {
+  if (s == null || !Number.isFinite(Number(s))) return "";
+  const total = Math.max(0, Math.round(Number(s)));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  return (h ? h + ":" : "") + (h ? String(m).padStart(2, "0") : m) +
+    ":" + String(sec).padStart(2, "0");
+}
+
+async function loadVideos(token) {
+  if (token === undefined) token = navSeq;
+  if (navStale(token)) return;
+  const grid = $("#grid");
+  if (!G.volumeId) {
+    G.total = 0;
+    grid.innerHTML = '<div class="empty"><div class="big">🗀</div>Носители не зарегистрированы.' +
+      '<div class="go"><button class="btn" id="emptyGo" type="button">Зарегистрировать носитель</button></div></div>';
+    const go = $("#emptyGo");
+    if (go) go.onclick = () => openWizard();
+    renderPager();
+    return;
+  }
+  let data;
+  try { data = await api("/api/videos?" + videoQueryParams()); }
+  catch (e) {
+    if (navStale(token)) return;
+    grid.innerHTML = '<div class="empty"><div class="big err">' + esc(e.message) + "</div></div>";
+    return;
+  }
+  if (navStale(token)) return;
+  G.total = data.total || 0;
+  grid.innerHTML = "";
+  const items = data.items || [];
+  if (!items.length) {
+    grid.innerHTML = '<div class="empty"><div class="big">🗀</div>' +
+      "В каталоге пока нет видео. Добавьте корни и выполните сканирование.</div>";
+    renderPager();
+    return;
+  }
+  for (const it of items) grid.appendChild(videoCard(it));
+  renderPager();
+}
+
+function videoCard(it) {
+  const card = document.createElement("div");
+  card.className = "card vid";
+  card.dataset.id = it.id;
+  const badge = !it.available
+    ? '<span class="badge' + (it.volume_status === "offline" ? " off" : "") + '">' +
+      esc(it.volume_status === "offline" ? "Оффлайн" : "Не найден") + "</span>"
+    : "";
+  const dur = fmtVideoDuration(it.duration_s);
+  card.innerHTML =
+    '<img class="thumb" loading="lazy" src="/api/videos/' + encodeURIComponent(it.id) +
+      '/poster?v=' + esc(it.mtime_ns || 0) + '" alt="">' +
+    badge +
+    (dur ? '<span class="badge dur">' + esc(dur) + "</span>" : "") +
+    '<div class="cap" title="' + esc(it.relative_path || "") + '">' +
+    '<div class="nm1">' + esc(it.filename) + "</div>" +
+    "</div>";
+  // Отсутствие постера не блокирует просмотр: нейтральный placeholder,
+  // клик по карточке открывает просмотрщик в любом случае.
+  const preview = card.querySelector("img");
+  preview.onerror = () => {
+    const placeholder = document.createElement("div");
+    placeholder.className = "thumb ph";
+    placeholder.textContent = "нет постера";
+    preview.replaceWith(placeholder);
+  };
+  // Одинарный клик: при готовом постере — полноразмерный просмотр постера
+  // (кнопка «Воспроизвести видео» ведёт в видеопросмотрщик); при отсутствии
+  // постера — видеопросмотрщик напрямую (инспектора у видео нет).
+  card.onclick = () => {
+    if (it.poster_status === "ready") openPosterViewer(it);
+    else openVideoViewer(it);
+  };
+  return card;
+}
+
+let VV = { item: null };
+
+function videoStateLabel(it) {
+  const parts = [];
+  parts.push(it.available ? "оригинал доступен"
+    : (it.volume_status === "offline" ? "носитель оффлайн" : "оригинал недоступен"));
+  const idx = { pending: "ожидает индексации", indexed: "проиндексировано",
+                failed: "ошибка индексации", missing: "нет на диске", stale: "изменено" };
+  if (idx[it.index_status]) parts.push("каталог: " + idx[it.index_status]);
+  const post = { ready: "постер готов", pending: "постер в очереди",
+                 unavailable: "постер недоступен", failed: "ошибка постера",
+                 stale: "постер устарел" };
+  if (post[it.poster_status]) parts.push(post[it.poster_status]);
+  return parts.join(" · ");
+}
+
+function renderVideoMeta(it) {
+  const parts = [];
+  const dur = fmtVideoDuration(it.duration_s);
+  if (dur) parts.push("длительность " + dur);
+  if (it.width && it.height) parts.push(it.width + "×" + it.height);
+  if (it.fps != null && Number.isFinite(Number(it.fps))) {
+    parts.push((Math.round(Number(it.fps) * 100) / 100) + " fps");
+  }
+  if (it.video_codec) parts.push(it.video_codec);
+  if (it.audio_codec) parts.push(it.audio_codec);
+  if (it.bitrate != null && Number.isFinite(Number(it.bitrate))) {
+    parts.push((Number(it.bitrate) / 1e6).toFixed(1) + " Мбит/с");
+  }
+  $("#vvMeta").innerHTML =
+    "<b>" + esc(it.filename) + "</b>" +
+    (parts.length ? " · " + esc(parts.join(" · ")) : "") +
+    "<br>/" + esc(it.relative_path || "") +
+    "<br>" + esc(videoStateLabel(it));
+}
+
+// Недоступный оригинал: <video> с неработающими контролами не показываем —
+// постер (если он есть) и метаданные.
+function videoFallback(it, message) {
+  const video = $("#vvVideo");
+  try { video.pause(); } catch (e) {}
+  video.hidden = true;
+  video.removeAttribute("src");
+  try { video.load(); } catch (e) {}
+  const poster = $("#vvPoster");
+  if (it.poster_status === "ready") {
+    poster.hidden = false;
+    poster.src = "/api/videos/" + encodeURIComponent(it.id) +
+      "/poster?v=" + esc(it.mtime_ns || 0);
+    poster.onerror = () => { poster.hidden = true; };
+  } else {
+    poster.hidden = true;
+    poster.removeAttribute("src");
+  }
+  const note = $("#vvNote");
+  note.classList.remove("hidden");
+  note.textContent = message;
+}
+
+function openVideoViewer(it) {
+  VV.item = it;
+  $("#videoViewer").classList.add("vis");
+  $("#vvName").textContent = it.filename || "";
+  const video = $("#vvVideo");
+  const poster = $("#vvPoster");
+  poster.hidden = true;
+  poster.removeAttribute("src");
+  $("#vvNote").classList.add("hidden");
+  renderVideoMeta(it);
+  if (!it.available) {
+    videoFallback(it, it.volume_status === "offline"
+      ? "Носитель недоступен. Подключите его и обновите каталог."
+      : "Оригинал недоступен: файл отсутствует на диске или том оффлайн.");
+    return;
+  }
+  // Плеер: controls без autoplay — запуск только явным действием
+  // пользователя. Ошибка загрузки оригинала — тот же fallback.
+  video.onerror = () => {
+    if (VV.item !== it) return;
+    videoFallback(it, "Не удалось загрузить видео. Показаны постер и метаданные.");
+  };
+  video.hidden = false;
+  video.poster = it.poster_status === "ready"
+    ? "/api/videos/" + encodeURIComponent(it.id) + "/poster?v=" + esc(it.mtime_ns || 0)
+    : "";
+  video.src = "/api/videos/" + encodeURIComponent(it.id) + "/original";
+  try { video.load(); } catch (e) {}
+}
+
+function closeVideoViewer() {
+  // Останавливаем воспроизведение и сбрасываем src: браузер не должен
+  // продолжать держать файл открытым после закрытия (требование C3d #4).
+  const video = $("#vvVideo");
+  try { video.pause(); } catch (e) {}
+  video.removeAttribute("src");
+  try { video.load(); } catch (e) {}
+  $("#videoViewer").classList.remove("vis");
+  VV.item = null;
+}
+
+$("#vvClose").onclick = closeVideoViewer;
+
+// ===== C3d: Полноразмерный просмотр постера =====
+//
+// Отдельный простой оверлей: карточка открывает его при готовом постере;
+// кнопка «Воспроизвести видео» (только при доступном оригинале) ведёт
+// в видеопросмотрщик. Просмотрщики изображений и видео не затрагивает.
+
+let PV = { item: null };
+
+function renderPosterMeta(it) {
+  const parts = [];
+  const dur = fmtVideoDuration(it.duration_s);
+  if (dur) parts.push("длительность " + dur);
+  if (it.width && it.height) parts.push(it.width + "×" + it.height);
+  if (it.video_codec) parts.push(it.video_codec);
+  $("#pvMeta").innerHTML =
+    "<b>" + esc(it.filename) + "</b>" +
+    (parts.length ? " · " + esc(parts.join(" · ")) : "") +
+    "<br>/" + esc(it.relative_path || "") +
+    "<br>" + esc(videoStateLabel(it));
+}
+
+function openPosterViewer(it) {
+  PV.item = it;
+  $("#posterViewer").classList.add("vis");
+  $("#pvName").textContent = it.filename || "";
+  const img = $("#pvImg");
+  img.hidden = false;
+  img.src = "/api/videos/" + encodeURIComponent(it.id) +
+    "/poster?v=" + esc(it.mtime_ns || 0);
+  img.onerror = () => {
+    if (PV.item !== it) return;
+    img.hidden = true;
+    status("Постер недоступен.");
+  };
+  // Кнопка воспроизведения — только при доступном оригинале:
+  // никаких неработающих контролов (требование C3d #4).
+  $("#pvPlay").hidden = !it.available;
+  renderPosterMeta(it);
+}
+
+function closePosterViewer() {
+  $("#pvImg").removeAttribute("src");
+  $("#posterViewer").classList.remove("vis");
+  PV.item = null;
+}
+
+$("#pvClose").onclick = closePosterViewer;
+$("#pvPlay").onclick = () => {
+  const it = PV.item;
+  if (!it) return;
+  closePosterViewer();
+  openVideoViewer(it);
+};
+document.addEventListener("keydown", e => {
+  if (!$("#posterViewer").classList.contains("vis")) return;
+  // При открытой палитре команд Escape принадлежит ей (общий обработчик ниже).
+  if ($("#cmd").classList.contains("vis")) return;
+  if (e.key === "Escape") { e.preventDefault(); closePosterViewer(); }
+});
+document.addEventListener("keydown", e => {
+  if (!$("#videoViewer").classList.contains("vis")) return;
+  // При открытой палитре команд Escape принадлежит ей (общий обработчик ниже).
+  if ($("#cmd").classList.contains("vis")) return;
+  if (e.key === "Escape") { e.preventDefault(); closeVideoViewer(); }
+});
 // Зум колесом и панорама перетаскиванием.
 $("#vBody").addEventListener("wheel", e => {
   e.preventDefault();
@@ -2821,8 +3093,7 @@ async function watchScan(rootId, jobId) {
     }
     activeScans.delete(rootId);
     await loadVolumes();
-    if (G.viewMode === "folders") await loadFolders();
-    await loadImages();
+    await loadGalleryContent();
     if (job.status === "completed") {
       let result = {};
       try { result = JSON.parse(job.result_json || "{}"); } catch {}

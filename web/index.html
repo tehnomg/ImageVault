@@ -89,6 +89,7 @@
         <div class="seg" id="modeSeg" title="Что показывать в рабочей области">
           <button data-m="images" class="on" type="button">Изображения</button>
           <button data-m="folders" type="button" title="Открыть содержимое выбранной папки: папки и изображения">Папки</button>
+          <button data-m="videos" type="button" title="Видео выбранной папки: плеер и метаданные">Видео</button>
         </div>
         <select class="mini" id="fStatus" title="Показывать только изображения с таким состоянием" aria-label="Состояние">
           <option value="">Все состояния</option>
@@ -202,6 +203,41 @@
     <button class="vnav r" id="vNext" type="button" title="Следующее (→)">›</button>
   </div>
   <div class="vmeta" id="vMeta"></div>
+</div>
+
+<!-- ================= ВИДЕОПРОСМОТРЕЩИК (C3d) =================
+     Отдельный от просмотрщика изображений: <video> с controls и без
+     autoplay; при недоступном оригинале вместо плеера — постер (если
+     есть) и метаданные, без неработающих контролов. -->
+<div class="viewer" id="videoViewer">
+  <div class="vtop">
+    <span id="vvName">—</span>
+    <span class="sp"></span>
+    <button class="btn sm" id="vvClose" type="button">Закрыть (Esc)</button>
+  </div>
+  <div class="vbody" id="vvBody">
+    <video id="vvVideo" controls preload="metadata" playsinline hidden></video>
+    <img id="vvPoster" alt="" hidden>
+    <div class="vnote hidden" id="vvNote"></div>
+  </div>
+  <div class="vmeta" id="vvMeta"></div>
+</div>
+
+<!-- ================= ПРОСМОТР ПОСТЕРА (C3d) =================
+     Полноразмерный просмотр постера: открывается карточкой при готовом
+     постере. Кнопка «Воспроизвести видео» (только при доступном
+     оригинале) ведёт в видеопросмотрщик. -->
+<div class="viewer" id="posterViewer">
+  <div class="vtop">
+    <span id="pvName">—</span>
+    <span class="sp"></span>
+    <button class="btn sm" id="pvPlay" type="button" hidden>▶ Воспроизвести видео</button>
+    <button class="btn sm" id="pvClose" type="button">Закрыть (Esc)</button>
+  </div>
+  <div class="vbody" id="pvBody">
+    <img id="pvImg" alt="" hidden>
+  </div>
+  <div class="vmeta" id="pvMeta"></div>
 </div>
 
 <!-- ================= ДИАЛОГИ ================= -->

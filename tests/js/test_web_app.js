@@ -24,6 +24,7 @@ function makeEl(name) {
     id: "", value: "", checked: false, placeholder: "", readOnly: false,
     textContent: "", innerHTML: "", hidden: false, disabled: false,
     files: [], dataset: {}, style: {}, children: [], __listeners: [],
+    __removedAttrs: [],
     classList: {
       _set: new Set(),
       add(...c) { c.forEach(x => this._set.add(x)); },
@@ -48,7 +49,10 @@ function makeEl(name) {
     remove() {},
     click() { if (this.onclick) this.onclick({ stopPropagation() {}, preventDefault() {} }); },
     focus() {}, scrollIntoView() {},
-    setAttribute() {}, removeAttribute() {},
+    setAttribute() {},
+    // Аддитивно: имя удалённого атрибута запоминается (для проверок сброса
+    // src у видеоплеера); поведение предыдущих сценариев не меняется.
+    removeAttribute(name) { this.__removedAttrs.push(name); },
     getBoundingClientRect() {
       return { top: 0, bottom: 100, left: 0, right: 100, width: 100, height: 100 };
     },
@@ -133,7 +137,7 @@ const searchModeButtons = ["text", "semantic", "sample"].map(m => {
   b.dataset.mode = m;
   return b;
 });
-const modeSegButtons = ["folders", "images"].map(m => {
+const modeSegButtons = ["folders", "images", "videos"].map(m => {
   const b = makeEl("mode-seg-" + m);
   b.dataset.m = m;
   return b;
@@ -214,6 +218,8 @@ const st = {
   rank: null,
   images: { items: [], total: 0 },
   imagesFail: false,
+  videos: { items: [], total: 0 },
+  videosFail: false,
   imagesGate: null,
   rootsGate: null,
   semanticGates: null,
@@ -357,6 +363,11 @@ function route(url, opts = {}) {
     if (st.imagesFail) return reply({ message: "каталог недоступен" }, { ok: false, status: 500 });
     if (st.imagesGate) return new Promise(resolve => st.imagesGate.push(resolve));
     return reply(st.images);
+  }
+  // --- Видео (C3d) ---
+  if (u.startsWith("/api/videos?")) {
+    if (st.videosFail) return reply({ message: "каталог недоступен" }, { ok: false, status: 500 });
+    return reply(st.videos);
   }
   const similarMatch = u.match(/^\/api\/images\/([^\/?]+)\/similar/);
   if (similarMatch && (opts.method || "GET").toUpperCase() === "GET") {
@@ -2252,6 +2263,190 @@ async function main() {
        SEARCH.partialWarning = "";`);
   st.similarCatalog = {};
   st.jobsList = [];
+  quietSaving();
+
+  // ---------------------------------------------------------------
+  // V1..V7. C3d: Video Inspector — режим «Видео», карточки с постерами,
+  // отдельный видеопросмотрщик (плеер только при доступном оригинале,
+  // controls без autoplay), остановка и сброс src при закрытии.
+  // ---------------------------------------------------------------
+  const videoItem = (over = {}) => Object.assign({
+    id: "vid-1", filename: "clip.mp4", extension: ".mp4",
+    relative_path: "fotos/clip.mp4", volume_status: "online",
+    available: true, index_status: "indexed", ffprobe_status: "ok",
+    poster_status: "ready", duration_s: 65, width: 1920, height: 1080,
+    fps: 30, video_codec: "h264", audio_codec: "aac",
+    bitrate: 5000000, mtime_ns: 1234567890,
+  }, over);
+
+  // Стабы видеоплеера: неизвестные свойства харнесс автосоздаёт как
+  // элементы (не вызываемые), поэтому pause/load выставляем явно.
+  const vvVideo = $("#vvVideo");
+  let vvPaused = 0, vvLoaded = 0;
+  vvVideo.pause = () => { vvPaused++; };
+  vvVideo.load = () => { vvLoaded++; };
+
+  // V1. Режим «Видео»: список загружается из /api/videos, карточки
+  // рисуются, фильтры изображений скрыты.
+  st.videos = {
+    items: [videoItem(), videoItem({ id: "vid-2", filename: "clip2.mp4", duration_s: null })],
+    total: 2,
+  };
+  modeSegButtons[2].click();
+  await settle(8);
+  assert.strictEqual(run("G.viewMode"), "videos", "V1: режим переключён");
+  assert.ok(fetchLog.some(f => f.url.startsWith("/api/videos?")),
+    "V1: список запрошен у /api/videos");
+  assert.strictEqual($("#grid").children.length, 2, "V1: две карточки нарисованы");
+  assert.strictEqual($("#fStatus").hidden, true, "V1: фильтр состояния скрыт");
+  assert.strictEqual($("#fSort").hidden, true, "V1: сортировка скрыта");
+  quietSaving();
+
+  // V2. Клик по карточке с готовым постером — полноразмерный просмотр
+  // постера (отдельный оверлей), а не видеопросмотрщик.
+  $("#grid").children[0].click();
+  await settle(4);
+  assert.strictEqual($("#posterViewer").classList.contains("vis"), true,
+    "V2: просмотр постера открыт");
+  assert.strictEqual($("#videoViewer").classList.contains("vis"), false,
+    "V2: видеопросмотрщик кликом по карточке не открыт");
+  assert.ok(String($("#pvImg").src).includes("/api/videos/vid-1/poster"),
+    "V2: постер загружается из API");
+  assert.strictEqual($("#pvPlay").hidden, false,
+    "V2: кнопка воспроизведения показана (оригинал доступен)");
+  assert.ok($("#pvMeta").innerHTML.includes("clip.mp4"),
+    "V2: метаданные в просмотре постера");
+
+  // V2b. Кнопка «Воспроизвести видео» — явное действие: закрывает
+  // просмотр постера и открывает видеопросмотрщик с плеером.
+  $("#pvPlay").click();
+  await settle(4);
+  assert.strictEqual($("#posterViewer").classList.contains("vis"), false,
+    "V2b: просмотр постера закрыт");
+  assert.strictEqual($("#videoViewer").classList.contains("vis"), true,
+    "V2b: видеопросмотрщик открыт");
+  assert.strictEqual(vvVideo.hidden, false,
+    "V2b: при доступном оригинале показан плеер");
+  assert.ok(String(vvVideo.src).includes("/api/videos/vid-1/original"),
+    "V2b: src указывает на оригинал");
+  assert.ok(String(vvVideo.poster).includes("/api/videos/vid-1/poster"),
+    "V2b: готовый постер выставлен poster'ом плеера");
+  assert.strictEqual($("#vvNote").classList.contains("hidden"), true,
+    "V2b: сообщение для доступного видео не показано");
+  assert.ok($("#vvMeta").innerHTML.includes("clip.mp4"), "V2b: имя файла в метах");
+  assert.ok($("#vvMeta").innerHTML.includes("1:05"), "V2b: длительность отформатирована");
+  assert.ok(vvLoaded >= 1, "V2b: load() вызван для установки src");
+  // Без autoplay: просмотрщик не запускает воспроизведение сам.
+  assert.strictEqual(vvPaused, 0, "V2b: воспроизведение не запускалось автоматически");
+
+  // V2c. Видео без постера: карточка открывает видеопросмотрщик напрямую.
+  st.videos = {
+    items: [videoItem({ id: "vid-np", filename: "np.mp4", poster_status: "pending" })],
+    total: 1,
+  };
+  await run("loadVideos()");
+  await settle(4);
+  $("#grid").children[0].click();
+  await settle(4);
+  assert.strictEqual($("#posterViewer").classList.contains("vis"), false,
+    "V2c: без постера просмотр постера не открыт");
+  assert.strictEqual($("#videoViewer").classList.contains("vis"), true,
+    "V2c: видеопросмотрщик открыт напрямую");
+  run("closeVideoViewer()");
+
+  // V2d. Постер-просмотр при недоступном оригинале: кнопки воспроизведения
+  // нет — никаких неработающих контролов (требование #4).
+  run(`openPosterViewer(${JSON.stringify(videoItem({ available: false }))})`);
+  assert.strictEqual($("#pvPlay").hidden, true,
+    "V2d: без доступного оригинала кнопки воспроизведения нет");
+  assert.ok($("#pvMeta").innerHTML.includes("оригинал недоступен"),
+    "V2d: состояние недоступности в метаданных");
+  run("closePosterViewer()");
+  assert.strictEqual($("#posterViewer").classList.contains("vis"), false,
+    "V2d: просмотр постера закрыт");
+
+  // V3. Закрытие: остановка, сброс src и очистка состояния (требование #4).
+  run("closeVideoViewer()");
+  assert.strictEqual($("#videoViewer").classList.contains("vis"), false,
+    "V3: просмотрщик закрыт");
+  assert.ok(vvPaused >= 1, "V3: воспроизведение остановлено");
+  assert.ok((vvVideo.__removedAttrs || []).includes("src"),
+    "V3: src сброшен — файл не удерживается браузером");
+  assert.strictEqual(run("VV.item"), null, "V3: состояние просмотрщика очищено");
+
+  // V4. Оригинал недоступен (том online, файл исчез): плеера нет —
+  // только постер и метаданные, без неработающих контролов.
+  run(`openVideoViewer(${JSON.stringify(videoItem({ available: false }))})`);
+  await settle(2);
+  assert.strictEqual(vvVideo.hidden, true, "V4: плеер со скрытым оригиналом не показан");
+  assert.strictEqual($("#vvPoster").hidden, false, "V4: постер показан");
+  assert.ok(String($("#vvPoster").src).includes("/api/videos/vid-1/poster"),
+    "V4: постер загружается из API");
+  assert.strictEqual($("#vvNote").classList.contains("hidden"), false,
+    "V4: сообщение показано");
+  assert.ok($("#vvNote").textContent.includes("Оригинал недоступен"),
+    "V4: текст о недоступности оригинала");
+
+  // V4b. Том оффлайн.
+  run(`openVideoViewer(${JSON.stringify(videoItem({ available: false, volume_status: "offline" }))})`);
+  assert.ok($("#vvNote").textContent.includes("Носитель недоступен"),
+    "V4b: сообщение об оффлайн-носителе");
+
+  // V4c. Недоступен и постер: placeholder-состояние, метаданы есть.
+  run(`openVideoViewer(${JSON.stringify(videoItem({ available: false, poster_status: "pending" }))})`);
+  assert.strictEqual($("#vvPoster").hidden, true, "V4c: постера нет — скрыт");
+  assert.strictEqual(vvVideo.hidden, true, "V4c: плеер не показан");
+  assert.strictEqual($("#vvNote").classList.contains("hidden"), false,
+    "V4c: сообщение показано");
+  assert.ok($("#vvMeta").innerHTML.includes("clip.mp4"),
+    "V4c: метаданные показаны и без постера");
+
+  // V4d. Оригинал доступен, постера нет: просмотр не блокируется
+  // (требование #3) — плеер работает, poster-атрибут пуст.
+  run(`openVideoViewer(${JSON.stringify(videoItem({ poster_status: "pending" }))})`);
+  assert.strictEqual(vvVideo.hidden, false, "V4d: плеер показан без постера");
+  assert.strictEqual(String(vvVideo.poster), "", "V4d: poster-атрибут пуст");
+
+  // V5. Ошибка загрузки оригинала — тот же fallback, что и для
+  // предсказуемой недоступности.
+  run(`openVideoViewer(${JSON.stringify(videoItem())})`);
+  assert.strictEqual(vvVideo.hidden, false, "V5: сначала показан плеер");
+  if (typeof vvVideo.onerror === "function") vvVideo.onerror();
+  assert.strictEqual(vvVideo.hidden, true, "V5: ошибка загрузки — fallback");
+  assert.ok($("#vvNote").textContent.includes("Не удалось загрузить видео"),
+    "V5: сообщение об ошибке загрузки");
+
+  // V6. Esc закрывает видеопросмотрщик и останавливает воспроизведение.
+  run(`openVideoViewer(${JSON.stringify(videoItem())})`);
+  const pausedBeforeEsc = vvPaused;
+  fireDoc("keydown", { key: "Escape", preventDefault() {} });
+  assert.strictEqual($("#videoViewer").classList.contains("vis"), false,
+    "V6: Esc закрыл просмотрщик");
+  assert.ok(vvPaused > pausedBeforeEsc, "V6: воспроизведение остановлено при закрытии");
+
+  // V6b. Esc закрывает и полноразмерный просмотр постера.
+  run(`openPosterViewer(${JSON.stringify(videoItem())})`);
+  fireDoc("keydown", { key: "Escape", preventDefault() {} });
+  assert.strictEqual($("#posterViewer").classList.contains("vis"), false,
+    "V6b: Esc закрыл просмотр постера");
+  assert.strictEqual(run("PV.item"), null, "V6b: состояние просмотра постера очищено");
+
+  // V7. Пустой список и ошибка загрузки — понятные состояния сетки.
+  st.videos = { items: [], total: 0 };
+  await run("loadVideos()");
+  await settle(4);
+  assert.ok($("#grid").innerHTML.includes("нет видео"), "V7: пустое состояние");
+  st.videosFail = true;
+  await run("loadVideos()");
+  await settle(4);
+  assert.ok($("#grid").innerHTML.includes("каталог недоступен"), "V7: состояние ошибки");
+  st.videosFail = false;
+
+  // Возврат в режим изображений: фильтры снова видны.
+  modeSegButtons[1].click();
+  await settle(8);
+  assert.strictEqual(run("G.viewMode"), "images");
+  assert.strictEqual($("#fStatus").hidden, false, "возврат: фильтр состояния видим");
   quietSaving();
 
   console.log("ALL WEB APP CHECKS PASSED");

@@ -232,6 +232,32 @@ def upsert_video_poster_frame(conn, video_id, relative_path) -> None:
         "relative_path=excluded.relative_path, ts_ms=0",
         (uuid.uuid4().hex, video_id, relative_path))
 
+def get_video(conn, vid):
+    """C3d: карточка видео с полями тома (зеркало get_image)."""
+    return _row(conn.execute(
+        "SELECT v.*, vol.status AS volume_status, vol.label AS volume_label, "
+        "vol.anchor AS volume_anchor FROM videos v "
+        "JOIN volumes vol ON vol.id=v.volume_id WHERE v.id=?", (vid,)).fetchone())
+
+def list_videos(conn, volume_id=None, prefix=None, page=1, page_size=60):
+    """C3d: список видео для UI. Зеркало list_images, но без поиска и без
+    фильтра состояния (решение C3d: папки и текст — вне объёма этапа)."""
+    where, params = ["1=1"], []
+    if volume_id: where.append("v.volume_id=?"); params.append(volume_id)
+    if prefix:
+        where.append("(v.relative_path=? OR v.relative_path LIKE ? ESCAPE '\\')")
+        params += [prefix, prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"]
+    w = " AND ".join(where)
+    total = conn.execute(f"SELECT COUNT(*) n FROM videos v WHERE {w}", params).fetchone()["n"]
+    page, page_size = max(1, page), min(200, max(1, page_size))
+    rows = _rows(conn.execute(
+        f"SELECT v.*, vol.status AS volume_status, vol.label AS volume_label, "
+        f"vol.anchor AS volume_anchor FROM videos v "
+        f"JOIN volumes vol ON vol.id=v.volume_id WHERE {w} "
+        f"ORDER BY v.filename COLLATE NOCASE, v.id LIMIT ? OFFSET ?",
+        (*params, page_size, (page - 1) * page_size)))
+    return {"total": total, "page": page, "page_size": page_size, "items": rows}
+
 _ORDERS = {"name": "filename COLLATE NOCASE", "mtime": "mtime_ns",
            "size": "file_size", "scanned": "scanned_at",
            "created": "i.created_at_fs"}

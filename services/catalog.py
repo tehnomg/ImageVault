@@ -1633,3 +1633,62 @@ class CatalogService:
                 raise ServiceError("not_found", "no thumbnail for corrupt/missing image")
             image_loader.make_thumbnail(self.image_file(iid), dst, self.cfg.thumb_size)
         return dst
+
+    # --- C3d: Video Inspector (read-only API поверх каталога видео) ---
+
+    def get_video(self, vid):
+        row = repo.get_video(self.db.conn(), vid)
+        if not row:
+            raise ServiceError("not_found", "video not found")
+        return row
+
+    def list_videos(self, volume_id=None, prefix=None, page=1, page_size=60):
+        """Список видео с флагом ``available`` (решение C3d E).
+
+        Доступность — фактический ``is_file()`` оригинала при online-томе;
+        ``index_status`` остаётся информационным статусом каталога и на
+        доступность не влияет. Якорь тома в ответ не отдаётся.
+        """
+        data = repo.list_videos(self.db.conn(), volume_id=volume_id, prefix=prefix,
+                                page=page, page_size=page_size)
+        for item in data["items"]:
+            item["available"] = self._video_available(item)
+            item.pop("volume_anchor", None)
+        return data
+
+    def _video_available(self, row) -> bool:
+        if row.get("volume_status") != "online":
+            return False
+        try:
+            return safe_join(Path(row["volume_anchor"]), row["relative_path"]).is_file()
+        except Exception:
+            return False
+
+    def video_file(self, vid) -> Path:
+        """Путь оригинала видео по образцу image_file; Range обслуживает
+        Starlette FileResponse (проверяется интеграционным тестом)."""
+        row = self.get_video(vid)
+        if row["volume_status"] != "online":
+            raise ServiceError("offline", "volume is offline; file is indexed but not accessible")
+        p = safe_join(Path(row["volume_anchor"]), row["relative_path"])
+        if not p.is_file():
+            # Фактический доступ — источник истины (решение C3d E): каталог
+            # мог устареть в любую сторону; чтение состоянием не управляет.
+            raise ServiceError("not_found", "file is currently unavailable")
+        return p
+
+    def video_poster_file(self, vid) -> Path:
+        """Постер видео (C3c) по детерминированному пути.
+
+        Отдаётся только при ``poster_status='ready'`` И физически
+        существующем файле: при сбое генерации старый файл может
+        сохраняться на диске, пока статус — 'failed'/'stale' (урок C3c);
+        такой файл не выдаётся за актуальный.
+        """
+        row = self.get_video(vid)
+        if row["poster_status"] != "ready":
+            raise ServiceError("not_found", "poster is not available for this video")
+        dst = video_poster.poster_path(self.cfg, vid)
+        if not dst.is_file():
+            raise ServiceError("not_found", "poster is not available for this video")
+        return dst
